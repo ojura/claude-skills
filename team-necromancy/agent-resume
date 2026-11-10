@@ -10885,9 +10885,33 @@ class Resolver:
             "selected": expected, "current": current,
         })
 
-    def membership_plan(self, launch, operation, pane=None, alive=True,
+    @staticmethod
+    def _clear_turn_flag(member):
+        """Set a roster member's isActive to false when it is true; say whether it was.
+
+        isActive is Claude Code's turn flag: a teammate's process sets it true
+        when a turn starts, and false in its Stop hook when the turn ends or
+        fails. A process that a crash or a kill stopped during a turn leaves it
+        true until a later turn of that member ends. A member that has not
+        started yet, or one whose process a move stopped, is not running a
+        turn, so its flag is false. This tool never sets the flag true: after
+        a start the flag belongs to the running process.
+        """
+        if member.get("isActive") is True:
+            member["isActive"] = False
+            return True
+        return False
+
+    def membership_plan(self, launch, operation, pane=None, before_start=False,
                         claim=None, undo=None, now_ms=None, backed_up=frozenset()):
-        """Return one complete roster and inbox persistence answer."""
+        """Return one complete roster and inbox persistence answer.
+
+        before_start says that the member's process has not started yet, as
+        when an exec route records the member before it execs. A reserve is
+        always before the start. Both clear a turn flag left true
+        (_clear_turn_flag). A record after the start, or for a member that is
+        already running, leaves the flag to the running process.
+        """
         record = launch["roster"]["record"]
         backed_up = frozenset(backed_up)
         if operation in ("release", "restore"):
@@ -10930,11 +10954,10 @@ class Resolver:
         marker = (claim or {}).get("marker")
         previous = copy.deepcopy(matches[0]) if matches else None
         if operation == "reserve":
-            if not launch["route"].get("to_team") \
-                    and launch["roster"].get("selected"):
-                action = "none"
-            elif matches:
-                action = "none"
+            if (not launch["route"].get("to_team")
+                    and launch["roster"].get("selected")) or matches:
+                action = ("write" if matches and self._clear_turn_flag(matches[0])
+                          else "none")
             else:
                 marker = f"{os.getpid()}:{time.time_ns()}:{launch['session']}"
                 member = {
@@ -10979,10 +11002,9 @@ class Resolver:
                     member.pop("_agentResumeClaim", None)
                     member.update({key: record[key] for key in SYNCED_FIELDS
                                    if record.get(key)})
-                    member.update({
-                        "tmuxPaneId": pane or "", "backendType": "tmux",
-                        "isActive": alive,
-                    })
+                    member.update({"tmuxPaneId": pane or "", "backendType": "tmux"})
+                    if before_start:
+                        self._clear_turn_flag(member)
                     action = "write"
                     rollback = immutable({
                         "team": team, "agent_id": agent_id,
@@ -11026,11 +11048,13 @@ class Resolver:
                 source_data = (json_value(source_roster.data)
                                if source_roster.state == "valid" else None)
                 changed_source = False
+                # The move stopped the process that held the conversation under
+                # the source identity, so a turn cannot be running under the
+                # source row.
                 for source_member in (source_data.get("members", ())
                                       if source_data is not None else ()):
                     if (source_member.get("agentId") == source_id
-                            and source_member.get("isActive")):
-                        source_member["isActive"] = False
+                            and self._clear_turn_flag(source_member)):
                         changed_source = True
                 if changed_source:
                     writes.append(self._membership_write(source_roster, source_data, backed_up))
@@ -12773,7 +12797,7 @@ def noop_outcome(ctx, args, prefix, why, socket=None, pane=None, report=False):
     is_lead = ctx["identity"]["role"] == "lead"
     print(fill(f"{prefix}noop     {why}")) if report else warn(why)
     if not is_lead:
-        record_membership(ctx, args, pane)
+        record_membership(ctx, args, pane, before_start=False)
     note_identity(ctx, prefix)
     return Outcome("noop", socket, is_lead, None)
 
@@ -13683,7 +13707,7 @@ def unwind_launch(undo, agent_id):
     try:
         restore_member(undo)
     except Refusal:
-        warn(f"the roster for {undo['team']} still lists {agent_id} as active, "
+        warn(f"the roster for {undo['team']} still lists {agent_id} "
              "for a process that never started")
 
 
@@ -14092,14 +14116,19 @@ def auto_redirect(ctx, args, prefix=""):
         plan, args, prefix=prefix, confirmation=confirmed)
 
 
-def record_membership(ctx, args, pane, alive=True, claim=None):
-    """Apply the complete persistence answer for one launched or live member."""
+def record_membership(ctx, args, pane, *, before_start, claim=None):
+    """Apply the complete persistence answer for one launched or live member.
+
+    before_start is true when the member's process has not started yet
+    (membership_plan).
+    """
     if getattr(args, "bare", False):
         return None
     if args.no_update_config and not ctx["route"]["to_team"]:
         return None
     plan = RESOLVER.membership_plan(
-        ctx, "record", pane=pane, alive=alive, claim=claim, backed_up=frozenset(_BACKED_UP))
+        ctx, "record", pane=pane, before_start=before_start, claim=claim,
+        backed_up=frozenset(_BACKED_UP))
     return apply_membership(plan, dry=args.dry_run)
 
 
@@ -14361,7 +14390,7 @@ def exec_in_this_terminal(ctx, args, command, prefix):
     # Listed without a pane: a member that is running and reachable. What that
     # write found is kept, because the code from here on is not certain to
     # start the agent.
-    undo = record_membership(ctx, args, None)
+    undo = record_membership(ctx, args, None, before_start=True)
     # One line, both tenses, so the preview cannot drift from the act.
     print(f"{prefix}exec     this terminal "
           f"{'would become' if args.dry_run else 'becomes'} {agent_id}")
@@ -14646,7 +14675,7 @@ def run_one(args, passthrough, table, prefix="", pending=(), terminal=None):
             # copy of that routing lived here and had already drifted: it wrote
             # the destination on a rebind and rolled the source back, so a
             # failed exec left the destination claiming a live member.
-            undo = record_membership(ctx, args, in_pane)
+            undo = record_membership(ctx, args, in_pane, before_start=True)
             rendered = f"exec in {cwd or os.getcwd()}: {' '.join(shlex.quote(c) for c in command)}"
             step(args.dry_run, f"would {rendered}", rendered, indent=prefix)
             if args.dry_run:
@@ -14718,9 +14747,9 @@ def run_one(args, passthrough, table, prefix="", pending=(), terminal=None):
         if alive:
             print(f"{prefix}alive    {why}")
         else:
-            warn(f"the launch in pane {pane} is not running: {why}; recording it as inactive")
+            warn(f"the launch in pane {pane} is not running: {why}")
 
-    record_membership(ctx, args, pane, alive, claim=claimed)
+    record_membership(ctx, args, pane, before_start=False, claim=claimed)
 
     # A launch that has not written yet is not a verdict, only an unfinished
     # observation: the settle window is a second and a half and a healthy agent
@@ -19583,7 +19612,6 @@ def _check_team_batch_revalidation(s):
         batch_code == 0 and not batch_error and scheduler_changed
         and len(fake.panes) == len(sessions)
         and len(set(seats)) == len(sessions)
-        and all(entry.get("isActive") for entry in batch_entries.values())
     )
     check("team-batch-refreshes-member-runtime",
           "each member in a team batch selects runtime after the preceding launch",
@@ -24013,7 +24041,7 @@ def _check_membership_inbox_and_operation_ownership(s):
             # captured.
             with capturing("err"):
                 launch = RESOLVER.launch_plan(agent_id=agent_id, table=())
-                plan = RESOLVER.membership_plan(launch, "record", pane="%1", alive=True)
+                plan = RESOLVER.membership_plan(launch, "record", pane="%1")
             return plan, inbox
 
         kept_bytes = b'[{"preserve":true}]'
@@ -26740,7 +26768,7 @@ def _check_roster_add_missing_member(s):
         # operator.
         with capturing("err"):
             launch = RESOLVER.launch_plan(agent_id=agent_id, table=())
-        plan = RESOLVER.membership_plan(launch, "record", pane="%9", alive=False)
+        plan = RESOLVER.membership_plan(launch, "record", pane="%9")
         with capturing("out"), capturing("err"):
             rollback = apply_membership(plan)
         member = next((item for item in json.loads(
@@ -26755,7 +26783,7 @@ def _check_roster_add_missing_member(s):
         shutil.rmtree(reg_base, ignore_errors=True)
     check("roster-add-missing-member", "a member missing from its roster is added to it",
           exact_plan and member is not None and member.get("tmuxPaneId") == "%9"
-          and member.get("isActive") is False,
+          and "isActive" not in member,
           f"plan exact={exact_plan}, member={member}")
 
     s.team = team
@@ -26805,7 +26833,7 @@ def _check_claim_carries_identity_not_seat(s):
             after_release = claimant_entry()
             claim = apply_membership(RESOLVER.membership_plan(launch, "reserve"))
             record = RESOLVER.membership_plan(
-                launch, "record", pane="%7", alive=True, claim=claim)
+                launch, "record", pane="%7", claim=claim)
             rollback = apply_membership(record)
             on_commit = claimant_entry()
             exact = (reserve["record"] is launch["roster"]["record"]
@@ -26827,6 +26855,85 @@ def _check_claim_carries_identity_not_seat(s):
     s.after_release = after_release
     s.claimed_again = claimed_again
     s.claimed_new = claimed_new
+    return checked
+
+
+@unit(('launch-leaves-the-turn-flag-to-the-process',
+       'a record after the start, or of a running member, neither sets nor clears isActive'),
+      ('pre-start-write-clears-a-turn-flag-left-true',
+       'a reserve, or a record before the start, sets a true isActive to false and leaves '
+       'a false or missing one as it is'))
+def _check_turn_flag(s):
+    checked = []
+
+    def check(cid, name, ok, detail=""):
+        checked.append((cid, name, ok, detail))
+
+    flag_base = Path(tempfile.mkdtemp())
+    real_teams_dir, real_projects_dir, real_needs = (
+        RESOLVER._teams_dir, RESOLVER._projects_dir, RESOLVER._needs)
+    seen = {}
+    try:
+        RESOLVER._teams_dir, RESOLVER._projects_dir = flag_base, flag_base / "projects"
+        RESOLVER._needs = Needs(maybe=set(NEED))
+        team = "session-turnflag"
+        agent_id = f"runner@{team}"
+        (flag_base / team / "inboxes").mkdir(parents=True)
+        project = RESOLVER._projects_dir / "project"
+        project.mkdir(parents=True)
+        (project / "runner.jsonl").write_text(fixture_line({
+            "parentUuid": None, "type": "user", "uuid": "runner-root",
+            "sessionId": "runner", "agentName": "runner", "teamName": team,
+            "timestamp": "2026-01-01T00:00:00Z"}) + "\n")
+
+        def flag_after(row, step):
+            """The runner's isActive after one step, from a roster holding row (None: no row)."""
+            members = [{"agentId": f"team-lead@{team}", "name": "team-lead"}]
+            if row is not None:
+                members.append({"agentId": agent_id, "name": "runner", "joinedAt": 1,
+                                "subscriptions": [], "agentType": "general-purpose",
+                                "tmuxPaneId": "%2", "backendType": "tmux", **row})
+            RESOLVER._roster_path(team).write_text(json.dumps({
+                "name": team, "leadAgentId": f"team-lead@{team}",
+                "leadSessionId": "x", "members": members}))
+            with capturing("out"), capturing("err"):
+                launch = RESOLVER.launch_plan(agent_id=agent_id, table=())
+                if step == "reserve":
+                    apply_membership(RESOLVER.membership_plan(launch, "reserve"))
+                else:
+                    apply_membership(RESOLVER.membership_plan(
+                        launch, "record", pane="%5",
+                        before_start=step == "record before the start"))
+            entry = next((member for member in json.loads(
+                RESOLVER._roster_path(team).read_text())["members"]
+                if member.get("agentId") == agent_id), None)
+            return "no row" if entry is None else entry.get("isActive", "missing")
+
+        rows = (("true", {"isActive": True}), ("false", {"isActive": False}),
+                ("missing", {}), ("not listed", None))
+        for step in ("record after the start", "reserve", "record before the start"):
+            for label, row in rows:
+                seen[(step, label)] = flag_after(row, step)
+    finally:
+        RESOLVER._teams_dir, RESOLVER._projects_dir, RESOLVER._needs = (
+            real_teams_dir, real_projects_dir, real_needs)
+        shutil.rmtree(flag_base, ignore_errors=True)
+
+    after_start = {label: seen[("record after the start", label)] for label, _row in rows}
+    check("launch-leaves-the-turn-flag-to-the-process",
+          "a record after the start, or of a running member, neither sets nor clears isActive",
+          after_start == {"true": True, "false": False, "missing": "missing",
+                          "not listed": "missing"},
+          f"after the start {after_start}")
+    before_start = {(step, label): seen[(step, label)]
+                    for step in ("reserve", "record before the start") for label, _row in rows}
+    check("pre-start-write-clears-a-turn-flag-left-true",
+          "a reserve, or a record before the start, sets a true isActive to false and leaves "
+          "a false or missing one as it is",
+          all(value == {"true": False, "false": False, "missing": "missing",
+                        "not listed": "missing"}[label]
+              for (step, label), value in before_start.items()),
+          f"before the start {before_start}")
     return checked
 
 
@@ -26962,8 +27069,7 @@ def _check_team_lock_fails_closed(s):
 
             def attempt():
                 try:
-                    plan = RESOLVER.membership_plan(
-                        launch, "record", pane="%1", alive=True)
+                    plan = RESOLVER.membership_plan(launch, "record", pane="%1")
                     apply_membership(plan)
                     got.append(None)
                 except Refusal as refusal:
@@ -27803,7 +27909,7 @@ def _check_failed_exec_puts_the_roster_back(s):
 
         new_team, new_id, new_cfg, new_launch = stage("new")
         new_record = RESOLVER.membership_plan(
-            new_launch, "record", pane="%7", alive=True, now_ms=100)
+            new_launch, "record", pane="%7", before_start=True, now_ms=100)
         with capturing("out"), capturing("err"):
             new_undo = apply_membership(new_record)
         wrote_new = entry_for(new_cfg, new_id)
@@ -27821,7 +27927,7 @@ def _check_failed_exec_puts_the_roster_back(s):
                "color": "red", "model": "claude-sonnet-4"}
         _team, _agent_id, old_cfg, old_launch = stage("existing", was)
         old_record = RESOLVER.membership_plan(
-            old_launch, "record", pane="%7", alive=True, now_ms=101)
+            old_launch, "record", pane="%7", before_start=True, now_ms=101)
         with capturing("out"), capturing("err"):
             old_undo = apply_membership(old_record)
         changed_old = entry_for(old_cfg, old_id)
@@ -27843,7 +27949,7 @@ def _check_failed_exec_puts_the_roster_back(s):
 
     check("failed-exec-takes-back-the-entry-it-wrote",
           "a launch that never happened removes the selected new roster entry",
-          bool(wrote_new) and wrote_new.get("isActive") is True and removed_new is None,
+          bool(wrote_new) and wrote_new.get("tmuxPaneId") == "%7" and removed_new is None,
           f"written as {wrote_new}, left as {removed_new}")
     check("failed-exec-restores-an-entry-it-found",
           "an entry that predates the launch returns to its exact previous value",
@@ -28545,11 +28651,10 @@ def _check_member_redirect_through_cli(s):
         (corpus / "teams" / source / "inboxes" / "willow.json").write_text(
             json.dumps([{"from": "echo", "text": "carry this across"}]))
         # The shared corpus row for willow carries only an id and a name. A row
-        # the tool itself wrote carries isActive, and the redirect only marks a
-        # source row inactive when it was active to begin with, so a row
-        # without the key is never marked and the move looks lossier than it
-        # is. Made realistic here rather than in the shared corpus, which other
-        # units read for other reasons.
+        # whose agent was stopped during a turn still has isActive true, the
+        # turn flag that only the agent's Stop hook clears, and the move has to
+        # clear it. Made realistic here rather than in the shared corpus, which
+        # other units read for other reasons.
         roster_path = corpus / "teams" / source / "config.json"
         roster = json.loads(roster_path.read_text())
         for member in roster["members"]:
@@ -28621,17 +28726,18 @@ def _check_member_redirect_through_cli(s):
     now = next((row for row in rows.get(dest, ())
                 if row.get("agentId") == f"willow@{dest}"), None)
     told.update({
-        # The source row stays, marked no longer current, keeping what it knew.
-        # That is what makes the move reversible: a deleted row would not leave
-        # anything to go back to, and a row still claiming to be active would
-        # leave two teams both asserting they run this agent.
+        # The source row stays and keeps what it knew. That is what makes the
+        # move reversible: a deleted row would not leave anything to go back
+        # to. The restamp record decides which row is current (_team_members);
+        # isActive is the turn flag, and the move stopped the process that
+        # could have left it true under the source identity.
         "the source row stays with its own id and name":
             was is not None and was.get("agentId") == f"willow@{source}"
             and was.get("name") == "willow",
-        "the source row is marked no longer current": (was or {}).get("isActive") is False,
+        "the source row does not show a turn running": (was or {}).get("isActive") is False,
         "the source row keeps the pane it had": (was or {}).get("tmuxPaneId") == "%3",
-        "the destination row is the current one":
-            now is not None and now.get("isActive") is True,
+        "the destination row does not claim a turn":
+            now is not None and "isActive" not in now,
     })
     wrong = sorted(name for name, ok in told.items() if not ok)
     check("member-redirect-updates-roster-inbox-and-stamp",
@@ -36444,7 +36550,7 @@ def _check_effective_identity_is_one_value(s):
         told = explained.getvalue()
         effective = ctx["identity"]
 
-        persistence = eng.membership_plan(ctx, "record", pane="%9", alive=True)
+        persistence = eng.membership_plan(ctx, "record", pane="%9")
         with capturing("out"), capturing("err"):
             apply_membership(persistence)
         persisted = json.loads(cfg.read_text()).get("members", [])
@@ -37017,7 +37123,8 @@ def _check_bare_does_not_join_a_team(s):
         joining = _Emit(who)
         joining.bare, joining.no_update_config = True, False
         with capturing("err"):
-            result = record_membership(RESOLVER._identity(agent_id=who), joining, None)
+            result = record_membership(RESOLVER._identity(agent_id=who), joining, None,
+                                       before_start=False)
         after = roster.read_bytes()
     finally:
         globals()["RESOLVER"] = real_resolver

@@ -230,10 +230,11 @@ current-team sessions next, and remaining sessions last.
 `--into-team TEAM|live` moves an agent to the team used by a live lead. A plain
 `claude --resume` gives the lead a new implicit team, while existing members
 remain registered under the previous team. Rebinding relaunches the member with
-the destination identity, stops any process still holding the transcript,
-registers the destination roster entry, and marks the source entry inactive.
-The source row and its original metadata are preserved with `isActive` set to
-`false`; the destination row becomes the current assignment. When the move
+the destination identity, stops any process still holding the transcript, and
+registers the destination roster entry. The source row keeps its original
+metadata. Its `isActive`, Claude Code's flag for a turn in progress, is set to
+`false`, because the move stopped the process that ran turns under the source
+identity. The destination row becomes the current assignment. When the move
 restamps the conversation, the restamp record names the source identity as the
 one the conversation left, and the source row leaves the source team's
 selection, completion and team runs while that identity is not assigned to a
@@ -485,7 +486,7 @@ cat > ~/.claude/teams/<team>/config.json <<EOF
     {"agentId": "NAME@<team>", "name": "NAME", "color": "blue",
      "joinedAt": $(date +%s%3N), "tmuxPaneId": "", "subscriptions": [],
      "agentType": "claude", "planModeRequired": false, "cwd": "/tmp",
-     "backendType": "in-process", "isActive": true}
+     "backendType": "in-process"}
   ]
 }
 EOF
@@ -592,7 +593,7 @@ cfg=json.load(open(p))
 cfg['members'].append({"agentId":"NAME@<team>","name":"NAME","color":"blue",
  "joinedAt":int(time.time()*1000),"tmuxPaneId":sys.argv[1],"subscriptions":[],
  "agentType":"claude","planModeRequired":False,"cwd":"/tmp",
- "backendType":"tmux","isActive":True})
+ "backendType":"tmux"})
 json.dump(cfg,open(p,'w'),indent=2)
 PY
 echo '[]' > ~/.claude/teams/<team>/inboxes/NAME.json
@@ -652,7 +653,7 @@ cfg=json.load(open(p))
 cfg['members'].append({"agentId":"NAME@<team>","name":"NAME","color":"blue",
  "joinedAt":int(time.time()*1000),"tmuxPaneId":"","subscriptions":[],
  "agentType":"claude","planModeRequired":False,"cwd":"/tmp",
- "backendType":"in-process","isActive":True})
+ "backendType":"in-process"})
 json.dump(cfg,open(p,'w'),indent=2)
 PY
 ```
