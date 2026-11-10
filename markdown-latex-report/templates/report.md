@@ -34,7 +34,8 @@ each part and do not reach the PDF. Conventions this file follows:
   no-break space, and a tilde would print literally.
 - A figure: `![Caption of at most three sentences.](charts/name.png){#fig:name width=90%}`,
   referred to as `Figure\ \ref{fig:name}`. A table: pipe table, then
-  `Table: Caption. {#tbl:name}`, referred to as `Table\ \ref{tbl:name}`.
+  `Table: Caption. {#tbl:name}` directly after it, inside the div of a table
+  that has one, referred to as `Table\ \ref{tbl:name}`.
   Captions say what is plotted, from which data, and what the figure does not
   show; the legend uses the words of the text.
 - Numbers: thousands separators (24,436), three significant figures for a
@@ -153,7 +154,10 @@ Table: Files cited by name and their paths. {#tbl:evidence}
 # Terms used in this document {.appendix #sec:terms}
 
 <!-- One row per term, in the order a reader meets them. The text uses the
-term exactly as spelled here and no synonym for it. -->
+term exactly as spelled here and no synonym for it. The div gives the columns
+the widths of the separator dashes. The caption line stays inside the div,
+directly after the table: after the closing fence pandoc reads it as a
+paragraph, and the table prints with a number and without a caption. -->
 
 ::: {.widths-from-dashes}
 
@@ -161,6 +165,6 @@ term exactly as spelled here and no synonym for it. -->
 |--------------------|------------------------------------------------------------|
 | Served-pose age | The reply time minus the served pose's timestamp, on software timestamps. |
 
-:::
-
 Table: Definitions of the terms. {#tbl:terms}
+
+:::

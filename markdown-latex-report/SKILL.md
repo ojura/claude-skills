@@ -20,7 +20,8 @@ finished in one pass instead of after a reviewer's second.
 - `Makefile`: the build. `make` renders `REPORT` (default `test/REPORT.md`)
   to a PDF. Override the source: `make REPORT=path/to/doc.md`. `make check`
   builds the report with the LaTeX log kept and runs the checker (below).
-  `make venv` creates the Python environment the charts and the checker use.
+  `make test` runs the checker's own tests. `make venv` creates the Python
+  environment the charts and the checker use.
 - `header.tex`: the LaTeX preamble: fonts (TeX Gyre Pagella body, configurable),
   table styling (booktabs + faint row rules), link colors, code-listing setup,
   running head (the first section that starts on the page), figure placement
@@ -28,7 +29,10 @@ finished in one pass instead of after a reviewer's second.
   penalties, the space a heading reserves before it (7, 6 and 5 baselines for
   levels 1 to 3), and a patch to longtable that moves a heading to the next page
   together with a table that directly follows it when the table cannot start
-  on the heading's page.
+  on the heading's page. It also wraps babel's bidirectional pass, which
+  otherwise stops the build with a Lua error when an author's name, or a
+  table row that consists of one bold cell, has a hyphen that the font kerns
+  with the letter before it; the comment in the file gives the cause.
 - `bblopts.cfg`, `hyph-en-gb.tex`: British hyphenation for documents with
   `lang: en-GB` on a TeX installation without the package hyphen-english. babel
   reads `bblopts.cfg` while it loads; the file registers the language
@@ -65,8 +69,9 @@ finished in one pass instead of after a reviewer's second.
   overfull lines with page and source line, wrong running heads, pages that
   hold only a figure or end early, headings at a page foot, inline code broken
   inside a name, quoted section titles that differ from their headings, cited
-  paths that are missing or untracked, images that are missing or raster, and
-  captions longer than three sentences. See "Checking the report".
+  paths that are missing or untracked, images that are missing or raster,
+  captions longer than three sentences, and caption lines that pandoc did not
+  attach to a table. See "Checking the report".
 - `tools/prose_check.py`: the prose scan: dashes, "whose" clauses, negation
   on a noun, headings that are not plain labels, long
   sentences and paragraphs, number and spelling conventions, identifiers in
@@ -181,11 +186,16 @@ after regenerating them.
   heading keeps `#`; do not write "Appendix A" in it.
 - Tables: standard pipe tables. The filter sizes columns automatically; you do
   not write LaTeX. Mark numeric columns `---:` so that their digits line up.
-  The caption line `Table: Caption. {#tbl:slug}` gives the table its label.
+  The caption line `Table: Caption. {#tbl:slug}` follows the table after one
+  blank line and gives the table its label.
   To fix the relative widths of one table, put it inside a
   `::: {.widths-from-dashes}` ... `:::` div and draw the separator dashes in
   the proportions you want (`|--|------|` for 1:3). Pandoc reads the dashes
-  only when a line of the table is longer than 72 characters.
+  only when a line of the table is longer than 72 characters. The caption
+  line of such a table stands inside the div, before the closing `:::`.
+  Pandoc attaches a caption to the table directly before or after it; a
+  caption line after the closing `:::` prints as a paragraph, and the table
+  shows only its number. `make check` reports such a line.
 - Code: fenced blocks with a language tag. Long lines wrap automatically. A
   code block stays on one page (`samepage`), so a block taller than the space
   left moves whole to the next page and leaves the foot of the page empty;
@@ -344,7 +354,8 @@ with the LaTeX log kept, renders every page at 60 dpi into
 - in the source: quoted section titles that differ from their headings, a
   tilde cross-reference, cited paths under `--root` (default: the report's
   directory) that do not exist or are untracked in git, images that are
-  missing or lack a `.pdf` sibling, captions longer than three sentences.
+  missing or lack a `.pdf` sibling, captions longer than three sentences,
+  caption lines that pandoc did not attach to a table.
 
 For the fixture (the default `REPORT`) the check also compares the committed
 showcase under `docs/` with the fresh build and fails while they differ; a
@@ -354,10 +365,10 @@ Pass extra options with `CHECK_ARGS="--root path/to/evidence --render 100"`.
 The check exits 1 when the PDF has lost or garbled content: a LaTeX error
 (the check runs LaTeX in nonstop mode, so it still gets a PDF, while `make`
 stops), an overfull vertical box (text below the page edge), a missing
-character, an undefined reference, a missing image. The other findings are
-for reading. Then look at the rendered pages the report names, and at a
-sample of the others; the checker cannot see a figure that overlaps its
-caption or a chart with text too small to read.
+character, an undefined reference, a missing image, a caption line printed
+as a paragraph. The other findings are for reading. Then look at the rendered
+pages the report names, and at a sample of the others; the checker cannot see
+a figure that overlaps its caption or a chart with text too small to read.
 
 `python3 tools/prose_check.py REPORT.md [--terms terms.txt] [--banned words.txt]`
 scans the Markdown for the countable faults of "Writing the report" and prints
@@ -399,11 +410,21 @@ pipeline's features: a wide multi-column speedup table, multi-page pagination, f
 listings with long wrapping lines, identifier-heavy inline code, six embedded
 charts drawn with `chartstyle.py`, deep headings, and a table of contents. It
 sets `lang: en-GB`, so it also tests the British hyphenation, and its notation
-table (Appendix C) uses the widths-from-dashes div. Appendices A.3, F.1 and
+table (Appendix C) uses the widths-from-dashes div, with the caption and its
+label inside the div and a reference to the label. The second author's
+surname has a hyphen, which stops the build without the wrapper around
+babel's bidirectional pass in `header.tex`. Appendices A.3, F.1 and
 I.1 hold inline formulas, a table header cell with mathematics and a display
 equation, which test the math font. `make` without arguments builds it, which
 doubles as the pipeline smoke test, and `make check` checks it. The content is
 fiction and does not describe any real system.
+
+`test/test_check_report.py` holds the checker's own tests, which `make test`
+runs: Markdown documents with a caption line in each position, and the lines
+the checker must report. The fixture cannot hold these cases, because
+`make check` fails on a caption line that prints as a paragraph. The tests
+also check the caption lines of `templates/report.md`, which `make check`
+does not build.
 
 ## Dependencies
 
@@ -416,7 +437,9 @@ fiction and does not describe any real system.
 - `python3` with `matplotlib` and `numpy` for the charts, and `pymupdf` for the
   checker; `make venv` installs the three into `~/.venvs/mlr`, which the
   Makefile uses when it exists (`PYTHON=...` overrides it).
-- `poppler-utils` (`pdftoppm`) for the page renders of the check.
+- `poppler-utils` (`pdftoppm`) for the page renders of the check. The check
+  also runs `pandoc` once on the Markdown, to find the caption lines that
+  pandoc did not attach to a table.
 
 ## Notes
 

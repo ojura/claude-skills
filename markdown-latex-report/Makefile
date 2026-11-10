@@ -14,7 +14,8 @@
 # every page and source line with a stretched or overfull line, a wrong running
 # head, a page that holds only a figure or ends early, a heading at a page foot,
 # inline code broken inside a name, a quoted section title that differs from
-# its heading, a cited path that is missing or untracked, and a missing figure.
+# its heading, a cited path that is missing or untracked, a missing figure,
+# and a caption line that pandoc did not attach to a table.
 # The report is CHECK_DIR/check.md and the pages are rendered into
 # CHECK_DIR/render. The checker needs PyMuPDF (pip install pymupdf); PYTHON
 # defaults to ~/.venvs/mlr/bin/python3 when that venv exists.
@@ -42,8 +43,12 @@ PANDOC_MONOFONT ?= DejaVu Sans Mono
 # formulas print in Latin Modern Math beside the Pagella text.
 PANDOC_MATHFONT ?= TeX Gyre Pagella Math
 
+# pandoc's input format. The checker parses the Markdown with it as well, to
+# find caption lines that pandoc did not attach to a table.
+PANDOC_READER := markdown+raw_tex+raw_attribute-smart
+
 # The pandoc options of the build; `check` uses the same ones to make the .tex.
-PANDOC_FLAGS := --from markdown+raw_tex+raw_attribute-smart \
+PANDOC_FLAGS := --from $(PANDOC_READER) \
 	--resource-path=.:$(dir $(REPORT)):$(CHARTS_DIR) \
 	--lua-filter=filter.lua \
 	--include-in-header=header.tex \
@@ -61,7 +66,7 @@ PANDOC_FLAGS := --from markdown+raw_tex+raw_attribute-smart \
 LOCAL_STYS := fvextra.sty upquote.sty widows-and-orphans.sty needspace.sty
 CHARTS_STAMP := $(CHARTS_DIR)/.stamp
 
-.PHONY: all charts clean rebuild check venv sample sample-check
+.PHONY: all charts clean rebuild check test venv sample sample-check
 all: $(OUT)
 	@echo "==> built $(OUT)"
 
@@ -110,8 +115,16 @@ check: $(CHARTS_STAMP) $(FIGS)
 	@test -f "$(CHECK_DIR)/$(BASE).pdf" || { echo "lualatex produced no PDF; the end of $(CHECK_DIR)/$(BASE).log:"; tail -n 40 "$(CHECK_DIR)/$(BASE).log"; exit 1; }
 	@$(PYTHON) tools/check_report.py --md $(REPORT) --tex "$(CHECK_DIR)/$(BASE).tex" \
 		--log "$(CHECK_DIR)/$(BASE).log" --pdf "$(CHECK_DIR)/$(BASE).pdf" \
-		--out "$(CHECK_DIR)" --charts $(CHARTS_DIR) $(CHECK_ARGS)
+		--out "$(CHECK_DIR)" --reader "$(PANDOC_READER)" --charts $(CHARTS_DIR) $(CHECK_ARGS)
 	@if [ "$(REPORT)" = "$(FIXTURE)" ]; then $(PYTHON) tools/sample.py compare --pdf "$(CHECK_DIR)/$(BASE).pdf" --docs "$(SAMPLE_DIR)"; fi
+
+# ---- test ----
+# The checker's own tests, test/test_*.py: caption lines in each position,
+# which the fixture cannot hold because `make check` fails on a caption line
+# that pandoc leaves as a paragraph, and the caption lines of the starter
+# template, which `make check` does not build.
+test:
+	PANDOC_READER="$(PANDOC_READER)" $(PYTHON) -m unittest discover -s test -p 'test_*.py'
 
 # ---- sample ----
 # The showcase is a build product, never made by hand: the PDF is a copy of the

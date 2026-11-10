@@ -19,7 +19,8 @@ PDF ships with the skill at [`docs/sample-report.pdf`](docs/sample-report.pdf)
 travels with it. Click any page to open the full PDF. The sample and the
 previews are products of `make sample`, never edited by hand: `make check`
 compares them with a fresh build of the fixture and fails while they differ.
-Run this build check before committing changes to the skill.
+Run this build check, and `make test` for the checker's own tests, before
+committing changes to the skill.
 
 **Title block and table of contents**
 
@@ -51,6 +52,7 @@ Run this build check before committing changes to the skill.
 make                    # builds the bundled test fixture to REPORT.pdf
 make REPORT=mydoc.md    # build your own Markdown file
 make check REPORT=mydoc.md CHARTS_DIR=charts   # build with the log kept, check the PDF and the Markdown
+make test               # the checker's own tests
 make venv               # ~/.venvs/mlr with matplotlib, numpy and PyMuPDF for the charts and the checker
 ```
 
@@ -79,7 +81,8 @@ and customization (fonts, chart directory, manual table overrides).
   `lang: hr`, on installations without hyphen-croatian.
 - `test/`: a self-contained fixture (a fictional toaster-firmware performance
   report) that exercises the pipeline's features and serves as the smoke test. Building
-  it is how you confirm the pipeline works.
+  it is how you confirm the pipeline works. `test/test_check_report.py` holds
+  the checker's own tests, which `make test` runs.
 
 ## Vector figures
 

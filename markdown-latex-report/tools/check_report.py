@@ -4,13 +4,15 @@ and its Markdown source. `make check` runs it; by hand:
 
     python3 tools/check_report.py --md REPORT.md --tex build/REPORT.tex \\
         --log build/REPORT.log --pdf build/REPORT.pdf --out build \\
-        [--root DIR] [--charts DIR] [--render 60 | --no-render]
+        --reader FORMAT [--root DIR] [--charts DIR] [--render 60 | --no-render]
 
+FORMAT is pandoc's input format in the build, PANDOC_READER in the Makefile.
 It writes OUT/check.md and prints it, renders the pages into OUT/render at the
 given dpi, and exits 1 when the PDF has a defect that loses or garbles content
 (a LaTeX error, an overfull vertical box, a missing character, an undefined
-reference, a missing figure) and 0 otherwise. Every finding names a page or a
-source line, so that the writer can go there.
+reference, a missing figure, a caption line printed as a paragraph) and 0
+otherwise. Every finding names a page or a source line, so that the writer can
+go there.
 
 What it checks:
   log      overfull and underfull boxes with their page and source line,
@@ -24,11 +26,14 @@ What it checks:
   code     inline code broken at a line end inside a name, by kind;
   source   quoted section titles against their headings, cited repository
            paths that are missing or untracked, images that are missing or have
-           no .pdf sibling, captions longer than three sentences.
+           no .pdf sibling, captions longer than three sentences, caption lines
+           that pandoc did not attach to a table.
 
-Needs PyMuPDF (pip install pymupdf) and pdftoppm (poppler-utils) for the renders.
+Needs PyMuPDF (pip install pymupdf), pdftoppm (poppler-utils) for the renders, and pandoc
+for the caption lines.
 """
 import argparse
+import json
 import os
 import re
 import shutil
@@ -431,6 +436,57 @@ def long_captions(body):
     return out
 
 
+CAPTION_MARKER = re.compile(r"[\s>]*((?:Table|table)?:)(?=\s|$)")
+
+
+def detached_captions(md_text, reader):
+    """Caption lines of the Markdown that pandoc left as paragraphs: ([(line, text)], error).
+
+    Pandoc reads a paragraph that starts with "Table:", "table:" or ":" as the caption of the
+    table directly before or after it. When another block stands between the two, or the table
+    is inside a div and the line follows the div's closing fence, the line stays a paragraph:
+    the PDF prints it with its marker and its {#tbl:...} label, and the table shows only its
+    number. To find these lines, the function inserts a word that holds the line's number
+    after each such marker in a copy of the Markdown, and pandoc parses the copy with the
+    build's input format. A line is reported when its marker and its word start a paragraph
+    in pandoc's result. There a table's caption is part of the table, and a definition that
+    starts with ":" is part of its definition list, so those lines are not reported."""
+    lines = md_text.split("\n")
+    marked = {}
+    for i, l in md_body(md_text):
+        m = CAPTION_MARKER.match(l)
+        if m and lines[i - 1].startswith(m.group(0)):
+            word = "captionline%dq" % i
+            lines[i - 1] = m.group(0) + " " + word + lines[i - 1][m.end():]
+            marked[word] = (i, m.group(1), l.strip())
+    if not marked:
+        return [], None
+    try:
+        res = subprocess.run(["pandoc", "--from", reader, "--to", "json"], input="\n".join(lines),
+                             capture_output=True, encoding="utf-8")
+    except OSError as e:
+        return [], "pandoc did not start (%s)" % e
+    if res.returncode != 0:
+        return [], "pandoc failed on the Markdown: %s" % (res.stderr.strip().split("\n")[0] or "exit %d" % res.returncode)
+    found = []
+
+    def walk(x):
+        if isinstance(x, list):
+            for v in x:
+                walk(v)
+        elif isinstance(x, dict) and x.get("t") != "Table":
+            if x.get("t") == "Para":
+                start = [e.get("c") for e in x["c"][:3] if e.get("t") == "Str"]
+                if len(start) == 2 and start[1] in marked:
+                    line, marker, text = marked[start[1]]
+                    if start[0] == marker:
+                        found.append((line, text))
+            walk(x.get("c"))
+
+    walk(json.loads(res.stdout)["blocks"])
+    return sorted(found), None
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -441,6 +497,7 @@ def main():
     ap.add_argument("--log", required=True)
     ap.add_argument("--pdf", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--reader", required=True, help="pandoc's input format in the build, as the Makefile's PANDOC_READER")
     ap.add_argument("--root", help="directory the cited repository paths are relative to (default: the report's)")
     ap.add_argument("--charts", help="charts directory, as the Makefile's CHARTS_DIR")
     ap.add_argument("--render", type=int, default=60, help="dpi of the page renders (default 60)")
@@ -749,7 +806,13 @@ def main():
         R.append("- line %d: the image %s has no .pdf sibling, so the PDF embeds the raster." % (i, s))
     for i, n, cap in long_captions(body):
         R.append("- line %d: a caption of %d sentences (three at most): %s..." % (i, n, cap))
-    if not (qt or tilde or missing or untracked or bare or img_missing or img_raster or long_captions(body)):
+    detached, captions_unchecked = detached_captions(md_text, args.reader)
+    for i, cap in detached:
+        hard.append("caption line printed as a paragraph")
+        R.append("- line %d: the caption line '%s' is not attached to a table, so it prints as a paragraph, and its table shows only a number. Put the line directly after the table, inside the table's div when it has one." % (i, cap if len(cap) <= 80 else cap[:80] + "..."))
+    if captions_unchecked:
+        R.append("- The caption lines were not checked: %s." % captions_unchecked)
+    if not (qt or tilde or missing or untracked or bare or img_missing or img_raster or long_captions(body) or detached or captions_unchecked):
         R.append("- Quoted titles match their headings; every cited path and image exists.")
     R.append("")
 

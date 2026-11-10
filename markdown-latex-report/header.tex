@@ -14,6 +14,45 @@
 \renewcommand{\arraystretch}{1.15}
 \setlength{\arrayrulewidth}{0.3pt}
 
+% ---- babel's bidirectional pass on table cells that colortbl repackages ----
+% Pandoc loads babel with bidi=basic for every document that has a lang.
+% babel's bidirectional pass (Babel.bidi) then runs on each list of nodes
+% before luaotfload shapes it, and its code relies on that order. LuaTeX turns
+% a hyphen typed inside a word into a discretionary, and the hyphen glyph is
+% the only node of the discretionary's replacement list until the list is
+% shaped; the pass reads the first node of that list as a glyph. colortbl
+% sets each l, c or r cell in a box and then unpacks the box into the cell, so
+% TeX packages the cell's nodes twice, and the second time the pass gets
+% nodes that are already shaped. Where the font kerns the hyphen with the
+% letter before it (TeX Gyre Pagella does for "r-" and "v-"), the replacement
+% list then starts with the kern, babel's Lua code raises an error, and the
+% build stops. An author "Miller-Oats" does this in the tabular of \maketitle,
+% and so does such a hyphen in a table row that consists of one bold cell,
+% which the filter sets as a label in a \multicolumn l cell. babel 24.1 with
+% colortbl 1.0f, in TeX Live 2023, and babel 26.16 with colortbl 1.0m, both
+% of 2026, have this code.
+%
+% The function below returns a list unchanged when it finds such a
+% discretionary in it: the pass already ran on that list when TeX packaged
+% it the first time. Every other list goes to babel's pass as before. babel's
+% callbacks look Babel.bidi up at each call, so the replacement takes effect.
+% The second author of test/REPORT.md has such a hyphen, so the fixture's
+% build stops if a later babel calls its pass in another way.
+\AtBeginDocument{\directlua{
+  if Babel and Babel.bidi then
+    local glyph, disc = node.id("glyph"), node.id("disc")
+    local bidi = Babel.bidi
+    Babel.bidi = function(head, ...)
+      for d in node.traverse_id(disc, head) do
+        if d.subtype == 2 and not (d.replace and d.replace.id == glyph) then
+          return head
+        end
+      end
+      return bidi(head, ...)
+    end
+  end
+}}
+
 % Two-line subtitle helper: each line stays centered in the title block.
 % No vspace between lines (so they read as one breath); \par alone for the
 % break opportunity.

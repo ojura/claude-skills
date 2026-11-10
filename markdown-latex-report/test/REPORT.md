@@ -1,9 +1,13 @@
 % Pop-Time Performance Engineering: A Systematic Study of Toaster Firmware Latency Reduction at Scale
-% Dr. Reginald Q. Butterworth III, Senior Principal Toaster Architect; Fenwick Oats, Performance Research Lead
+% Dr. Reginald Q. Butterworth III, Senior Principal Toaster Architect; Fenwick Miller-Oats, Performance Research Lead
 % 25 May 2026
 
 <!-- The language makes babel load the British hyphenation patterns through bblopts.cfg and
 hyph-en-gb.tex; the log line "Hyphen rules for 'british' set to \l@ukenglish" shows it. -->
+
+<!-- The second author's surname has a hyphen after an "r", a pair that TeX Gyre Pagella kerns.
+Without the wrapper around babel's bidirectional pass in header.tex, the build stops at the title
+with a Lua error. -->
 
 ---
 lang: en-GB
@@ -1002,10 +1006,11 @@ informative.
 
 # Appendix C: Notation and Abbreviations
 
-The following table defines notation used throughout this report.
+Table\ \ref{tbl:notation} defines the notation used throughout this report.
 
 <!-- The div gives the table the widths of its separator dashes, about one quarter and three
-quarters, instead of widths computed from its content. -->
+quarters, instead of widths computed from its content. The caption line is inside the div,
+directly after the table: after the closing fence pandoc would read it as a paragraph. -->
 
 ::: {.widths-from-dashes}
 
@@ -1028,6 +1033,8 @@ quarters, instead of widths computed from its content. -->
 | darkness score        | Normalised [0.0, 1.0] measure of bread surface colour          |
 | thermal soak          | Time for heat to penetrate bread to target internal temperature |
 | the cliff             | Performance discontinuity at 38.5% bread moisture content      |
+
+Table: Notation and abbreviations of this report. {#tbl:notation}
 
 :::
 

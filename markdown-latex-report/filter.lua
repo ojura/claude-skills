@@ -701,9 +701,12 @@ end
 -- gives the columns 1/6, 1/3 and 1/2 of the table width. Pandoc reads these
 -- widths (ColWidth in the colspecs) only when a line of the table is longer
 -- than --columns, 72 characters by default; a table without them keeps the
--- widths from its content. pandoc visits a table before the div around it,
--- so a first filter pass marks the tables (see the end of this file) and
--- the Table function reads the mark.
+-- widths from its content. The table's caption line stands inside the div,
+-- directly after the table: pandoc attaches a caption to the table that
+-- directly precedes or follows it, and a line after the closing fence is a
+-- paragraph. pandoc visits a table before the div around it, so a first
+-- filter pass marks the tables (see the end of this file) and the Table
+-- function reads the mark.
 local WIDTHS_CLASS = "widths-from-dashes"
 
 local function mark_widths_from_dashes(div)
