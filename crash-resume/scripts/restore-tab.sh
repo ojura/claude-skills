@@ -8,6 +8,14 @@ if (( $# < 3 )) || [[ $2 != proxy && $2 != direct ]]; then
   print -u2 "usage: restore-tab.sh <team-name> <proxy|direct> <claude args...>"
   exec zsh -i
 fi
+# claude --resume takes a full session uuid or a title. A uuid prefix counts as a title that
+# matches nothing, and claude then starts a new, empty session instead of the one meant.
+for (( i = 3; i < $#; i++ )); do
+  if [[ ${@[i]} == --resume && ${@[i+1]} =~ '^[0-9a-f-]+$' && ! ${@[i+1]} =~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' ]]; then
+    print -u2 "restore-tab: --resume ${@[i+1]} is part of a session id; give the full uuid"
+    exec zsh -i
+  fi
+done
 export CLAUDE_INTERNAL_ASSISTANT_TEAM_NAME=$1
 if [[ $2 == proxy ]] && ! source ~/.local/bin/proxy-codex.sh; then
   print -u2 "restore-tab: the proxy did not start, so claude was not started"
