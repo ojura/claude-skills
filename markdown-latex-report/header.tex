@@ -252,7 +252,7 @@
 % atomic tokens that won't break to fit narrow columns. Workaround: the
 % pandoc Lua filter (filter.lua) rewrites \texttt{...} content to insert
 % break opportunities at separators (::, ., /, () and camelCase / _ / -
-% boundaries. These carry a RANKED penalty (see the ladder at WORD_BREAK
+% boundaries. Each break has a RANKED penalty (see the ladder at WORD_BREAK
 % in filter.lua): "/" and spaces outrank a within-identifier "_", so a
 % path or compound name wraps at its segment boundary and stays whole on
 % the next line when it fits. Identifiers without any natural break may
@@ -444,7 +444,7 @@
 \renewcommand{\floatpagefraction}{0.8}
 \makeatletter
 \setlength{\@fptop}{0pt}
-% PDF bookmarks carry the section numbers and go three levels deep.
+% PDF bookmarks show the section numbers and go three levels deep.
 \@ifpackageloaded{bookmark}{\bookmarksetup{numbered,depth=3}}{}
 \makeatother
 

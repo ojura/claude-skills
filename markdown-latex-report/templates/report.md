@@ -24,10 +24,10 @@ each part and do not reach the PDF. Conventions this file follows:
   recommendations before the evidence chapters; limits last.
 - One name per concept, defined in the terms appendix; the same symbol for the
   same quantity, in math mode ($t_r$, $d_{\mathrm{int}}$).
-- A fact carries its citation: `repository/path/file.cpp:118-129` at a commit.
-  Cite a file in full once in a parenthesis; inside one sentence the short form
-  `:139-149` may follow. Name a directory once and list its files by name
-  when a sentence cites several.
+- A fact is followed by its citation: `repository/path/file.cpp:118-129` at a
+  commit. Cite a file in full once in a parenthesis; inside one sentence the
+  short form `:139-149` may follow. Name a directory once and list its files
+  by name when a sentence cites several.
 - A heading is a plain label of its section's content, with its label:
   `## Served-pose age {#sec:age}`. Refer to a section as
   `Section\ \ref{sec:age} (Served-pose age)`; the backslash-space is a
@@ -140,7 +140,7 @@ numbers and the files under the evidence directory. -->
 
 # Evidence index {.appendix #sec:evidence}
 
-<!-- The first appendix heading carries the class appendix: from here the
+<!-- The first appendix heading has the class appendix: from here the
 headings are lettered A, B, C and figures and tables are numbered A.1, A.2.
 The index lists each file the text cites by name, its path and the section
 that cites it; `make check` reports cited paths that are missing or untracked. -->

@@ -510,7 +510,7 @@ local function add_breaks_to_latex(s)
           -- inserted) BEFORE the Table filter renders the cell and re-runs
           -- this pass over the same \texttt{}. Without the guard the breaks
           -- get inserted twice (doubled \penalty/\allowbreak nodes). If the
-          -- body already carries break markers, pass it through untouched;
+          -- body already contains break markers, pass it through untouched;
           -- otherwise insert them. This is also order-independent: whichever
           -- pass reaches a still-unbroken body does the work.
           if body:find("\\penalty", 1, true) or body:find("\\allowbreak", 1, true) then
@@ -1037,8 +1037,8 @@ end
 
 -- A number followed by a space and a unit, as in "28 ms", "1,000 mm" or
 -- "5 percent", keeps the two on one line: the space becomes U+00A0, which
--- the LaTeX writer prints as a tie. The unit may carry trailing punctuation
--- ("ms," "s)."), and the number a leading bracket or a minus sign.
+-- the LaTeX writer prints as a tie. Punctuation may follow the unit ("ms,"
+-- "s)."), and a bracket or a minus sign may precede the number.
 local UNITS = {}
 for u in ([[ms µs us ns s min h Hz kHz MHz GHz mHz mm cm m km mm/s m/s km/h
   rad rad/s mrad deg ° °/s °C mdeg cdeg percent % pt px dpi bit bits kbit Mbit

@@ -175,9 +175,10 @@ after regenerating them.
   top, or a `---` YAML metadata block. `templates/report.md` has a YAML block
   with the fields a long report needs: `lang: en-GB`, `papersize: a4`,
   `numbersections: true`, `graphics: true`, `hyphenation: [...]`.
-- Headings carry labels: `## Served-pose age {#sec:age}`. Refer to a section
-  as `Section\ \ref{sec:age} (Served-pose age)`: the backslash-space is a
-  no-break space in pandoc Markdown, and `Section~\ref` prints a literal tilde.
+- Give every heading a label: `## Served-pose age {#sec:age}`. Refer to a
+  section as `Section\ \ref{sec:age} (Served-pose age)`: the backslash-space
+  is a no-break space in pandoc Markdown, and `Section~\ref` prints a literal
+  tilde.
   The same for `Figure\ \ref{fig:x}`, `Table\ \ref{tbl:x}` and
   `Appendix\ \ref{sec:x}`.
 - Appendices: give the first appendix heading the class `appendix`
@@ -283,12 +284,13 @@ counted; `templates/report.md` is laid out on them.
   file to the prose checker (`--terms`) to find the strays.
 - State a fact once and refer to it. A number that appears in four places
   drifts into three values; a limitation repeated in every chapter is skipped
-  in each. The one statement carries the citation; the others say "(Section N)".
+  in each. Put the citation at the one statement; the other places say
+  "(Section N)".
 - One finding per paragraph, under 200 words; one idea per sentence, under
   about 25 words. A paragraph that holds the mechanism, the measurement and
   the recommendation is three paragraphs.
-- Every fact carries its citation, as `repository/path/file.cpp:118-129` at a
-  commit. Cite a file in full once in a parenthesis; inside the same sentence
+- Cite every fact, as `repository/path/file.cpp:118-129` at a commit. Cite a
+  file in full once in a parenthesis; inside the same sentence
   the short form `:139-149` may follow. When one sentence cites three files of
   one directory, name the directory once and the files by name, or the line
   stretches around the paths. Keep the citation out of the sentence's first
