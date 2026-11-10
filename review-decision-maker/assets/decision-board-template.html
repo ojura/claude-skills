@@ -248,6 +248,7 @@
     }
 
     .stat-button:hover { border-color: var(--border-strong); }
+    .stat-button[hidden] { display: none; }
     .stat-button[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 
     .stat-mark {
@@ -718,6 +719,15 @@
     .viewer-stage { flex: 1 1 auto; overflow: auto; background: #64748b; text-align: center; }
     .viewer-stage canvas { display: inline-block; margin: 12px; background: #fff; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35); }
     .viewer-stage .figure-art { margin: 12px; }
+    /* A zoomed page: the canvas under it holds the whole page at up to 16 million pixels, which the browser
+       moves smoothly; this canvas holds the visible part (and a quarter of the view around it) at full
+       resolution, and is redrawn when the page stops moving. */
+    .viewer-stage { position: relative; }
+    .viewer-stage #viewer-detail { position: absolute; display: block; margin: 0; box-shadow: none; pointer-events: none; }
+    /* The variant the finding's ruling picks: a frame in the ruling's colour, drawn in the 12 px margin
+       around the picture (an outline takes no room, so the picture stays where it is). */
+    .viewer-stage canvas.picked, .viewer-stage .figure-art.picked img {
+      box-shadow: 0 0 0 2px #0b1220, 0 0 0 9px var(--row-choice, var(--accent)), 0 0 0 11px #0b1220; }
     .viewer-caption { margin: 0; padding: 0.4rem 0.8rem 0.6rem; font-size: 0.86rem; }
 
     .figure-dialog::backdrop { background: rgba(0, 0, 0, 0.74); }
@@ -1066,6 +1076,92 @@
       .figure-dialog { display: none; }
       .figure-open img { max-height: 14rem; }
     }
+
+    /* The progress panel as one compact line. */
+    .progress-panel { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem 0.9rem;
+      padding: 0.35rem 0.8rem; margin-bottom: 0.5rem; }
+    .progress-heading { margin: 0; gap: 0.5rem; flex: 0 0 auto; }
+    .progress-heading strong { font-size: 0.9rem; }
+    .progress-track { flex: 1 1 8rem; min-width: 6rem; height: 0.4rem; }
+    .summary-stats { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0; flex: 0 1 auto; }
+    .stat-button { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.12rem 0.55rem;
+      border-radius: 999px; }
+    .stat-mark { width: 0.4rem; height: 0.85rem; }
+    .stat-value { font-size: 0.85rem; }
+    .stat-label { font-size: 0.78rem; }
+    /* The viewer's bar and caption keep one height whatever the variant's text, so that the
+       picture area, and with it the picture's scale and place, stay the same when the arrow keys switch. */
+    .viewer-bar { flex-wrap: nowrap; height: 3.6rem; box-sizing: border-box; overflow: hidden; }
+    /* The viewer is a column: bar, picture area, caption. Only the picture area gives way, and its size does
+       not depend on the picture: a zoomed page thousands of pixels tall used to shrink the bar and squash its title. */
+    .figure-dialog > .viewer-bar { flex: 0 0 auto; }
+    .figure-dialog > .viewer-stage { flex: 1 1 0; min-height: 0; }
+    .viewer-bar > .viewer-nav, .viewer-bar > .viewer-zoom, .viewer-bar > .button, .viewer-bar > .viewer-hint,
+    .viewer-bar > .viewer-loading { flex-shrink: 0; white-space: nowrap; }
+    .viewer-label { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .viewer-caption { flex: 0 0 auto; height: 5.6em; overflow-y: auto; line-height: 1.35; }
+    /* The finding in the viewer bar: as much of it as fits, then the variant's label. */
+    .viewer-finding { flex: 1 1 auto; min-width: 0; height: 100%; display: flex; align-items: center; gap: 1rem; }
+    .viewer-finding .vq-count { display: inline-flex; align-items: baseline; gap: 0.35rem; white-space: nowrap; flex: 0 0 auto; }
+    .viewer-finding .vq-word { color: var(--text-secondary); }
+    /* Dimmer than the number in both themes: the secondary text colour mixed toward the background, so dark grey
+       in the dark theme and light grey in the light theme. */
+    .viewer-finding .vq-total { color: color-mix(in srgb, var(--text-secondary) 60%, var(--surface)); }
+    .viewer-finding .vq-word { font-size: 1rem; font-weight: 650; }
+    .viewer-finding .vq-count .vq-num, .viewer-finding .vq-total { font-size: 1.9rem; line-height: 1; font-weight: 800;
+      font-variant-numeric: tabular-nums; }
+    .viewer-finding .vq-total { font-weight: 700; }
+    .viewer-finding .vq-title { flex: 1 1 auto; min-width: 14rem; margin-left: 0.3rem; font-weight: 700;
+      line-height: 1.2; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+    /* The variant's label: up to two lines, like the finding's title. */
+    .viewer-bar .viewer-label { flex: 0 0 auto; max-width: 26%; font-weight: 650; color: var(--text-secondary);
+      white-space: normal; line-height: 1.2; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2; }
+    /* The rulings dock, floating over the right of the viewer; it does not change the picture's place. */
+    .viewer-dock { position: absolute; top: 4.6rem; right: 1.4rem; width: 20rem; max-height: calc(100% - 12rem);
+      display: flex; flex-direction: column; z-index: 5; border: 1px solid var(--border-strong); border-radius: 0.6rem;
+      background: color-mix(in srgb, var(--surface) 94%, transparent); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); }
+    .viewer-dock .dock-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+      padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border); }
+    .viewer-dock .dock-head strong { font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .viewer-dock .dock-toggle { padding: 0.15rem 0.55rem; font-size: 0.78rem; }
+    .viewer-dock .dock-body { overflow-y: auto; padding: 0.5rem 0.6rem 0.6rem; display: flex; flex-direction: column; gap: 0.35rem; }
+    .viewer-dock[data-collapsed="true"] .dock-body { display: none; }
+    .viewer-dock[data-collapsed="true"] { width: auto; }
+    .dock-choices { display: flex; flex-direction: column; gap: 0.3rem; }
+    .dock-choice { text-align: left; padding: 0.35rem 0.5rem; border: 1px solid var(--control-border); border-radius: 0.45rem;
+      background: var(--surface-raised); cursor: pointer; font-size: 0.82rem; line-height: 1.3; }
+    .dock-choice:hover { border-color: var(--accent); }
+    /* The chosen ruling: a solid ring, 3 px with the button's own border, drawn outside it so the list does not move. */
+    .dock-choice[aria-pressed="true"] { border-color: var(--row-choice, var(--accent)); box-shadow: 0 0 0 2px var(--row-choice, var(--accent)); }
+    .dock-choice b { display: block; font-size: 0.88rem; }
+    /* The rulings the variant on screen stands for: a light tint in the ruling's colour, and a dashed border
+       on those not chosen (the chosen one keeps its solid ring). */
+    .dock-choice[data-shown="true"] { background: color-mix(in srgb, var(--row-choice, var(--accent)) 12%, var(--surface-raised)); }
+    .dock-choice[data-shown="true"]:not([aria-pressed="true"]) { border-style: dashed; border-color: var(--row-choice, var(--accent)); }
+    .dock-note-label { font-size: 0.75rem; color: var(--text-secondary); margin-top: 0.2rem; }
+    .dock-note { width: 100%; box-sizing: border-box; font: inherit; font-size: 0.82rem; resize: vertical; }
+    .viewer-stage, .viewer-dock .dock-body, .viewer-caption { overscroll-behavior: contain; }
+    /* The bar's room goes to the finding's numbers, the variant's label (never shortened below two lines of
+       26% of the bar) and the title, before the key hint: the hint wraps into up to three small lines, and in a
+       bar narrower than 1500 px a "Keys" button with the same list as its tooltip takes its place. */
+    .viewer-bar { container-type: inline-size; }
+    .viewer-bar > .viewer-hint { flex: 0 1 24rem; min-width: 12rem; white-space: normal; font-size: 0.7rem; line-height: 1.2;
+      overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+    .viewer-bar > .viewer-keys { display: none; flex-shrink: 0; }
+    @container (max-width: 1500px) {
+      .viewer-bar > .viewer-hint { display: none; }
+      .viewer-bar > .viewer-keys { display: inline-flex; }
+    }
+    /* "loading full resolution" floats over the top left of the picture area, outside the bar's row, so that
+       showing it (on opening a page stored beside the board, or zooming in) leaves the finding's title its width. */
+    .viewer-bar > .viewer-loading { position: absolute; top: 4.1rem; left: 1rem; z-index: 6; padding: 0.2rem 0.6rem;
+      border-radius: 999px; background: color-mix(in srgb, var(--surface) 92%, transparent); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+      font-size: 0.8rem; pointer-events: none; }
+    .viewer-stage { cursor: grab; }
+    .viewer-stage.dragging { cursor: grabbing; }
+    .viewer-loading { flex: 0 0 auto; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.75rem;
+      color: var(--text); background: var(--warning-soft, rgba(245, 158, 11, 0.25)); white-space: nowrap; }
   </style>
 </head>
 <body data-density="comfortable">
@@ -1234,7 +1330,9 @@
 
   <dialog class="figure-dialog" id="figure-dialog" aria-label="Enlarged figure">
     <div class="viewer-bar">
+      <span class="viewer-finding" id="viewer-finding"></span>
       <span class="viewer-label" id="viewer-label"></span>
+      <span class="viewer-loading" id="viewer-loading" hidden>loading full resolution</span>
       <span class="viewer-nav">
         <button class="button" id="viewer-prev" type="button" aria-label="Previous variant (Left arrow)">&#9664;</button>
         <span id="viewer-count"></span>
@@ -1246,14 +1344,27 @@
         <button class="button" id="viewer-zoom-in" type="button" aria-label="Zoom in (plus)">+</button>
       </span>
       <button class="button" id="viewer-aids" type="button" aria-label="Show or hide the visual aids (A)">Visual aids: On</button>
-      <span class="viewer-hint">&#8592; &#8594; variants &middot; + &minus; 0 zoom &middot; A aids</span>
+      <span class="viewer-hint">&#8592; &#8594; variants &middot; &#8593; &#8595; figures and findings &middot; PgUp PgDn findings &middot; scroll or + &minus; 0 zoom (Ctrl finer), drag to move &middot; A aids &middot; D rulings &middot; W S ruling &middot; Space rule this variant</span>
+      <button class="button viewer-keys" type="button" title="← → variants · ↑ ↓ figures and findings · PgUp PgDn findings · scroll or + − 0 zoom (Ctrl finer), drag to move · A aids · D rulings · W S ruling · Space rule this variant" aria-label="Keys: ← → variants · ↑ ↓ figures and findings · PgUp PgDn findings · scroll or + − 0 zoom (Ctrl finer), drag to move · A aids · D rulings · W S ruling · Space rule this variant">Keys</button>
       <form method="dialog"><button class="button" type="submit">Close</button></form>
     </div>
     <div class="viewer-stage" id="viewer-stage">
       <canvas id="viewer-canvas" hidden></canvas>
+      <canvas id="viewer-detail" hidden></canvas>
       <span class="figure-art" id="viewer-raster"><img id="figure-dialog-image" alt=""></span>
     </div>
     <p class="viewer-caption" id="figure-dialog-caption"></p>
+    <aside class="viewer-dock" id="viewer-dock" aria-label="Rulings of this finding">
+      <div class="dock-head">
+        <strong id="dock-title">Rulings</strong>
+        <button class="button dock-toggle" id="dock-toggle" type="button" aria-label="Hide or show the rulings (D)">Hide (D)</button>
+      </div>
+      <div class="dock-body" id="dock-body">
+        <div class="dock-choices" id="dock-choices"></div>
+        <label class="dock-note-label" for="dock-note">Note</label>
+        <textarea class="dock-note" id="dock-note" rows="3" placeholder="Reason, owner, or follow-up"></textarea>
+      </div>
+    </aside>
   </dialog>
   @@EMBEDDED_FILES@@
 
@@ -1269,9 +1380,15 @@
     const FINDINGS = DATA.findings;
     const FINDING_BY_ID = new Map(FINDINGS.map((finding) => [finding.id, finding]));
     const DATASET_SIGNATURE = DATA.dataset_signature;
+    // Every build of the findings has its own dataset signature, and its rulings and notes are saved under it.
+    // A board that is rebuilt as its material changes names itself with board_id; its rulings and notes are
+    // then saved under that name, so a rebuilt board keeps the rulings it still offers and the notes of the
+    // findings it still has.
     const STORAGE_KEY = DATA.embedded_snapshot_id
       ? `branch-review-findings-snapshot-v1:${DATASET_SIGNATURE}:${DATA.embedded_snapshot_id}`
-      : `branch-review-findings-v1:${DATASET_SIGNATURE}`;
+      : DATA.board_id
+        ? `decision-board-v1:${DATA.board_id}`
+        : `branch-review-findings-v1:${DATASET_SIGNATURE}`;
     const DECISION_VALUES = [@@DECISION_VALUES_JS@@];
     // Decisions that some finding offers as one of its own options (such as a
     // suggestion "b"); a finding with options offers only its own ones of these.
@@ -1364,16 +1481,49 @@
       setControlsStuck(controlsAreSticky && passedSentinel);
     }
 
+    // A board that has just been given a board_id finds its earlier work under its dataset signature. The
+    // state saved by this very build there is taken over; states of other builds are left alone, because
+    // their findings can be another board's.
+    function earlierBuildState() {
+      if (!DATA.board_id) return null;
+      try {
+        const parsed = JSON.parse(localStorage.getItem(`branch-review-findings-v1:${DATASET_SIGNATURE}`));
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch (error) {
+        return null;
+      }
+    }
+
+    // Keep the rulings that this build still offers, and the notes of the findings it still has.
+    function carriedOver(parsed) {
+      const decisions = {};
+      for (const [id, value] of Object.entries(parsed.decisions || {})) {
+        if (FINDING_BY_ID.has(id) && document.querySelector(`input[name="decision-${CSS.escape(id)}"][value="${CSS.escape(value)}"]`))
+          decisions[id] = value;
+      }
+      const notes = {};
+      for (const [id, text] of Object.entries(parsed.notes || {})) if (FINDING_BY_ID.has(id)) notes[id] = text;
+      return {decisions, notes};
+    }
+
     function loadState() {
       try {
-        const stored = localStorage.getItem(STORAGE_KEY);
-        if (!stored) {
+        let stored = localStorage.getItem(STORAGE_KEY);
+        let parsed = stored ? JSON.parse(stored) : (DATA.embedded_snapshot_id ? null : earlierBuildState());
+        if (!parsed) {
           setSaveMessage(DATA.embedded_snapshot_id ? 'Loaded embedded decisions' : 'No local decisions yet');
           return;
         }
-        const parsed = JSON.parse(stored);
         if (parsed.datasetSignature !== DATASET_SIGNATURE) {
-          setSaveMessage('Local save belongs to another dataset');
+          const kept = carriedOver(parsed);
+          state = {
+            ...defaultState(),
+            theme: parsed.theme || defaultState().theme,
+            density: parsed.density || defaultState().density,
+            decisions: {...defaultState().decisions, ...kept.decisions},
+            notes: {...defaultState().notes, ...kept.notes}
+          };
+          setSaveMessage(`Kept ${Object.keys(kept.decisions).length} rulings and ${Object.keys(kept.notes).length} notes from an earlier build of this board`);
           return;
         }
         state = {
@@ -1392,7 +1542,7 @@
     function storedState() {
       try {
         const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY));
-        return parsed && typeof parsed === 'object' && parsed.datasetSignature === DATASET_SIGNATURE ? parsed : null;
+        return parsed && typeof parsed === 'object' ? parsed : null;
       } catch (error) {
         return null;
       }
@@ -1429,17 +1579,16 @@
       }
     }
 
-    // Take the rulings and notes stored by another tab of this board, except those this tab has changed and
-    // not saved yet.
+    // Take the rulings and notes stored by another tab, except those this tab has changed and not saved yet.
+    // The open viewer stays where it is; only its frame and the dock follow a new ruling of its finding.
     function adoptStored(parsed) {
-      const decisions = parsed.decisions || {};
-      const notes = parsed.notes || {};
+      const kept = carriedOver(parsed);
       let changed = false;
       for (const finding of FINDINGS) {
         const id = finding.id;
         const row = rowById.get(id);
-        if (!unsaved.decisions.has(id) && Object.hasOwn(decisions, id) && decisions[id] !== state.decisions[id]) {
-          state.decisions[id] = decisions[id];
+        if (!unsaved.decisions.has(id) && Object.hasOwn(kept.decisions, id) && kept.decisions[id] !== state.decisions[id]) {
+          state.decisions[id] = kept.decisions[id];
           const decision = currentDecision(id);
           row.dataset.decision = decision;
           markChosenOption(row, decision);
@@ -1447,26 +1596,30 @@
           if (radio) radio.checked = true;
           changed = true;
         }
-        if (!unsaved.notes.has(id) && Object.hasOwn(notes, id) && (notes[id] || '') !== (state.notes[id] || '')) {
-          state.notes[id] = notes[id];
+        if (!unsaved.notes.has(id) && Object.hasOwn(kept.notes, id) && (kept.notes[id] || '') !== (state.notes[id] || '')) {
+          state.notes[id] = kept.notes[id];
           const note = row.querySelector('textarea[data-note-id]');
           if (note) {
-            note.value = notes[id] || '';
+            note.value = kept.notes[id] || '';
             resizeNote(note);
           }
+          if (figureDialog.open && viewer.findingId === id) dockNote.value = kept.notes[id] || '';
           changed = true;
         }
       }
       if (!changed) return;
       updateSummary();
       applyFilters();
+      if (figureDialog.open) {
+        markDock();
+        markPicked();
+      }
     }
 
     window.addEventListener('storage', (event) => {
       if (event.storageArea !== localStorage || event.key !== STORAGE_KEY || !event.newValue) return;
       try {
-        const parsed = JSON.parse(event.newValue);
-        if (parsed && parsed.datasetSignature === DATASET_SIGNATURE) adoptStored(parsed);
+        adoptStored(JSON.parse(event.newValue));
       } catch (error) {
         console.warn('Cannot read the decisions another tab saved', error);
       }
@@ -1993,7 +2146,7 @@
       state.decisions = nextDecisions;
       state.notes = nextNotes;
       for (const entry of preview.entries) pendingSaveIds.add(entry.id);
-      // An import that replaces the review work sets every question; a merge only the imported ones.
+      // An import that replaces the review work sets every finding; a merge only the imported ones.
       for (const id of mode === 'replace' ? FINDINGS.map((finding) => finding.id) : preview.entries.map((entry) => entry.id)) {
         unsaved.decisions.add(id);
         unsaved.notes.add(id);
@@ -2072,6 +2225,7 @@
       unsaved.decisions.add(id);
       rowById.get(id).dataset.decision = radio.value;
       markChosenOption(rowById.get(id), radio.value);
+      if (figureDialog.open && viewer.findingId === id) { markDock(); markPicked(); }
       const decisionFilterWouldHide = controls.decision.value !== 'all' && controls.decision.value !== radio.value;
       const hideDecidedWouldHide = controls.hideDecided.checked && radio.value !== 'undecided';
       if (radio.value !== 'undecided' && (decisionFilterWouldHide || hideDecidedWouldHide)) pinnedFindingId = id;
@@ -2204,6 +2358,15 @@
       return pdfjsPromise;
     }
 
+    // All documents share pdf.js's one worker, and destroying a document also takes down pdf.js's connection to
+    // it while the destroy runs: a document asked for meanwhile fails ("the worker is being destroyed"). So
+    // documents are destroyed one after another, and a new one is asked for only after those destroys.
+    let documentsDestroyed = Promise.resolve();
+    function destroyDocuments(loadings) {
+      documentsDestroyed = documentsDestroyed.then(() => Promise.all(
+        loadings.map((loading) => loading.then((pdf) => pdf && pdf.destroy()).catch(() => {}))));
+    }
+
     const vectorDocuments = new Map();
     function vectorDocument(file) {
       if (!vectorDocuments.has(file)) {
@@ -2211,7 +2374,9 @@
           const library = await loadPdfjs();
           const element = document.getElementById(`vector-file-${file}`);
           if (!library || !element) return null;
-          return library.getDocument({data: new Uint8Array(await base64Bytes(element.textContent))}).promise;
+          const bytes = new Uint8Array(await base64Bytes(element.textContent));
+          await documentsDestroyed;
+          return library.getDocument({data: bytes}).promise;
         })().catch((error) => {
           console.warn('The vector figures could not be read', error);
           vectorDocuments.delete(file);   // the next time, try again
@@ -2219,6 +2384,39 @@
         }));
       }
       return vectorDocuments.get(file);
+    }
+
+    // A PDF stored beside the board as a script that puts its bytes (base64) into
+    // window.__boardPdf[path]. A script element can load a local file where fetch cannot.
+    const externalDocuments = new Map();
+    function externalDocument(path) {
+      if (!externalDocuments.has(path)) {
+        externalDocuments.set(path, (async () => {
+          const library = await loadPdfjs();
+          if (!library) return null;
+          window.__boardPdf = window.__boardPdf || {};
+          if (!window.__boardPdf[path]) {
+            await new Promise((resolve, reject) => {
+              const element = document.createElement('script');
+              element.src = path;
+              element.onload = resolve;
+              element.onerror = () => reject(new Error(`cannot load ${path}`));
+              document.head.appendChild(element);
+            });
+          }
+          const text = window.__boardPdf[path];
+          if (!text) throw new Error(`${path} did not provide its page`);
+          delete window.__boardPdf[path];
+          const bytes = new Uint8Array(await base64Bytes(text));
+          await documentsDestroyed;
+          return library.getDocument({data: bytes}).promise;
+        })().catch((error) => {
+          console.warn('The page could not be read', error);
+          externalDocuments.delete(path);
+          return null;
+        }));
+      }
+      return externalDocuments.get(path);
     }
 
     function figureOf(findingId, figureIndex) {
@@ -2243,9 +2441,14 @@
       figureDialogImage.style.width = viewer.zoom === 1 ? '' : `${Math.round(image.naturalWidth * viewer.zoom)}px`;
       figureDialogImage.style.maxWidth = viewer.zoom === 1 ? '' : 'none';
       figureDialogImage.style.maxHeight = viewer.zoom === 1 ? '' : 'none';
+      markPicked();
     }
 
-    async function showViewerEntry() {
+    // What the canvas holds: the finding, figure, variant and aids it was drawn for.
+    const drawnKey = () => `${viewer.findingId}|${viewer.figureIndex}|${viewer.index}|${state.aids}`;
+
+    // rezoom: the same variant at a new zoom. Its picture stays on screen, enlarged, until the sharp one is drawn.
+    async function showViewerEntry(rezoom = false) {
       const figure = figureOf(viewer.findingId, viewer.figureIndex);
       if (!figure) return;
       const opener = document.querySelector(
@@ -2256,8 +2459,19 @@
       document.getElementById('viewer-count').textContent = many ? `${viewer.index + 1} / ${viewer.entries.length}` : '';
       document.getElementById('viewer-prev').hidden = !many && !siblingFigure(-1);
       document.getElementById('viewer-next').hidden = !many && !siblingFigure(1);
-      figureDialogCaption.textContent = figure.caption || '';
+      figureDialogCaption.textContent = entry.caption || figure.caption || '';
+      showViewerItem();
+      showDock();
       const token = ++viewer.token;
+      if (viewer.task) { viewer.task.cancel(); viewer.task = null; }
+      if (viewer.prefetchFor !== shownVariant()) stopPrefetch();
+      setDetail(null);
+      rezoom = rezoom && viewer.drawn === drawnKey();
+      document.getElementById('viewer-loading').hidden = true;
+      if (entry.pdf_script || entry.raster) {
+        await showPanel(entry, token, rezoom);
+        return;
+      }
       const vector = entry.vector;
       const pdf = vector ? await vectorDocument(vector.file) : null;
       if (token !== viewer.token) return;
@@ -2265,28 +2479,434 @@
         showRaster(opener);
         return;
       }
-      const page = await pdf.getPage(state.aids ? vector.page : vector.plain_page);
+      await drawPdfPage(pdf, state.aids ? vector.page : vector.plain_page, token, rezoom);
+    }
+
+    // A variant stored beside the board as a picture and, optionally, a one-page PDF: the picture at once,
+    // then the PDF page as soon as pdf.js has drawn it. Both go onto the same canvas at the same pixel size,
+    // and the page is drawn on a canvas off screen and copied over in one step, so the swap moves nothing.
+    // An arrow key during loading switches at once: the old render is cancelled and its result is not shown.
+    const panelImages = new Map();
+    function panelImage(path) {
+      if (!panelImages.has(path)) {
+        const image = new Image();
+        image.src = path;
+        panelImages.set(path, image.decode().then(() => image).catch((error) => {
+          panelImages.delete(path);
+          throw error;
+        }));
+      }
+      return panelImages.get(path);
+    }
+
+    async function showPanel(entry, token, rezoom = false) {
+      const started = performance.now();
+      const loading = document.getElementById('viewer-loading');
+      viewerRaster.hidden = true;
+      let image;
+      try {
+        image = await panelImage(entry.raster);
+      } catch (error) {
+        console.warn('Cannot load the picture', entry.raster, error);
+        figureDialogCaption.textContent = `The picture ${entry.raster} did not load: the folders beside the board file are missing or incomplete.`;
+        return;
+      }
+      if (token !== viewer.token) return;
+      const scrolled = [viewerStage.scrollLeft, viewerStage.scrollTop];
+      viewerCanvas.style.width = '0px';
+      viewerCanvas.style.height = '0px';
+      figureDialogImage.style.width = '0px';
+      // The same fit as a vector page: the picture and its page have the same proportions.
+      const aspect = image.naturalWidth / image.naturalHeight;
+      viewer.fitBox = [viewerStage.clientWidth - 30, viewerStage.clientHeight - 30];
+      const boxWidth = Math.min(viewer.fitBox[0], viewer.fitBox[1] * aspect);
+      const cssWidth = Math.floor(boxWidth * viewer.zoom);
+      const cssHeight = Math.floor(boxWidth / aspect * viewer.zoom);
+      const density = Math.min(window.devicePixelRatio || 1, Math.sqrt(BASE_PIXELS / (cssWidth * cssHeight)));
+      const width = Math.floor(cssWidth * density), height = Math.floor(cssHeight * density);
+      const context = viewerCanvas.getContext('2d');
+      // At a new zoom of the PDF page already on screen, that page stays (enlarged) until it is drawn
+      // again; the picture would show for a moment in between.
+      const keep = rezoom && !!entry.pdf_script;
+      const key = variantKey(viewer.findingId, viewer.figureIndex, viewer.index, width, height);
+      const ready = entry.pdf_script && !keep ? prerendered.get(key) : null;
+      if (ready) {
+        viewerCanvas.width = width;
+        viewerCanvas.height = height;
+        viewerCanvas.style.width = `${cssWidth}px`;
+        viewerCanvas.style.height = `${cssHeight}px`;
+        [viewerStage.scrollLeft, viewerStage.scrollTop] = scrolled;
+        context.drawImage(ready, 0, 0);
+        viewer.drawn = drawnKey();
+        viewerCanvas.hidden = false;
+        markPicked();
+        loading.hidden = true;
+        const first = performance.now() - started;
+        viewer.panelTimes = {first, swap: first, entry: entry.label};
+        prefetchPictures();
+        schedulePrefetch(token);
+        return;
+      }
+      if (!keep) {
+        viewerCanvas.width = width;
+        viewerCanvas.height = height;
+      }
+      viewerCanvas.style.width = `${cssWidth}px`;
+      viewerCanvas.style.height = `${cssHeight}px`;
+      [viewerStage.scrollLeft, viewerStage.scrollTop] = scrolled;
+      if (!keep) {
+        context.imageSmoothingEnabled = width < image.naturalWidth * 1.5;   // enlarged pixels stay pixels
+        context.drawImage(image, 0, 0, width, height);
+        viewer.drawn = drawnKey();
+      }
+      viewerCanvas.hidden = false;
+      markPicked();
+      viewer.panelTimes = {first: performance.now() - started, swap: null, entry: entry.label};
+      prefetchPictures();
+      if (!entry.pdf_script) {
+        loading.hidden = true;
+        schedulePrefetch(token);
+        return;
+      }
+      loading.hidden = false;
+      // The full-resolution page being drawn ahead for this panel: wait for it.
+      const drawnAhead = keep ? null : await prefetchedPicture(key, token);
+      if (token !== viewer.token) return;
+      if (drawnAhead) {
+        context.drawImage(drawnAhead, 0, 0);
+        loading.hidden = true;
+        viewer.panelTimes.swap = performance.now() - started;
+        schedulePrefetch(token);
+        return;
+      }
+      // Start reading the full-resolution page only for a panel that stays on screen: quick arrow presses
+      // through large pages would otherwise read all of them at once.
+      await new Promise((resolve) => setTimeout(resolve, keep ? 0 : 350));
+      if (token !== viewer.token) return;
+      const pdf = await externalDocument(entry.pdf_script);
+      if (token !== viewer.token) return;
+      if (!pdf) {
+        loading.hidden = true;
+        figureDialogCaption.textContent = `${entry.caption || ''} (The page ${entry.pdf_script} did not load; this is its picture.)`;
+        return;
+      }
+      const page = await pdf.getPage(entry.page || 1);
       if (token !== viewer.token) return;
       const natural = page.getViewport({scale: 1});
-      const fit = Math.min((viewerStage.clientWidth - 30) / natural.width, (viewerStage.clientHeight - 30) / natural.height);
+      const viewport = page.getViewport({scale: width / natural.width});
+      const offscreen = document.createElement('canvas');
+      offscreen.width = width;
+      offscreen.height = height;
+      if (viewer.task) viewer.task.cancel();
+      const task = page.render({canvasContext: offscreen.getContext('2d'), viewport});
+      viewer.task = task;
+      try {
+        await task.promise;
+      } catch (error) {
+        if (!error || error.name !== 'RenderingCancelledException') console.warn('Cannot draw the page', error);
+        return;
+      }
+      if (token !== viewer.token) return;
+      if (viewerCanvas.width !== width || viewerCanvas.height !== height) {
+        viewerCanvas.width = width;
+        viewerCanvas.height = height;
+      }
+      context.drawImage(offscreen, 0, 0);
+      viewer.drawn = drawnKey();
+      loading.hidden = true;
+      viewer.panelTimes.swap = performance.now() - started;
+      const ratio = window.devicePixelRatio || 1;
+      if (density < ratio * 0.98) setDetail({page, scale: cssWidth * ratio / natural.width, ratio});
+      remember(key, offscreen);
+      schedulePrefetch(token);
+    }
+
+    // The page canvas's limit. Larger canvases are what made panning a zoomed page drop frames.
+    const BASE_PIXELS = 1.6e7;
+
+    // Pictures drawn ahead. After a variant is shown, the viewer draws off screen what the next key would show:
+    // the variants on either side (left and right arrows, at the current zoom), the matching variant of the
+    // figures above and below (up and down), and the first figure of the findings before and after (page up and
+    // down, and up past a finding's first figure: that finding's last figure), these at the zoom a figure
+    // opens with, then the rest of the figure's variants. A key then copies a finished picture onto the canvas.
+    // The pictures kept are the latest, up to 64 million pixels in all (a whole figure at the window's size). A
+    // picture over 8 million pixels (zoomed far in) and a page stored beside the board in a file over 30 MB are drawn only
+    // when shown.
+    const prerendered = new Map();
+    const PRERENDER_PIXELS = 8e6;
+    const PREFETCH_BYTES = 3e7;
+    const variantKey = (findingId, figureIndex, index, width, height) =>
+      `${findingId}|${figureIndex}|${index}|${state.aids}|${width}x${height}`;
+    const KEPT_PIXELS = 6.4e7;
+    function remember(key, canvas) {
+      if (canvas.width * canvas.height > PRERENDER_PIXELS) return;
+      prerendered.delete(key);
+      prerendered.set(key, canvas);
+      let total = 0;
+      for (const kept of prerendered.values()) total += kept.width * kept.height;
+      while (total > KEPT_PIXELS && prerendered.size > 1) {
+        const oldest = prerendered.keys().next().value;
+        total -= prerendered.get(oldest).width * prerendered.get(oldest).height;
+        prerendered.delete(oldest);
+      }
+    }
+    function copyOf(source) {
+      const copy = document.createElement('canvas');
+      copy.width = source.width;
+      copy.height = source.height;
+      copy.getContext('2d').drawImage(source, 0, 0);
+      return copy;
+    }
+    function stopPrefetch() {
+      if (viewer.prefetchTask) { viewer.prefetchTask.cancel(); viewer.prefetchTask = null; }
+      viewer.prefetchFor = null;
+      viewer.prefetchDone = null;
+    }
+    const shownVariant = () => `${viewer.findingId}|${viewer.figureIndex}|${viewer.index}`;
+
+    // Drawing ahead starts after the frame that shows the new picture: pdf.js draws a large photo in one step,
+    // which would otherwise hold that frame up. A key pressed before then stops it (the token changes).
+    function schedulePrefetch(token) {
+      requestAnimationFrame(() => setTimeout(() => { if (token === viewer.token) prefetchAround(token); }, 60));
+    }
+
+    // When the variant a key asks for is the one being drawn ahead, wait for that drawing instead of starting
+    // again; returns the finished picture, or null.
+    async function prefetchedPicture(key, token) {
+      if (viewer.prefetchFor !== shownVariant() || !viewer.prefetchDone) return null;
+      try {
+        await viewer.prefetchDone;
+      } catch (error) {
+        return null;
+      }
+      return token === viewer.token ? prerendered.get(key) || null : null;
+    }
+
+    // The pictures of the variants on either side, decoded ahead.
+    function prefetchPictures() {
+      for (const step of [1, -1, 2, -2]) {
+        const entry = viewer.entries[(viewer.index + step + 2 * viewer.entries.length) % viewer.entries.length];
+        if (entry && entry.raster) panelImage(entry.raster).catch(() => {});
+      }
+    }
+
+    // What the next keys would show: [findingId, figureIndex, variant, zoom], nearest first.
+    function prefetchTargets() {
+      const targets = [];
+      const count = viewer.entries.length;
+      // the variants of this figure, nearest first: one and two to the right and left now, the rest at the end
+      const ring = [];
+      for (let step = 1; step <= Math.floor(count / 2); step += 1) {
+        ring.push((viewer.index + step) % count);
+        if (count - step !== step) ring.push((viewer.index - step + count) % count);
+      }
+      for (const index of ring.slice(0, 4)) targets.push([viewer.findingId, viewer.figureIndex, index, viewer.zoom]);
+      const figures = (FINDING_BY_ID.get(viewer.findingId) || {}).figures || [];
+      for (const step of [1, -1]) {
+        const next = viewer.figureIndex + step;
+        if (next < 0 || next >= figures.length) continue;
+        const entries = entriesOf(figures[next]);
+        targets.push([viewer.findingId, next, matchingIndex(viewer.entries[viewer.index], viewer.index, entries, viewer.findingId), 1]);
+      }
+      const order = viewerOrder();
+      const at = order.findIndex((row) => row.dataset.findingId === viewer.findingId);
+      for (const step of [1, -1]) {
+        const row = order[at + step];
+        if (at < 0 || !row) continue;
+        const id = row.dataset.findingId;
+        const other = FINDING_BY_ID.get(id).figures;
+        targets.push([id, 0, activeIndex(id, entriesOf(other[0])), 1]);
+        if (step < 0 && other.length > 1) targets.push([id, other.length - 1, activeIndex(id, entriesOf(other[other.length - 1])), 1]);
+      }
+      for (const index of ring.slice(4)) targets.push([viewer.findingId, viewer.figureIndex, index, viewer.zoom]);
+      return targets;
+    }
+
+    // Draw the pictures of prefetchTargets one after the other, while the variant on screen stays.
+    async function prefetchAround(token) {
+      const fitBox = viewer.fitBox;
+      if (!fitBox) return;
+      const ratio = window.devicePixelRatio || 1;
+      for (const [findingId, figureIndex, index, zoom] of prefetchTargets()) {
+        if (token !== viewer.token) return;
+        const entry = entriesOf(figureOf(findingId, figureIndex))[index];
+        if (!entry) continue;
+        let page, scale, size = null;
+        if (entry.raster) {
+          // the same size as showPanel gives it
+          let image;
+          try {
+            image = await panelImage(entry.raster);
+          } catch (error) {
+            continue;
+          }
+          if (token !== viewer.token) return;
+          if (!entry.pdf_script || !(entry.pdf_bytes < PREFETCH_BYTES)) continue;
+          const aspect = image.naturalWidth / image.naturalHeight;
+          const boxWidth = Math.min(fitBox[0], fitBox[1] * aspect);
+          const cssWidth = Math.floor(boxWidth * zoom), cssHeight = Math.floor(boxWidth / aspect * zoom);
+          const density = Math.min(ratio, Math.sqrt(BASE_PIXELS / (cssWidth * cssHeight)));
+          const pdf = await externalDocument(entry.pdf_script);
+          if (!pdf || token !== viewer.token) return;
+          page = await pdf.getPage(entry.page || 1);
+          // the canvas has the picture's proportions, as in showPanel; the page is scaled to its width
+          size = [Math.floor(cssWidth * density), Math.floor(cssHeight * density)];
+          scale = size[0] / page.getViewport({scale: 1}).width;
+        } else if (entry.vector) {
+          const pdf = await vectorDocument(entry.vector.file);
+          if (!pdf || token !== viewer.token) return;
+          page = await pdf.getPage(state.aids ? entry.vector.page : entry.vector.plain_page);
+          // the same size as drawPdfPage gives it
+          const natural = page.getViewport({scale: 1});
+          const fit = Math.min(fitBox[0] / natural.width, fitBox[1] / natural.height);
+          scale = Math.min(fit * zoom * ratio, Math.sqrt(BASE_PIXELS / (natural.width * natural.height)));
+        } else {
+          continue;
+        }
+        if (token !== viewer.token) return;
+        const viewport = page.getViewport({scale});
+        const [width, height] = size || [Math.floor(viewport.width), Math.floor(viewport.height)];
+        const key = variantKey(findingId, figureIndex, index, width, height);
+        if (width * height > PRERENDER_PIXELS || prerendered.has(key)) continue;
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const task = page.render({canvasContext: canvas.getContext('2d'), viewport});
+        viewer.prefetchTask = task;
+        viewer.prefetchFor = `${findingId}|${figureIndex}|${index}`;
+        let finish;
+        viewer.prefetchDone = new Promise((resolve) => { finish = resolve; });
+        try {
+          await task.promise;
+          remember(key, canvas);
+        } catch (error) {
+          return;
+        } finally {
+          finish();
+          if (viewer.prefetchTask === task) {
+            viewer.prefetchTask = null;
+            viewer.prefetchFor = null;
+            viewer.prefetchDone = null;
+          }
+        }
+      }
+    }
+    const viewerDetail = document.getElementById('viewer-detail');
+    let detailTimer = null;
+
+    // The full-resolution part of a zoomed page: {page, scale, ratio}, or null when the page canvas is sharp enough.
+    function setDetail(detail) {
+      viewer.detail = detail;
+      clearTimeout(detailTimer);
+      if (viewer.detailTask) { viewer.detailTask.cancel(); viewer.detailTask = null; }
+      viewerDetail.hidden = true;
+      if (detail) detailTimer = setTimeout(renderDetail, 0);
+    }
+
+    function scheduleDetail() {
+      if (!viewer.detail) return;
+      clearTimeout(detailTimer);
+      detailTimer = setTimeout(renderDetail, 120);
+    }
+
+    async function renderDetail() {
+      const detail = viewer.detail;
+      if (!detail || viewerCanvas.hidden) return;
+      const cssWidth = parseFloat(viewerCanvas.style.width), cssHeight = parseFloat(viewerCanvas.style.height);
+      const left = viewerCanvas.offsetLeft, top = viewerCanvas.offsetTop;
+      const padX = viewerStage.clientWidth / 4, padY = viewerStage.clientHeight / 4;
+      const x0 = Math.max(0, Math.floor(viewerStage.scrollLeft - left - padX));
+      const y0 = Math.max(0, Math.floor(viewerStage.scrollTop - top - padY));
+      const x1 = Math.min(cssWidth, Math.ceil(viewerStage.scrollLeft + viewerStage.clientWidth - left + padX));
+      const y1 = Math.min(cssHeight, Math.ceil(viewerStage.scrollTop + viewerStage.clientHeight - top + padY));
+      if (x1 <= x0 || y1 <= y0) { viewerDetail.hidden = true; return; }
+      const r = detail.ratio;
+      const out = document.createElement('canvas');
+      out.width = Math.round((x1 - x0) * r);
+      out.height = Math.round((y1 - y0) * r);
+      if (viewer.detailTask) viewer.detailTask.cancel();
+      const task = detail.page.render({canvasContext: out.getContext('2d'), viewport: detail.page.getViewport({scale: detail.scale}),
+                                       transform: [1, 0, 0, 1, -x0 * r, -y0 * r]});
+      viewer.detailTask = task;
+      try {
+        await task.promise;
+      } catch (error) {
+        if (!error || error.name !== 'RenderingCancelledException') console.warn('Cannot draw the visible part', error);
+        return;
+      }
+      if (viewer.detail !== detail || viewer.detailTask !== task) return;
+      viewer.detailTask = null;
+      viewerDetail.width = out.width;
+      viewerDetail.height = out.height;
+      viewerDetail.getContext('2d').drawImage(out, 0, 0);
+      Object.assign(viewerDetail.style, {left: `${left + x0}px`, top: `${top + y0}px`, width: `${x1 - x0}px`, height: `${y1 - y0}px`});
+      viewerDetail.hidden = false;
+      viewer.detailDrawn = {x0, y0, x1, y1, pixels: out.width * out.height};
+    }
+
+    async function drawPdfPage(pdf, number, token, rezoom = false) {
+      const page = await pdf.getPage(number);
+      if (token !== viewer.token) return;
+      const natural = page.getViewport({scale: 1});
+      // Measure the stage with the previous picture collapsed: its scroll bars would make the first
+      // view of a figure fit narrower than the next ones, and the picture would move on the first arrow key.
+      const scrolled = [viewerStage.scrollLeft, viewerStage.scrollTop];
+      viewerCanvas.style.width = '0px';
+      viewerCanvas.style.height = '0px';
+      figureDialogImage.style.width = '0px';
+      const fitBox = [viewerStage.clientWidth - 30, viewerStage.clientHeight - 30];
+      viewer.fitBox = fitBox;
+      const fit = Math.min(fitBox[0] / natural.width, fitBox[1] / natural.height);
       const ratio = window.devicePixelRatio || 1;
       // Browsers limit a canvas to about 2^28 pixels; past that, draw at the largest scale that fits.
       const wanted = fit * viewer.zoom * ratio;
-      const scale = Math.min(wanted, Math.sqrt(2.4e8 / (natural.width * natural.height)));
+      const scale = Math.min(wanted, Math.sqrt(BASE_PIXELS / (natural.width * natural.height)));
       const viewport = page.getViewport({scale});
-      viewerCanvas.width = Math.floor(viewport.width);
-      viewerCanvas.height = Math.floor(viewport.height);
+      // A new variant is drawn onto the cleared canvas; the same variant at a new zoom is drawn off screen,
+      // and its enlarged picture stays until the new one is copied over.
+      const target = rezoom ? document.createElement('canvas') : viewerCanvas;
+      target.width = Math.floor(viewport.width);
+      target.height = Math.floor(viewport.height);
+      const key = variantKey(viewer.findingId, viewer.figureIndex, viewer.index, target.width, target.height);
+      let ready = rezoom ? null : prerendered.get(key);
+      if (ready) viewerCanvas.getContext('2d').drawImage(ready, 0, 0);
       viewerCanvas.style.width = `${Math.floor(natural.width * fit * viewer.zoom)}px`;
       viewerCanvas.style.height = `${Math.floor(natural.height * fit * viewer.zoom)}px`;
       viewerRaster.hidden = true;
       viewerCanvas.hidden = false;
+      markPicked();
+      [viewerStage.scrollLeft, viewerStage.scrollTop] = scrolled;   // keep the zoomed view on the same place
+      if (!ready && !rezoom) {
+        // the canvas has its size now; wait here for a drawing ahead of this variant
+        ready = await prefetchedPicture(key, token);
+        if (token !== viewer.token) return;
+        if (ready) viewerCanvas.getContext('2d').drawImage(ready, 0, 0);
+      }
       if (viewer.task) viewer.task.cancel();
-      viewer.task = page.render({canvasContext: viewerCanvas.getContext('2d'), viewport});
+      const cssWidth = Math.floor(natural.width * fit * viewer.zoom);
+      setDetail(scale < wanted * 0.98 ? {page, scale: cssWidth * ratio / natural.width, ratio} : null);
+      if (!rezoom) viewer.drawn = drawnKey();
+      if (ready) {
+        schedulePrefetch(token);
+        return;
+      }
+      const task = page.render({canvasContext: target.getContext('2d'), viewport});
+      viewer.task = task;
       try {
-        await viewer.task.promise;
+        await task.promise;
       } catch (error) {
         if (error && error.name !== 'RenderingCancelledException') console.warn('Cannot draw the figure', error);
+        return;
       }
+      if (token !== viewer.token) return;
+      if (rezoom) {
+        viewerCanvas.width = target.width;
+        viewerCanvas.height = target.height;
+        viewerCanvas.getContext('2d').drawImage(target, 0, 0);
+        viewer.drawn = drawnKey();
+      }
+      remember(key, rezoom ? target : copyOf(viewerCanvas));
+      schedulePrefetch(token);
     }
 
     function siblingFigure(step) {
@@ -2295,13 +2915,45 @@
       return finding && next >= 0 && next < (finding.figures || []).length ? next : null;
     }
 
-    function openViewer(findingId, figureIndex, fromEnd = false) {
+    // The variant the finding's ruling stands for. Without a ruling that has a variant (undecided, or a ruling such as
+    // Discuss), the first variant that stands for some ruling: list the variant that shows what stays in effect
+    // first among those. A reference that stands for no ruling is shown first only when no variant stands for one.
+    function activeIndex(findingId, entries) {
+      const decision = state.decisions[findingId];
+      const at = entries.findIndex((entry) => (entry.rulings || []).includes(decision));
+      if (at >= 0) return at;
+      const any = entries.findIndex((entry) => (entry.rulings || []).length);
+      return any >= 0 ? any : 0;
+    }
+
+    // On another figure of the same finding, the variant that matches `entry`: the same label (the figures of an
+    // finding mostly show the same variants, and several of them can stand for one ruling), else the same ruling,
+    // else the same place in a list of the same length, else the variant of the finding's ruling.
+    function matchingIndex(entry, index, entries, findingId) {
+      let at = entries.findIndex((other) => other.label === entry.label);
+      if (at < 0 && (entry.rulings || []).length)
+        at = entries.findIndex((other) => (other.rulings || []).includes(entry.rulings[0]));
+      if (at < 0 && entries.length === viewer.entries.length) at = index;
+      return at >= 0 ? at : activeIndex(findingId, entries);
+    }
+
+    function openViewer(findingId, figureIndex, fromEnd = false, startIndex = null) {
       const figure = figureOf(findingId, figureIndex);
       if (!figure) return;
+      if (viewer.findingId !== findingId || viewer.figureIndex !== figureIndex) {
+        // Pages stored beside the board can be large; keep only the open figure's pages in memory.
+        destroyDocuments([...externalDocuments.values()]);
+        externalDocuments.clear();
+        // Show nothing of the previous figure while the new one's first picture is read.
+        viewerCanvas.width = 0;
+        viewerCanvas.height = 0;
+        viewer.drawn = null;
+        stopPrefetch();
+      }
       viewer.findingId = findingId;
       viewer.figureIndex = figureIndex;
       viewer.entries = entriesOf(figure);
-      viewer.index = fromEnd ? viewer.entries.length - 1 : 0;
+      viewer.index = startIndex !== null ? startIndex : (fromEnd ? viewer.entries.length - 1 : activeIndex(findingId, viewer.entries));
       viewer.zoom = 1;
       if (!figureDialog.open) figureDialog.showModal();
       showViewerEntry();
@@ -2317,9 +2969,225 @@
       if (next !== null) openViewer(viewer.findingId, next, step < 0);
     }
 
-    function zoomViewer(factor) {
-      viewer.zoom = factor === 0 ? 1 : Math.min(12, Math.max(0.25, viewer.zoom * factor));
+    // The findings with figures, in the order the board shows them now (its sort and filters).
+    function viewerOrder() {
+      return [...document.querySelectorAll('#findings-body .finding-row')].filter((row) =>
+        !row.hidden && ((FINDING_BY_ID.get(row.dataset.findingId) || {}).figures || []).length);
+    }
+
+    // Up and down: the previous or next figure of this finding, and past its first or last figure the
+    // previous or next finding. Within a finding the variant stays when the figures have as many variants.
+    // PageDown and PageUp: the first figure of the next or previous finding on the board, at its ruling's variant.
+    function stepItem(step) {
+      const order = viewerOrder();
+      const at = order.findIndex((row) => row.dataset.findingId === viewer.findingId);
+      const target = order[at + step];
+      if (!target) return;
+      openViewer(target.dataset.findingId, 0);
+      target.scrollIntoView({block: 'center'});
+    }
+
+    function stepFigure(step) {
+      const finding = FINDING_BY_ID.get(viewer.findingId);
+      const figures = (finding && finding.figures) || [];
+      const next = viewer.figureIndex + step;
+      if (next >= 0 && next < figures.length) {
+        openViewer(viewer.findingId, next, false,
+                   matchingIndex(viewer.entries[viewer.index], viewer.index, entriesOf(figures[next]), viewer.findingId));
+        return;
+      }
+      const order = viewerOrder();
+      const at = order.findIndex((row) => row.dataset.findingId === viewer.findingId);
+      const target = order[at + step];
+      if (!target) return;
+      const id = target.dataset.findingId;
+      openViewer(id, step > 0 ? 0 : FINDING_BY_ID.get(id).figures.length - 1);
+      target.scrollIntoView({block: 'center'});
+    }
+
+    function showViewerItem() {
+      const finding = FINDING_BY_ID.get(viewer.findingId);
+      if (!finding) return;
+      const order = viewerOrder();
+      const at = order.findIndex((row) => row.dataset.findingId === viewer.findingId);
+      const figures = finding.figures || [];
+      const line = document.getElementById('viewer-finding');
+      line.replaceChildren();
+      // "Finding 14 / 198  figure 3 / 8" with both numbers large, then the finding's reference and title.
+      const count = (word, number, total) => {
+        const span = document.createElement('span');
+        span.className = 'vq-count';
+        for (const [cls, text] of [['vq-word', word], ['vq-num', number], ['vq-total', `/ ${total}`]]) {
+          const piece = document.createElement('span');
+          piece.className = cls;
+          piece.textContent = text;
+          span.appendChild(piece);
+        }
+        line.appendChild(span);
+      };
+      count('Finding', at >= 0 ? String(at + 1) : finding.id, order.length);
+      count('figure', String(viewer.figureIndex + 1), figures.length);
+      const title = document.createElement('span');
+      title.className = 'vq-title';
+      title.textContent = `${finding.id}. ${finding.title}`;
+      line.appendChild(title);
+      line.title = `Finding ${finding.id}, figure ${viewer.figureIndex + 1} of ${figures.length}: ${finding.title}`;
+    }
+
+    // The rulings dock: the open finding's own rulings, as in its row, with each option's text. A click
+    // sets the ruling through the row's own radio button, so saving and the board's counts work as usual.
+    const viewerDock = document.getElementById('viewer-dock');
+    const dockNote = document.getElementById('dock-note');
+    viewerDock.dataset.collapsed = localStorage.getItem('decision-board-dock-collapsed') === 'true' ? 'true' : 'false';
+    function toggleDock() {
+      viewerDock.dataset.collapsed = viewerDock.dataset.collapsed === 'true' ? 'false' : 'true';
+      localStorage.setItem('decision-board-dock-collapsed', viewerDock.dataset.collapsed);
+      document.getElementById('dock-toggle').textContent = viewerDock.dataset.collapsed === 'true' ? 'Rulings (D)' : 'Hide (D)';
+    }
+    document.getElementById('dock-toggle').addEventListener('click', toggleDock);
+    document.getElementById('dock-toggle').textContent = viewerDock.dataset.collapsed === 'true' ? 'Rulings (D)' : 'Hide (D)';
+
+    function showDock() {
+      const finding = FINDING_BY_ID.get(viewer.findingId);
+      const row = rowById.get(viewer.findingId);
+      if (!finding || !row) return;
+      const texts = new Map((finding.options || []).map((option) => [option.value, option.text]));
+      const choices = document.getElementById('dock-choices');
+      if (viewerDock.dataset.findingId !== finding.id) {
+        viewerDock.dataset.findingId = finding.id;
+        document.getElementById('dock-title').textContent = `Rulings of ${finding.id}`;
+        choices.replaceChildren();
+        for (const input of row.querySelectorAll('input[type="radio"][data-finding-id]')) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = `dock-choice decision-${input.value}`;
+          button.dataset.value = input.value;
+          const name = document.createElement('b');
+          name.textContent = input.closest('label').textContent.trim();
+          button.appendChild(name);
+          if (texts.has(input.value)) button.appendChild(document.createTextNode(texts.get(input.value)));
+          button.addEventListener('click', () => { input.click(); markDock(); showRulingVariant(input.value); });
+          choices.appendChild(button);
+        }
+        const rowNote = row.querySelector('textarea');
+        dockNote.value = rowNote ? rowNote.value : '';
+      }
+      markDock();
+    }
+
+    // W and S: the previous or next ruling of the open finding, set at once (through the row's radio button).
+    function stepRuling(step) {
+      const row = rowById.get(viewer.findingId);
+      if (!row) return;
+      const inputs = [...row.querySelectorAll('input[type="radio"][data-finding-id]')];
+      const at = inputs.findIndex((input) => input.checked);
+      const next = Math.min(inputs.length - 1, Math.max(0, (at < 0 ? 0 : at) + step));
+      if (next === at) return;
+      inputs[next].click();
+      markDock();
+      const pressed = document.querySelector('#dock-choices .dock-choice[aria-pressed="true"]');
+      if (pressed) pressed.scrollIntoView({block: 'nearest'});
+    }
+
+    // Frame the variant on screen when the finding's ruling is one this variant stands for.
+    function markPicked() {
+      const entry = viewer.entries && viewer.entries[viewer.index];
+      const decision = state.decisions[viewer.findingId];
+      const picked = !!entry && !!decision && decision !== 'undecided' && (entry.rulings || []).includes(decision);
+      for (const element of [viewerCanvas, viewerRaster]) {
+        for (const name of [...element.classList]) if (name.startsWith('decision-')) element.classList.remove(name);
+        element.classList.toggle('picked', picked);
+        if (picked) element.classList.add(`decision-${decision}`);
+      }
+      document.getElementById('viewer-stage').dataset.picked = picked ? decision : '';
+      // The dock marks the rulings the variant on screen stands for, the chosen one too.
+      const shown = entry ? (entry.rulings || []) : [];
+      for (const button of document.querySelectorAll('#dock-choices .dock-choice'))
+        button.dataset.shown = String(shown.includes(button.dataset.value));
+    }
+
+    // A click on a ruling in the dock also shows the variant of this figure that stands for it, if it has one.
+    function showRulingVariant(value) {
+      const at = viewer.entries.findIndex((entry) => (entry.rulings || []).includes(value));
+      if (at < 0 || at === viewer.index) return;
+      viewer.index = at;
       showViewerEntry();
+    }
+
+    // Space: the finding's ruling becomes the variant on screen. A variant that stands for several rulings gives
+    // the first of them; a variant that stands for none (a reference) changes nothing.
+    function pickShownVariant() {
+      const entry = viewer.entries[viewer.index];
+      const rulings = (entry && entry.rulings) || [];
+      if (!rulings.length || rulings.includes(state.decisions[viewer.findingId])) return;
+      const row = rowById.get(viewer.findingId);
+      const input = row && row.querySelector(`input[type="radio"][data-finding-id="${CSS.escape(viewer.findingId)}"][value="${CSS.escape(rulings[0])}"]`);
+      if (!input) return;
+      input.click();
+      markDock();
+    }
+
+    function markDock() {
+      const row = rowById.get(viewer.findingId);
+      if (!row) return;
+      const checked = row.querySelector('input[type="radio"][data-finding-id]:checked');
+      for (const button of document.querySelectorAll('#dock-choices .dock-choice'))
+        button.setAttribute('aria-pressed', String(!!checked && button.dataset.value === checked.value));
+    }
+
+    dockNote.addEventListener('input', () => {
+      const row = rowById.get(viewer.findingId);
+      const rowNote = row && row.querySelector('textarea');
+      if (!rowNote) return;
+      rowNote.value = dockNote.value;
+      rowNote.dispatchEvent(new Event('input', {bubbles: true}));
+    });
+
+    function zoomViewer(factor) {
+      if (factor === 0) {
+        viewer.zoom = 1;
+        showViewerEntry();
+        return;
+      }
+      zoomTo(viewer.zoom * factor);
+    }
+
+    // Zoom to `next`, keeping the point under (x, y) where it is (the middle of the view without them).
+    // The picture on screen is enlarged at once, so zooming is continuous; the page is drawn sharp at the
+    // new size 180 ms after the zooming pauses.
+    let rezoomTimer = null;
+    function zoomTo(next, x, y) {
+      next = Math.min(12, Math.max(0.25, next));
+      if (Math.abs(next - viewer.zoom) < 1e-4) return;
+      const shown = viewerCanvas.hidden ? figureDialogImage : viewerCanvas;
+      const box = shown.getBoundingClientRect();
+      if (!box.width || !box.height) {
+        viewer.zoom = next;
+        showViewerEntry();
+        return;
+      }
+      if (x === undefined) {
+        const stage = viewerStage.getBoundingClientRect();
+        x = stage.left + stage.width / 2;
+        y = stage.top + stage.height / 2;
+      }
+      const fx = (x - box.left) / box.width, fy = (y - box.top) / box.height;
+      const ratio = next / viewer.zoom;
+      viewer.zoom = next;
+      // Stop drawing for the old size: its result would arrive after the picture has moved on.
+      viewer.token += 1;
+      if (viewer.task) { viewer.task.cancel(); viewer.task = null; }
+      stopPrefetch();
+      prerendered.clear();
+      setDetail(null);
+      shown.style.width = `${box.width * ratio}px`;
+      if (shown === viewerCanvas) shown.style.height = `${box.height * ratio}px`;
+      else { shown.style.maxWidth = 'none'; shown.style.maxHeight = 'none'; }
+      const after = shown.getBoundingClientRect();
+      viewerStage.scrollLeft += after.left + fx * after.width - x;
+      viewerStage.scrollTop += after.top + fy * after.height - y;
+      clearTimeout(rezoomTimer);
+      rezoomTimer = setTimeout(() => showViewerEntry(true), 180);
     }
 
     document.addEventListener('click', (event) => {
@@ -2339,19 +3207,73 @@
       if (!figureDialog.open) return;
       const actions = {
         ArrowLeft: () => stepViewer(-1), ArrowRight: () => stepViewer(1),
+        ArrowUp: () => stepFigure(-1), ArrowDown: () => stepFigure(1),
+        PageUp: () => stepItem(-1), PageDown: () => stepItem(1),
         '+': () => zoomViewer(1.25), '=': () => zoomViewer(1.25), '-': () => zoomViewer(0.8), '0': () => zoomViewer(0),
         a: () => document.getElementById('aids-toggle').click(), A: () => document.getElementById('aids-toggle').click()
       };
+      if (event.target.closest && event.target.closest('textarea, input:not([type="radio"]), select')) return;
+      actions.d = toggleDock;
+      actions.D = toggleDock;
+      actions.w = actions.W = () => stepRuling(-1);
+      actions.s = actions.S = () => stepRuling(1);
+      actions[' '] = pickShownVariant;
       const action = actions[event.key];
       if (!action || event.ctrlKey || event.metaKey || event.altKey) return;
       event.preventDefault();
       action();
     });
-    viewerStage.addEventListener('wheel', (event) => {
-      if (!event.ctrlKey) return;
+    // Scrolling in the viewer zooms the picture around the point under the pointer and never scrolls the board
+    // behind it; the dock's list and the caption still scroll by themselves. Each event zooms by 1.1 to the
+    // power of the distance in wheel notches, so a notch is one 10% step, a touchpad's fractional steps follow
+    // the fingers, and zooming in and out again returns to the same zoom. Each event's own fractional distance
+    // (deltaY) is used as it is,
+    // without rounding or adding events up; it is turned into notches with the pixels a notch has on this
+    // device and page zoom, measured from wheelDeltaY (120 a notch, a whole number, so only on events big
+    // enough for it to be exact; 100 px until then). Ctrl makes it four times finer. A touchpad pinch also
+    // arrives with ctrlKey set, but without the Ctrl key held; it zooms by the fingers' own scale.
+    let notchPixels = 100;
+    let controlHeld = false;
+    window.addEventListener('keydown', (event) => { if (event.key === 'Control') controlHeld = true; });
+    window.addEventListener('keyup', (event) => { if (event.key === 'Control') controlHeld = false; });
+    window.addEventListener('blur', () => { controlHeld = false; });
+    figureDialog.addEventListener('wheel', (event) => {
+      if (event.target.closest('.dock-body, .viewer-caption, .dock-note')) return;
       event.preventDefault();
-      zoomViewer(event.deltaY < 0 ? 1.15 : 1 / 1.15);
+      if (!event.target.closest('#viewer-stage')) return;
+      if (event.ctrlKey && !controlHeld) {
+        zoomTo(viewer.zoom * Math.exp(-event.deltaY / 100), event.clientX, event.clientY);
+        return;
+      }
+      if (event.deltaMode === 0 && Math.abs(event.wheelDeltaY) >= 24 && event.deltaY)
+        notchPixels = Math.abs(event.deltaY * 120 / event.wheelDeltaY);
+      let notches = event.deltaY / (event.deltaMode === 1 ? 3 : event.deltaMode === 2 ? 1 : notchPixels);
+      if (!notches) return;
+      if (event.ctrlKey) notches /= 4;
+      zoomTo(viewer.zoom * Math.pow(1.1, -notches), event.clientX, event.clientY);
     }, {passive: false});
+
+    // Dragging with the mouse moves a zoomed picture.
+    let drag = null;
+    viewerStage.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      drag = {x: event.clientX, y: event.clientY, left: viewerStage.scrollLeft, top: viewerStage.scrollTop, id: event.pointerId};
+      viewerStage.setPointerCapture(event.pointerId);
+      viewerStage.classList.add('dragging');
+    });
+    viewerStage.addEventListener('pointermove', (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      viewerStage.scrollLeft = drag.left - (event.clientX - drag.x);
+      viewerStage.scrollTop = drag.top - (event.clientY - drag.y);
+    });
+    const endDrag = (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      drag = null;
+      viewerStage.classList.remove('dragging');
+    };
+    viewerStage.addEventListener('pointerup', endDrag);
+    viewerStage.addEventListener('scroll', scheduleDetail, {passive: true});
+    viewerStage.addEventListener('pointercancel', endDrag);
     window.addEventListener('resize', () => { if (figureDialog.open) showViewerEntry(); });
     figureDialog.addEventListener('click', (event) => {
       if (event.target === figureDialog) figureDialog.close();

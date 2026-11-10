@@ -53,11 +53,11 @@ The preferred JSON shape is:
 }
 ```
 
-A finding can list its own choices in `options` (for example CURRENT and suggestions A and B, each tied to a decision of the board), which the board shows under the title and offers as that finding's only choices besides decisions such as Discuss. Figures can carry visual aids (drawn as a switchable overlay), a vector version (a page of a PDF file) and variants to flip between with the arrow keys; build with `--pdfjs node_modules/pdfjs-dist/build` to open them as vector pages. A finding can also carry `figures`: image paths, or objects with `path`, `caption` and `alt`, which the board shows beside the finding and enlarges on click. A raw findings array also works. See [`SKILL.md`](SKILL.md) for accepted aliases, the complete verification workflow, decision semantics, implementation gates, and the resolution ledger format.
+A finding can list its own choices in `options` (for example CURRENT and suggestions A and B, each tied to a decision of the board), which the board shows under the title and offers as that finding's only choices besides decisions such as Discuss. Figures can carry visual aids (drawn as a switchable overlay), a vector version (a page of a PDF file) and variants to flip between with the arrow keys, each standing for one of the finding's rulings; build with `--pdfjs node_modules/pdfjs-dist/build` to open them as vector pages. Large variants can stay beside the board as a picture and a one-page PDF written by `scripts/pdf_script.py`. A top-level `board_id` keeps a board's rulings and notes across rebuilds of changed findings. A finding can also carry `figures`: image paths, or objects with `path`, `caption` and `alt`, which the board shows beside the finding and enlarges on click. A raw findings array also works. See [`SKILL.md`](SKILL.md) for accepted aliases, the complete verification workflow, decision semantics, implementation gates, and the resolution ledger format.
 
 ## Board behavior
 
-- The original progress panel sticks to the top after it reaches the viewport, with the progress track above the decision-count buttons.
+- The progress panel sticks to the top after it reaches the viewport, as one line with the count, the progress track and the decision-count buttons.
 - Search and filters remain in the normal page flow. Reset local review work sits in this static filter panel.
 - The table header sticks immediately below the progress panel.
 - The lower action panel stays visible at the bottom and contains Next undecided, Hide decided, and the other review actions.
@@ -65,10 +65,12 @@ A finding can list its own choices in `options` (for example CURRENT and suggest
 - HTML, JSON, clipboard, and CSV actions form one connected four-part button set with icons and rounded outer corners.
 - Decisions and notes are stored in browser local storage under a signature of the finding content.
 - Regenerating an unchanged dataset keeps its local state.
-- Changing finding content produces a separate state.
+- Changing finding content produces a separate state, except on a board with a `board_id`, which keeps the rulings it still offers and the notes of the findings it still has.
 - Exported decision JSON can be imported with merge or replace preview. Undo remains available until the next manual decision or note edit.
 - Seeded `decision` and `note` fields become the board's reset state.
 - Each finding's `figures` appear under its locations as embedded images (PNG, JPEG, GIF, WebP or SVG); a click shows one at full size.
+- The enlarged view opens on the variant of the finding's ruling and frames it in the ruling's color. Left and right flip variants, up and down move through figures and on to the next finding, Page Up and Page Down move by finding, and a rulings panel (`D`) sets the ruling by click, `W` and `S`, or Space for the variant on screen, beside the finding's note.
+- The wheel and touchpad zoom by 10% per wheel notch around the pointer (Ctrl four times finer), a pinch zooms by the fingers' scale, and dragging moves the picture.
 - **Export HTML** downloads a standalone copy with the current decisions, notes, theme, and density embedded.
 - Each exported HTML snapshot uses its own local-storage namespace, so other board state cannot override its embedded decisions.
 - Source text is escaped both in HTML and in the embedded JSON script block, so `<`, `&` and `</script>` in a finding show as written.
@@ -79,4 +81,4 @@ A finding can list its own choices in `options` (for example CURRENT and suggest
 python3 -m unittest discover -s test -v
 ```
 
-The tests cover generation, the Resolved decision category and semantics, the sticky progress panel, static filters, bottom action panel, connected export buttons, embedded HTML snapshots, initial decisions, source-ID preservation, duplicate IDs, category symbols, token-shaped source text, unresolved template tokens, import preview and undo guards, CSV quoting, figure formats, and `</script>` inside finding text.
+The tests cover generation, the Resolved decision category and semantics, the sticky progress panel, static filters, bottom action panel, connected export buttons, embedded HTML snapshots, initial decisions, source-ID preservation, duplicate IDs, category symbols, token-shaped source text, unresolved template tokens, import preview and undo guards, CSV quoting, figure formats, `</script>` inside finding text, variants kept beside the board, and, in a headless Chrome, the enlarged view's keys, rulings panel, zoom steps, drawing of PDF pages over their pictures, rulings kept between tabs and across rebuilds of a named board.

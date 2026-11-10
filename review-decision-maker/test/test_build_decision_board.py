@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import sys
 import tempfile
 import unittest
 from html.parser import HTMLParser
@@ -28,6 +29,19 @@ spec.loader.exec_module(builder)
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
+
+
+def png(width, height, rgb):
+    """A PNG image of one colour, made with the standard library."""
+    import struct
+    import zlib
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+    rows = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def embedded_data(rendered):
@@ -165,6 +179,11 @@ class ChromeTab:
                 return
             time.sleep(0.05)
         raise AssertionError(f"timed out: {expression}")
+
+    def key(self, name, **modifiers):
+        """A key press as the viewer's document-level listener receives it."""
+        init = json.dumps({"key": name, "bubbles": True, "cancelable": True, **modifiers})
+        self.ev(f"document.dispatchEvent(new KeyboardEvent('keydown', {init}))")
 
     def rule(self, finding_id, value):
         self.ev(f"document.querySelector('input[type=\"radio\"][data-finding-id={json.dumps(finding_id)}]"
@@ -852,7 +871,7 @@ class DecisionBoardBuilderTest(unittest.TestCase):
         template = TEMPLATE_FILE.read_text(encoding="utf-8")
         self.assertIn("ArrowLeft: () => stepViewer(-1), ArrowRight: () => stepViewer(1),", template)
         self.assertIn("library.GlobalWorkerOptions.workerSrc", template)
-        self.assertIn("pdf.getPage(state.aids ? vector.page : vector.plain_page)", template)
+        self.assertIn("drawPdfPage(pdf, state.aids ? vector.page : vector.plain_page, token, rezoom)", template)
         self.assertIn("aids: DATA.initial_aids !== false", template)
         self.assertIn("initial_aids: state.aids,", template)
 
@@ -914,6 +933,369 @@ class DecisionBoardBuilderTest(unittest.TestCase):
             tab.wait("!document.getElementById('viewer-canvas').hidden && document.getElementById('viewer-canvas').width > 0")
             self.assertFalse(tab.ev("typeof window.pdfjsWorker !== 'undefined'"))
             self.assertEqual([m for m in tab.ev("window.__messages") if "fake worker" in m.lower()], [])
+
+
+
+SCRIPTS_DIR = PACKAGE_ROOT / "scripts"
+OPTION_DECISIONS = [
+    {"value": "current", "label": "CURRENT"},
+    {"value": "a", "label": "A", "show_total": False},
+    {"value": "b", "label": "B", "show_total": False},
+    {"value": "discuss", "label": "Discuss"},
+    {"value": "defer", "label": "Defer"},
+]
+
+
+def variant_board(folder, board_id=None, f001_options=("current", "a", "b"), f003_title="Margins"):
+    """Findings with figures whose variants are pictures beside the board, each standing for a ruling.
+    F002 has no figures, so the viewer's item keys pass over it."""
+    pictures = folder / "p"
+    pictures.mkdir(exist_ok=True)
+    for name, colour in (("current", (200, 40, 40)), ("a", (40, 160, 40)), ("b", (40, 40, 200)), ("ref", (120, 120, 120))):
+        (pictures / f"{name}.png").write_bytes(png(40, 30, colour))
+    (folder / "page.png").write_bytes(png(40, 30, (255, 255, 255)))
+
+    def figure(caption):
+        return {"path": "page.png", "caption": caption, "variants": [
+            {"label": "CURRENT", "raster": "p/current.png", "rulings": ["current"], "caption": f"{caption}: as it is"},
+            {"label": "A", "raster": "p/a.png", "option": "a"},
+            {"label": "B", "raster": "p/b.png", "rulings": "b"},
+            {"label": "Reference", "raster": "p/ref.png"},
+        ]}
+
+    texts = {"current": "Keep the gap", "a": "Add 12 pt", "b": "Remove the gap"}
+    raw = {
+        "decisions": OPTION_DECISIONS,
+        "findings": [
+            {"id": "F001", "title": "Spacing", "options": [{"value": v, "text": texts[v]} for v in f001_options],
+             "figures": [figure("Page 3"), figure("Page 4")]},
+            {"id": "F002", "title": "Wording", "options": [{"value": "current", "text": "Keep"}]},
+            {"id": "F003", "title": f003_title, "options": [{"value": "current", "text": "Keep"}, {"value": "a", "text": "Wider"}],
+             "figures": [figure("Page 9")]},
+        ],
+    }
+    if board_id:
+        raw["board_id"] = board_id
+    return raw
+
+
+class FigureVariantBuilderTest(unittest.TestCase):
+    def test_variants_kept_beside_the_board_are_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            raw = variant_board(folder)
+            payload = builder.normalize_payload(raw, folder / "findings.json", None)
+            variants = payload["findings"][0]["figures"][0]["variants"]
+            self.assertEqual([v.get("rulings") for v in variants], [["current"], ["a"], ["b"], None])
+            self.assertEqual(variants[0], {"label": "CURRENT", "raster": "p/current.png", "vector": None,
+                                           "rulings": ["current"], "caption": "Page 3: as it is"})
+            self.assertEqual(builder.board_relative_files(payload)[:2], ["p/current.png", "p/a.png"])
+            (folder / "p" / "page.pdf").write_bytes(pdf_page())
+            (folder / "p" / "page.pdf.js").write_text("x", encoding="ascii")
+            (folder / "p" / "notes.txt").write_text("not a picture", encoding="utf-8")
+            bad = [
+                {"raster": str(folder / "p" / "a.png")},
+                {"raster": "../p/a.png"},
+                {"raster": "p/missing.png"},
+                {"raster": "p/notes.txt"},
+                {"raster": "p/a.png", "pdf_script": "p/missing.pdf.js"},
+                {"raster": "p/a.png", "pdf_script": "p/page.pdf.js", "page": 0},
+                {"raster": "p/a.png", "pdf_script": "p/page.pdf.js", "page": "1"},
+                {"raster": "p/a.png", "rulings": ["keep"]},
+                {"raster": "p/a.png", "rulings": ["undecided"]},
+                {"raster": "p/a.png", "rulings": [""]},
+                {"raster": "p/a.png", "caption": 3},
+            ]
+            for variant in bad:
+                with self.subTest(variant=variant):
+                    broken = variant_board(folder)
+                    broken["findings"][0]["figures"][0]["variants"][1] = {"label": "A", **variant}
+                    with self.assertRaises(ValueError):
+                        builder.normalize_payload(broken, folder / "findings.json", None)
+            good = variant_board(folder)
+            good["findings"][0]["figures"][0]["variants"][1] = {"label": "A", "raster": "p/a.png",
+                                                                 "pdf_script": "p/page.pdf.js", "page": 1}
+            entry = builder.normalize_payload(good, folder / "findings.json", None)["findings"][0]["figures"][0]["variants"][1]
+            self.assertEqual((entry["pdf_script"], entry["page"], entry["pdf_bytes"]), ("p/page.pdf.js", 1, 1))
+
+    def test_pdfjs_is_embedded_for_a_board_whose_only_pages_are_pdf_scripts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            raw = variant_board(folder)
+            (folder / "p" / "page.pdf.js").write_text("x", encoding="ascii")
+            raw["findings"][0]["figures"][0]["variants"][1]["pdf_script"] = "p/page.pdf.js"
+            pdfjs = folder / "pdfjs"
+            pdfjs.mkdir()
+            for name in ("pdf.min.mjs", "pdf.worker.min.mjs"):
+                (pdfjs / name).write_text("// stand-in", encoding="utf-8")
+            payload = builder.normalize_payload(raw, folder / "findings.json", None)
+            self.assertEqual(payload["vector_files"], [])
+            rendered = builder.render_board(payload, TEMPLATE_FILE, pdfjs)
+            self.assertIn('id="pdfjs-module"', rendered)
+            self.assertIn('id="pdfjs-worker"', rendered)
+
+    def test_the_builder_refuses_to_write_a_board_away_from_its_pictures(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "findings.json"
+            source.write_text(json.dumps(variant_board(folder)), encoding="utf-8")
+            (folder / "elsewhere").mkdir()
+            command = [sys.executable, "-B", str(SCRIPT_FILE), str(source)]
+            refused = subprocess.run(command + [str(folder / "elsewhere" / "board.html")], capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("write it into", refused.stderr)
+            written = subprocess.run(command + [str(folder / "board.html")], capture_output=True, text=True)
+            self.assertEqual(written.returncode, 0, written.stderr)
+
+    def test_decisions_that_name_each_findings_own_option_leave_the_progress_totals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            payload = builder.normalize_payload(variant_board(folder), folder / "findings.json", None)
+            rendered = builder.render_board(payload, TEMPLATE_FILE)
+            buttons = dict(re.findall(r'<button class="stat-button stat-([a-z-]+)" type="button" data-stat-decision="[a-z-]+" aria-pressed="false"( hidden)?>', rendered))
+            self.assertEqual(buttons, {"undecided": "", "current": "", "a": " hidden", "b": " hidden", "discuss": "", "defer": ""})
+            with self.assertRaises(ValueError):
+                builder.normalize_decisions([{"value": "a", "label": "A", "show_total": "no"}, "b:B"])
+
+    def test_a_board_can_hold_many_option_decisions_with_repeating_colours(self):
+        letters = [f"{chr(ord('a') + n)}:{chr(ord('A') + n)}" for n in range(12)]
+        decisions = builder.normalize_decisions(",".join(letters + ["keep:Keep", "discuss:Discuss"]))
+        self.assertEqual(len(decisions), 14)
+        slots = [decision["slot"] for decision in decisions]
+        self.assertEqual(slots[:7], list(builder.DEFAULT_SLOT_ORDER))
+        self.assertEqual(slots[7:], list(builder.DEFAULT_SLOT_ORDER))
+        with self.assertRaises(ValueError):
+            builder.normalize_decisions(",".join(f"d{n}:D{n}" for n in range(41)))
+
+    def test_board_id_must_be_a_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            payload = builder.normalize_payload(variant_board(folder, board_id=" book "), folder / "findings.json", None)
+            self.assertEqual(payload["board_id"], "book")
+            unnamed = builder.normalize_payload(variant_board(folder), folder / "findings.json", None)
+            self.assertIsNone(unnamed["board_id"])
+            # the name is not part of the dataset signature
+            self.assertEqual(payload["dataset_signature"], unnamed["dataset_signature"])
+            for value in ("", "  ", 3):
+                with self.subTest(board_id=value):
+                    raw = variant_board(folder)
+                    raw["board_id"] = value
+                    with self.assertRaises(ValueError):
+                        builder.normalize_payload(raw, folder / "findings.json", None)
+
+    def test_pdf_script_writes_a_pdf_the_board_can_load_from_a_file(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "page.pdf").write_bytes(pdf_page())
+            (folder / "notes.txt").write_text("text", encoding="utf-8")
+            done = subprocess.run([sys.executable, "-B", str(SCRIPTS_DIR / "pdf_script.py"), str(folder / "page.pdf")],
+                                  capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            script = (folder / "page.pdf.js").read_text(encoding="ascii")
+            match = re.fullmatch(r'\(window\.__boardPdf = window\.__boardPdf \|\| \{\}\)'
+                                 r'\[document\.currentScript\.getAttribute\("src"\)\] = "([A-Za-z0-9+/=]+)";\n', script)
+            self.assertIsNotNone(match)
+            self.assertEqual(base64.b64decode(match.group(1)), pdf_page())
+            refused = subprocess.run([sys.executable, "-B", str(SCRIPTS_DIR / "pdf_script.py"), str(folder / "notes.txt")],
+                                     capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 1)
+
+
+class FigureViewerTest(unittest.TestCase):
+    """The enlarged view's rulings dock, keys, zoom and loading, in a headless Chrome."""
+
+    def open_viewer(self, tab, finding_id, figure_index=0):
+        tab.ev(f"document.querySelector('.figure-open[data-finding-id=\"{finding_id}\"][data-figure-index=\"{figure_index}\"]').click()")
+        tab.wait(f"figureDialog.open && viewer.findingId === {json.dumps(finding_id)} && viewer.figureIndex === {figure_index}"
+                 " && !viewerCanvas.hidden && viewerCanvas.width > 0")
+
+    def where(self, tab):
+        return json.loads(tab.ev("JSON.stringify([viewer.findingId, viewer.figureIndex, viewer.index])"))
+
+    def test_the_dock_and_the_keys_set_rulings_and_move_through_variants_figures_and_findings(self):
+        with HeadlessChrome(self) as chrome:
+            tab = chrome.tab(chrome.board(variant_board(chrome.folder)))
+            # Undecided: the first variant that stands for a ruling.
+            self.open_viewer(tab, "F001")
+            self.assertEqual(self.where(tab), ["F001", 0, 0])
+            self.assertEqual(tab.ev("document.getElementById('figure-dialog-caption').textContent"), "Page 3: as it is")
+            self.assertIn("Spacing", tab.ev("document.getElementById('viewer-finding').textContent"))
+            dock = json.loads(tab.ev("JSON.stringify([...document.querySelectorAll('#dock-choices .dock-choice')].map((b) => b.dataset.value))"))
+            self.assertEqual(dock, ["undecided", "current", "a", "b", "discuss", "defer"])
+            self.assertEqual(tab.ev("document.querySelector('.dock-choice[data-value=\"a\"]').textContent"), "AAdd 12 pt")
+            self.assertEqual(tab.ev("document.querySelector('.dock-choice[data-value=\"current\"]').dataset.shown"), "true")
+
+            # A click in the dock rules the finding and shows the variant that stands for the ruling, framed.
+            tab.ev("document.querySelector('.dock-choice[data-value=\"a\"]').click()")
+            tab.wait("saveTimer === null")
+            self.assertEqual(tab.ev("state.decisions.F001"), "a")
+            self.assertEqual(tab.ev("document.querySelector('input[name=\"decision-F001\"]:checked').value"), "a")
+            tab.wait("viewer.index === 1 && viewerCanvas.classList.contains('picked') && viewerCanvas.classList.contains('decision-a')")
+            self.assertEqual(tab.ev("document.querySelector('.dock-choice[aria-pressed=\"true\"]').dataset.value"), "a")
+
+            # S and W: the next and previous ruling.
+            tab.key("s")
+            tab.wait("state.decisions.F001 === 'b'")
+            tab.key("W")
+            tab.wait("state.decisions.F001 === 'a'")
+
+            # Right arrow to B, then Space rules B; on the reference, Space leaves the ruling alone.
+            tab.key("ArrowRight")
+            tab.wait("viewer.index === 2")
+            self.assertFalse(tab.ev("viewerCanvas.classList.contains('picked')"))
+            tab.key(" ")
+            tab.wait("state.decisions.F001 === 'b' && viewerCanvas.classList.contains('picked')")
+            tab.key("ArrowRight")
+            tab.wait("viewer.index === 3")
+            tab.key(" ")
+            self.assertEqual(tab.ev("state.decisions.F001"), "b")
+
+            # Keys typed into the dock's note stay in the note.
+            tab.ev("document.getElementById('dock-note').focus()")
+            tab.ev("document.getElementById('dock-note').dispatchEvent(new KeyboardEvent('keydown', {key: 's', bubbles: true}))")
+            self.assertEqual(tab.ev("state.decisions.F001"), "b")
+            tab.ev("(() => { const note = document.getElementById('dock-note'); note.value = 'B reads best';"
+                   " note.dispatchEvent(new Event('input', {bubbles: true})); note.blur(); })()")
+            tab.wait("saveTimer === null")
+            self.assertEqual(tab.ev("state.notes.F001"), "B reads best")
+            self.assertEqual(tab.ev("document.querySelector('textarea[data-note-id=\"F001\"]').value"), "B reads best")
+
+            # Down: the next figure at the variant with the same label; past the last figure, the next finding
+            # with figures (F002 has none), at its ruling's variant. Page Up: the previous finding's first figure.
+            tab.key("ArrowDown")
+            tab.wait("viewer.figureIndex === 1")
+            self.assertEqual(self.where(tab), ["F001", 1, 3])
+            self.assertIn("figure2/ 2", tab.ev("document.getElementById('viewer-finding').textContent"))
+            tab.key("ArrowDown")
+            tab.wait("viewer.findingId === 'F003'")
+            self.assertEqual(self.where(tab), ["F003", 0, 0])
+            tab.key("ArrowUp")
+            tab.wait("viewer.findingId === 'F001'")
+            self.assertEqual(self.where(tab)[:2], ["F001", 1])
+            tab.key("PageDown")
+            tab.wait("viewer.findingId === 'F003'")
+            tab.key("PageUp")
+            tab.wait("viewer.findingId === 'F001'")
+            self.assertEqual(self.where(tab), ["F001", 0, 2])
+
+            # D hides and shows the dock, and the board remembers it.
+            self.assertEqual(tab.ev("viewerDock.dataset.collapsed"), "false")
+            tab.key("d")
+            self.assertEqual(tab.ev("viewerDock.dataset.collapsed"), "true")
+            self.assertEqual(tab.ev("localStorage.getItem('decision-board-dock-collapsed')"), "true")
+            tab.key("D")
+            self.assertEqual(tab.ev("viewerDock.dataset.collapsed"), "false")
+
+    def test_the_wheel_zooms_by_ten_percent_a_notch_and_a_pinch_by_the_fingers(self):
+        # A notch of this device is measured from wheelDeltaY (120 a notch) on events big enough for it to be
+        # exact; a touchpad's small events are fractions of a notch. Ctrl makes it four times finer. A pinch
+        # arrives with ctrlKey set but without the Ctrl key held.
+        with HeadlessChrome(self) as chrome:
+            tab = chrome.tab(chrome.board(variant_board(chrome.folder)))
+            self.open_viewer(tab, "F001")
+
+            def wheel(delta_y, wheel_delta_y, ctrl=False):
+                init = json.dumps({"deltaY": delta_y, "wheelDeltaY": wheel_delta_y, "deltaMode": 0, "ctrlKey": ctrl,
+                                   "bubbles": True, "cancelable": True})
+                return tab.ev(f"""(() => {{ const box = viewerStage.getBoundingClientRect();
+                    const event = new WheelEvent('wheel', {{...{init}, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2}});
+                    viewerStage.dispatchEvent(event); return [event.defaultPrevented, viewer.zoom]; }})()""")
+
+            prevented, zoom = wheel(53.3, -120)
+            self.assertTrue(prevented)
+            self.assertAlmostEqual(zoom, 1 / 1.1, places=6)
+            _, zoom = wheel(-53.3, 120)
+            self.assertAlmostEqual(zoom, 1.0, places=6)
+            _, zoom = wheel(-5.33, 12)
+            self.assertAlmostEqual(zoom, 1.1 ** 0.1, places=6)
+            _, zoom = wheel(5.33, -12)
+            self.assertAlmostEqual(zoom, 1.0, places=6)
+            tab.ev("window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Control'}))")
+            _, zoom = wheel(-53.3, 120, ctrl=True)
+            self.assertAlmostEqual(zoom, 1.1 ** 0.25, places=6)
+            tab.ev("window.dispatchEvent(new KeyboardEvent('keyup', {key: 'Control'}))")
+            _, zoom = wheel(-50, 0, ctrl=True)
+            self.assertAlmostEqual(zoom, 1.1 ** 0.25 * 2.718281828459045 ** 0.5, places=6)
+            _, zoom = wheel(-10000, 0, ctrl=True)
+            self.assertEqual(zoom, 12)
+            # The picture is enlarged at once and drawn sharp at the new size after the zooming pauses.
+            tab.wait("viewer.drawn !== null && Math.abs(parseFloat(viewerCanvas.style.width) - viewerCanvas.width"
+                     " / Math.min(window.devicePixelRatio || 1, viewerCanvas.width / parseFloat(viewerCanvas.style.width))) < 2")
+            # Scrolling the caption scrolls it, and does not zoom.
+            self.assertFalse(tab.ev("""(() => { const event = new WheelEvent('wheel', {deltaY: 100, bubbles: true, cancelable: true});
+                document.getElementById('figure-dialog-caption').dispatchEvent(event); return event.defaultPrevented; })()"""))
+            self.assertEqual(tab.ev("viewer.zoom"), 12)
+
+    def test_a_pdf_kept_beside_the_board_replaces_its_picture_when_drawn(self):
+        pdfjs = pdfjs_directory()
+        if pdfjs is None:
+            self.skipTest("needs pdf.js's build directory (set PDFJS_DIR)")
+        import subprocess
+        with HeadlessChrome(self) as chrome:
+            raw = variant_board(chrome.folder)
+            (chrome.folder / "p" / "page.pdf").write_bytes(pdf_page())
+            subprocess.run([sys.executable, "-B", str(SCRIPTS_DIR / "pdf_script.py"), str(chrome.folder / "p" / "page.pdf")],
+                           check=True, capture_output=True)
+            (chrome.folder / "p" / "square.png").write_bytes(png(200, 200, (200, 40, 40)))
+            raw["findings"][0]["figures"][0]["variants"][1] = {
+                "label": "A", "raster": "p/square.png", "pdf_script": "p/page.pdf.js", "page": 1, "rulings": ["a"]}
+            # The picture comes from a file, which taints the viewer's canvas for reading; record what is drawn
+            # onto it instead, with the middle pixel of each drawn canvas (pdf.js draws the page off screen).
+            tab = chrome.tab(chrome.board(raw, pdfjs), before_load="""
+                window.__draws = [];
+                const drawImage = CanvasRenderingContext2D.prototype.drawImage;
+                CanvasRenderingContext2D.prototype.drawImage = function (source, ...rest) {
+                  if (this.canvas.id === 'viewer-canvas') {
+                    const pixel = source instanceof HTMLCanvasElement
+                      ? [...source.getContext('2d').getImageData(source.width >> 1, source.height >> 1, 1, 1).data].slice(0, 3) : null;
+                    window.__draws.push([source.constructor.name, pixel]);
+                  }
+                  return drawImage.call(this, source, ...rest);
+                };""")
+            tab.rule("F001", "a")
+            self.open_viewer(tab, "F001")
+            self.assertEqual(self.where(tab), ["F001", 0, 1])
+            tab.wait("viewer.panelTimes && viewer.panelTimes.swap !== null")
+            # The picture first, then the PDF page: the middle of the page is its blue square.
+            self.assertEqual(tab.ev("window.__draws"), [["HTMLImageElement", None], ["HTMLCanvasElement", [51, 102, 204]]])
+            self.assertTrue(tab.ev("document.getElementById('viewer-loading').hidden"))
+
+    def test_a_named_board_keeps_its_rulings_and_notes_across_rebuilds(self):
+        with HeadlessChrome(self) as chrome:
+            board = chrome.board(variant_board(chrome.folder, board_id="spacing-review"))
+            tab = chrome.tab(board)
+            signature = tab.ev("DATASET_SIGNATURE")
+            tab.rule("F001", "a")
+            tab.rule("F003", "a")
+            tab.ev("(() => { const note = document.querySelector('textarea[data-note-id=\"F003\"]'); note.value = 'wider reads better';"
+                   " note.dispatchEvent(new Event('input', {bubbles: true})); })()")
+            tab.wait("saveTimer === null")
+            # The rebuilt board has changed findings (a new signature) and F001 no longer offers A.
+            chrome.board(variant_board(chrome.folder, board_id="spacing-review", f001_options=("current", "b"),
+                                       f003_title="Margins of the plates"))
+            rebuilt = chrome.tab(board)
+            self.assertNotEqual(rebuilt.ev("DATASET_SIGNATURE"), signature)
+            self.assertEqual(rebuilt.ev("state.decisions.F003"), "a")
+            self.assertEqual(rebuilt.ev("state.notes.F003"), "wider reads better")
+            self.assertIsNone(rebuilt.ev("state.decisions.F001 || null"))
+            self.assertEqual(rebuilt.ev("document.querySelector('input[name=\"decision-F003\"]:checked').value"), "a")
+            self.assertIn("Kept 1 rulings and 1 notes", rebuilt.ev("document.getElementById('save-state').textContent"))
+
+    def test_an_unnamed_board_keeps_its_work_per_build_and_hands_it_to_its_named_build(self):
+        with HeadlessChrome(self) as chrome:
+            board = chrome.board(variant_board(chrome.folder))
+            tab = chrome.tab(board)
+            tab.rule("F003", "a")
+            chrome.board(variant_board(chrome.folder, f003_title="Margins of the plates"))
+            changed = chrome.tab(board)
+            self.assertIsNone(changed.ev("state.decisions.F003 || null"))
+            # The same findings, now named: the board takes over the work saved under its signature.
+            chrome.board(variant_board(chrome.folder, board_id="spacing-review"))
+            named = chrome.tab(board)
+            self.assertEqual(named.ev("STORAGE_KEY"), "decision-board-v1:spacing-review")
+            self.assertEqual(named.ev("state.decisions.F003"), "a")
 
 
 if __name__ == "__main__":

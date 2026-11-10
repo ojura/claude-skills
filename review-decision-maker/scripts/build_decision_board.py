@@ -148,6 +148,18 @@ def figure_media_type(data: bytes) -> str | None:
     return None
 
 
+def variant_rulings(variant: dict[str, Any], where: str) -> list[str]:
+    """The rulings a variant stands for ("rulings": a list, or "option": one value). The viewer frames
+    the variant in the ruling's colour while the finding has that ruling."""
+    value = variant.get("rulings", variant.get("option"))
+    if value is None:
+        return []
+    values = [value] if isinstance(value, str) else value
+    if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValueError(f"{where} rulings must be a ruling value or a list of them")
+    return [v.strip() for v in values]
+
+
 def load_figure(value: Any, base_dir: Path, finding_id: str, index: int) -> tuple[dict[str, str], str]:
     """Read one figure of a finding; return its metadata and its data URI."""
     if isinstance(value, str):
@@ -193,10 +205,21 @@ def load_figure(value: Any, base_dir: Path, finding_id: str, index: int) -> tupl
         for number, variant in enumerate(variants):
             if not isinstance(variant, dict) or not isinstance(variant.get("label"), str) or not variant["label"].strip():
                 raise ValueError(f"{where} variant {number + 1} needs a label")
-            meta["variants"].append({
-                "label": variant["label"].strip(),
-                "vector": normalize_vector(variant.get("vector"), base_dir, f"{where} variant {number + 1}"),
-            })
+            label = variant["label"].strip()
+            vwhere = f"{where} variant {number + 1}"
+            if "raster" in variant:
+                entry = {"label": label, **normalize_raster_variant(variant, base_dir, vwhere)}
+            else:
+                entry = {"label": label, "vector": normalize_vector(variant.get("vector"), base_dir, vwhere)}
+            caption = variant.get("caption")
+            if caption is not None and not isinstance(caption, str):
+                raise ValueError(f"{vwhere} caption must be a string")
+            if caption and caption.strip():
+                entry["caption"] = caption.strip()
+            rulings = variant_rulings(variant, vwhere)
+            if rulings:
+                entry["rulings"] = rulings
+            meta["variants"].append(entry)
     uri = f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
     return meta, uri
 
@@ -225,8 +248,43 @@ def normalize_aids(value: Any, where: str) -> dict[str, Any]:
     }
 
 
+def board_file(value: Any, base_dir: Path, where: str) -> str:
+    """A file the board loads from its own folder when it is shown: a relative path below the findings
+    file's folder, which is where the board must be written."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{where} must be a relative path")
+    relative = Path(value.strip())
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"{where} must be a relative path inside the board's folder; got {value!r}")
+    if not (base_dir / relative).is_file():
+        raise ValueError(f"{where}: {base_dir / relative} does not exist")
+    return relative.as_posix()
+
+
+def normalize_raster_variant(variant: dict[str, Any], base_dir: Path, where: str) -> dict[str, Any]:
+    """A variant kept beside the board instead of inside it: a picture, shown at once, and optionally a
+    one-page PDF stored as a script, drawn over the picture when pdf.js has read it. Large pages stay out
+    of the HTML file this way, and the viewer reads only those it shows or draws ahead."""
+    raster = board_file(variant["raster"], base_dir, f"{where} raster")
+    with (base_dir / raster).open("rb") as handle:
+        head = handle.read(4096)
+    if figure_media_type(head) is None:
+        raise ValueError(f"{where} raster {raster} is not a PNG, JPEG, GIF, WebP or SVG image")
+    entry: dict[str, Any] = {"raster": raster, "vector": None}
+    if variant.get("pdf_script") is not None:
+        script = board_file(variant["pdf_script"], base_dir, f"{where} pdf_script")
+        page = variant.get("page", 1)
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            raise ValueError(f"{where} page must be a positive integer")
+        entry["pdf_script"] = script
+        entry["page"] = page
+        # Its size, so that the viewer draws ahead only the pages it can read quickly.
+        entry["pdf_bytes"] = (base_dir / script).stat().st_size
+    return entry
+
+
 def normalize_vector(value: Any, base_dir: Path, where: str) -> dict[str, Any]:
-    """A vector version of a figure: a page of a PDF file (with the aids drawn) and the
+    """A vector variant of a figure: a page of a PDF file (with the aids drawn) and the
     page without them. The file is embedded once however many figures use it."""
     if not isinstance(value, dict):
         raise ValueError(f"{where} vector must be an object")
@@ -287,7 +345,15 @@ def parse_decision_entry(entry: Any, index: int) -> dict[str, str]:
         allowed = ", ".join(DEFAULT_SLOT_ORDER)
         raise ValueError(f"decision {value!r} slot must be one of {allowed}; got {slot!r}")
 
-    return {"value": value, "label": label.strip(), "slot": slot}
+    parsed = {"value": value, "label": label.strip(), "slot": slot}
+    show_total = entry.get("show_total", True)
+    if not isinstance(show_total, bool):
+        raise ValueError(f"decision {value!r} show_total must be true or false")
+    if not show_total:
+        # A decision that names each finding's own option, such as a letter A, B, C: its total
+        # across findings adds up different choices, so the progress line leaves it out.
+        parsed["show_total"] = False
+    return parsed
 
 
 def normalize_decisions(source: Any) -> list[dict[str, str]]:
@@ -302,17 +368,19 @@ def normalize_decisions(source: Any) -> list[dict[str, str]]:
         raise ValueError("decisions must be an array or a comma-separated string")
 
     decisions = [parse_decision_entry(entry, index) for index, entry in enumerate(entries)]
-    if not 2 <= len(decisions) <= 7:
-        raise ValueError("between 2 and 7 decisions are supported (plus the automatic Undecided)")
+    # A finding with its own options offers only those among the option decisions, so a board can hold
+    # many option values (A to L, say) while each row offers a few; colours repeat after seven.
+    if not 2 <= len(decisions) <= 40:
+        raise ValueError("between 2 and 40 decisions are supported (plus the automatic Undecided)")
     values = [decision["value"] for decision in decisions]
     if len(values) != len(set(values)):
         raise ValueError("decision values must be unique")
 
     claimed = {decision["slot"] for decision in decisions if decision["slot"]}
     available = [slot for slot in DEFAULT_SLOT_ORDER if slot not in claimed]
-    for decision in decisions:
-        if not decision["slot"]:
-            decision["slot"] = available.pop(0)
+    cycle = available or list(DEFAULT_SLOT_ORDER)
+    for index, decision in enumerate(d for d in decisions if not d["slot"]):
+        decision["slot"] = cycle[index % len(cycle)]
     return decisions
 
 
@@ -414,6 +482,11 @@ def normalize_finding(
     figure_uris = []
     for figure_index, item in enumerate(figures_source):
         meta, uri = load_figure(item, base_dir, finding_id, figure_index)
+        for number, variant in enumerate(meta.get("variants", [])):
+            for value in variant.get("rulings", []):
+                if value not in allowed_decisions or value == "undecided":
+                    raise ValueError(f"finding {finding_id} figure {figure_index + 1} variant {number + 1}: "
+                                     f"ruling {value!r} is not one of the board's decisions")
         figures.append(meta)
         figure_uris.append(uri)
 
@@ -509,6 +582,14 @@ def normalize_payload(
         raise ValueError("export_basename must be a non-empty string")
     export_basename = slugify(export_basename, "branch-review")
 
+    # A board that is rebuilt as its material changes names itself, so that its rulings and notes stay
+    # in the browser across rebuilds (each rebuild has a new dataset signature).
+    board_id = source_object.get("board_id")
+    if board_id is not None:
+        if not isinstance(board_id, str) or not board_id.strip():
+            raise ValueError("board_id must be a non-empty string")
+        board_id = board_id.strip()
+
     signature_input = json.dumps(
         {"decision_schema_version": DECISION_SCHEMA_VERSION, "findings": findings},
         sort_keys=True,
@@ -521,6 +602,7 @@ def normalize_payload(
         "source": source,
         "title": title,
         "export_basename": export_basename,
+        "board_id": board_id,
         "generated_from": generated_from,
         "dataset_signature": dataset_signature,
         "decision_schema_version": DECISION_SCHEMA_VERSION,
@@ -643,9 +725,11 @@ def decision_pairs(decisions: list[dict[str, str]]) -> list[tuple[str, str]]:
     ]
 
 
-def render_decisions(finding_id: str, decisions: list[dict[str, str]], offered: list[str] | None = None) -> str:
+def render_decisions(finding_id: str, decisions: list[dict[str, str]], offered: list[str] | None = None,
+                     own_labels: dict[str, str] | None = None) -> str:
     controls = []
     for value, label in decision_pairs(decisions):
+        label = (own_labels or {}).get(value) or label
         if offered is not None and value != "undecided" and value not in offered:
             continue
         checked = " checked" if value == "undecided" else ""
@@ -671,11 +755,13 @@ def render_decision_css(decisions: list[dict[str, str]]) -> str:
 
 def render_decision_stat_buttons(decisions: list[dict[str, str]], finding_count: int) -> str:
     buttons = []
+    left_out = {decision["value"] for decision in decisions if decision.get("show_total") is False}
     for value, label in decision_pairs(decisions):
         count = finding_count if value == "undecided" else 0
+        hidden = " hidden" if value in left_out else ""
         buttons.append(
             f'        <button class="stat-button stat-{value}" type="button" '
-            f'data-stat-decision="{value}" aria-pressed="false">\n'
+            f'data-stat-decision="{value}" aria-pressed="false"{hidden}>\n'
             f'          <span class="stat-mark" aria-hidden="true"></span>'
             f'<span class="stat-value" id="count-{value}">{count}</span>'
             f'<span class="stat-label">{html.escape(label)}</span>\n'
@@ -764,7 +850,7 @@ def render_row(
         <td class="decision-cell">
           <fieldset>
             <legend class="visually-hidden">Decision for {finding_id}</legend>
-            <div class="decision-options">{render_decisions(finding["id"], decisions, offered)}</div>
+            <div class="decision-options">{render_decisions(finding["id"], decisions, offered, {o["value"]: o["label"] for o in finding.get("options", []) if o["label"]})}</div>
           </fieldset>
         </td>
         <td class="note-cell">
@@ -790,13 +876,34 @@ def json_for_embedded_script(value: Any) -> str:
     return serialized.replace("<", "\\u003c")
 
 
+def board_relative_files(payload: dict[str, Any]) -> list[str]:
+    """The files the board loads from its own folder: the pictures and PDF scripts of variants kept
+    beside the board."""
+    files = []
+    for finding in payload["findings"]:
+        for figure in finding.get("figures", []):
+            for variant in figure.get("variants", []):
+                files.extend(variant[key] for key in ("raster", "pdf_script") if key in variant)
+    return files
+
+
+def uses_pdfjs(payload: dict[str, Any]) -> bool:
+    """Whether some figure has a PDF page to draw: an embedded vector page or a PDF script beside the board."""
+    return bool(payload.get("vector_files")) or any(
+        "pdf_script" in variant
+        for finding in payload["findings"]
+        for figure in finding.get("figures", [])
+        for variant in figure.get("variants", [])
+    )
+
+
 def render_embedded_files(payload: dict[str, Any], pdfjs_dir: Path | None) -> str:
     """The vector PDFs and, when given, pdf.js, as base64 text the page decodes on demand."""
     blocks = []
     for index, path in enumerate(payload.get("vector_files", [])):
         data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
         blocks.append(f'<script type="application/octet-stream" id="vector-file-{index}">{data}</script>')
-    if pdfjs_dir is not None and payload.get("vector_files"):
+    if pdfjs_dir is not None and uses_pdfjs(payload):
         for name, element_id in (("pdf.min.mjs", "pdfjs-module"), ("pdf.worker.min.mjs", "pdfjs-worker")):
             data = base64.b64encode((pdfjs_dir / name).read_bytes()).decode("ascii")
             blocks.append(f'<script type="application/octet-stream" id="{element_id}">{data}</script>')
@@ -871,7 +978,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help=(
             "directory with pdf.js's pdf.min.mjs and pdf.worker.min.mjs (for example "
-            "node_modules/pdfjs-dist/build); embedded so that figures with a vector version "
+            "node_modules/pdfjs-dist/build); embedded so that figures with a vector variant "
             "open as vector pages"
         ),
     )
@@ -889,6 +996,13 @@ def main() -> int:
     try:
         raw = json.loads(args.input.read_text(encoding="utf-8"))
         payload = normalize_payload(raw, args.input, args.title, args.decisions)
+        # Variants kept beside the board are found by their paths relative to the findings file,
+        # and the board loads them relative to its own location.
+        if board_relative_files(payload) and args.output.resolve().parent != args.input.resolve().parent:
+            raise ValueError(
+                f"the board loads {len(board_relative_files(payload))} files from its own folder "
+                f"(raster and pdf_script variants); write it into {args.input.resolve().parent}"
+            )
         board = render_board(payload, args.template, args.pdfjs)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(board, encoding="utf-8")
