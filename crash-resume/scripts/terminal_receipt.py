@@ -205,11 +205,15 @@ def group_tabs(order, frames, mru, known, prior):
             focus or appeared while the daemon watched
     prior   {screen uuid: window key} from the previous receipt of the same terminal server
 
-    Returns (windows, how), windows being [(frame path, [screen uuids])] in window order, or
-    None when the counts do not add up to the order (a tab opened or closed between the two
-    reads). how is "exact" when the split follows from the known order, "previous receipt"
-    when the windows of unknown order have only one split that agrees with every pair of
-    neighbouring tabs the previous receipt grouped, and "not determinable" otherwise.
+    Returns (windows, how), windows being [(frame path, [screen uuids], known)] in window
+    order, or None when the counts do not add up to the order (a tab opened or closed
+    between the two reads). how is "exact" when the split follows from the known order,
+    "previous receipt" when the windows of unknown order have only one split that agrees with
+    every pair of neighbouring tabs the previous receipt knew the windows of, and "not
+    determinable" otherwise. known says whether a window's tabs are certain: they are for
+    every window unless how is "not determinable", and then only for the windows in the
+    known order. Only known windows are evidence for the next receipt, so a guess does not
+    turn into evidence.
     """
     if sum(frames.values()) != len(order):
         return None
@@ -217,23 +221,23 @@ def group_tabs(order, frames, mru, known, prior):
     rest = [f for f in frames if f not in fixed]
     rest.sort(key=lambda f: mru.index(f) if f in mru else len(mru))
 
-    def split(frame_order):
+    def split(frame_order, certain):
         windows, at = [], 0
         for f in frame_order:
-            windows.append((f, order[at:at + frames[f]]))
+            windows.append((f, order[at:at + frames[f]], certain or f in fixed))
             at += frames[f]
         return windows
 
     if len(rest) <= 1 or len({frames[f] for f in rest}) == 1:
         # One window of unknown order, or several with the same tab count: every order of
         # them splits the tail at the same places.
-        return split(fixed + rest), 'exact'
+        return split(fixed + rest, True), 'exact'
     if len(rest) > 7:
-        return split(fixed + rest), 'not determinable'
+        return split(fixed + rest, False), 'not determinable'
 
     def boundaries(windows):
         cuts, at = set(), 0
-        for _, screens in windows[:-1]:
+        for _, screens, _ in windows[:-1]:
             at += len(screens)
             cuts.add(at)
         return cuts
@@ -245,7 +249,7 @@ def group_tabs(order, frames, mru, known, prior):
             evidence[i] = a != b  # True: the previous receipt had a window boundary here
     scored = []
     for perm in itertools.permutations(rest):
-        windows = split(fixed + list(perm))
+        windows = split(fixed + list(perm), True)
         cuts = boundaries(windows)
         disagreements = sum(1 for i, cut in evidence.items() if (i in cuts) != cut)
         scored.append((disagreements, windows, cuts))
@@ -254,7 +258,7 @@ def group_tabs(order, frames, mru, known, prior):
     windows = next(s[1] for s in scored if s[0] == best)
     if best == 0 and len(best_cuts) == 1 and evidence:
         return windows, 'previous receipt'
-    return windows, 'not determinable'
+    return [(f, screens, f in fixed) for f, screens, _ in windows], 'not determinable'
 
 
 # ---------------------------------------------------------------------------------------
@@ -298,14 +302,16 @@ class TerminalWatch:
 
     def set_server(self, identity, prior_windows=None):
         """Start watching a server instance. prior_windows are the windows of this server's
-        previous receipt: their frames seed the order, without being trusted as known."""
+        previous receipt: their frames seed the order, without being trusted as known, and
+        the windows the receipt knew the tabs of are evidence for the split."""
         self.server, self.app, self.leaders = identity, None, {}
         self.mru, self.known, self.prior, self.observed = [], 0, {}, False
         for index, window in enumerate(prior_windows or ()):
             if window.get('frame'):
                 self.mru.append(window['frame'])
-            for tab in window['tabs']:
-                self.prior[tab['screen']] = window.get('frame') or index
+            if window.get('known'):
+                for tab in window['tabs']:
+                    self.prior[tab['screen']] = window.get('frame') or index
 
     def on_activate(self, frame):
         if frame in self.mru:
@@ -415,13 +421,14 @@ class TerminalWatch:
             if before != after:
                 continue
             if after is None:
-                return [{'frame': None, 'screens': order, 'selected': None}], 'not determinable', titles
+                return [{'frame': None, 'screens': order, 'selected': None, 'known': False}], 'not determinable', titles
             self._note_frames(after)
             grouped = group_tabs(order, {f: v['count'] for f, v in after.items()}, self.mru, self.known, self.prior)
             if grouped is None:
                 continue
             windows, how = grouped
-            return [{'frame': f, 'screens': s, 'selected': after[f]['selected']} for f, s in windows], how, titles
+            return [{'frame': f, 'screens': s, 'selected': after[f]['selected'], 'known': k}
+                    for f, s, k in windows], how, titles
         return None
 
 
@@ -628,7 +635,8 @@ def snapshot(watch, swarms):
             tab = describe_tab(screen, leaders.get(screen), procs, by_session, registry)
             tab['title'] = titles.get(screen, '')
             tabs.append(tab)
-        receipt['windows'].append({'frame': window['frame'], 'selected': window['selected'], 'tabs': tabs})
+        receipt['windows'].append({'frame': window['frame'], 'selected': window['selected'],
+                                   'known': window['known'], 'tabs': tabs})
     return receipt
 
 

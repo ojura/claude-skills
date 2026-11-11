@@ -22,27 +22,28 @@ class GroupTabs(unittest.TestCase):
 
     def test_known_order_splits_exactly(self):
         windows, how = tr.group_tabs(self.order, self.frames, ['F2', 'F1', 'F0'], 3, {})
-        self.assertEqual(windows, [('F2', ['a']), ('F1', ['b', 'c', 'd']), ('F0', ['e', 'f'])])
+        self.assertEqual(windows, [('F2', ['a'], True), ('F1', ['b', 'c', 'd'], True), ('F0', ['e', 'f'], True)])
         self.assertEqual(how, 'exact')
 
     def test_one_window_of_unknown_order_is_exact(self):
         windows, how = tr.group_tabs(self.order, self.frames, ['F1', 'F0', 'F2'], 2, {})
-        self.assertEqual(windows, [('F1', ['a', 'b', 'c']), ('F0', ['d', 'e']), ('F2', ['f'])])
+        self.assertEqual(windows, [('F1', ['a', 'b', 'c'], True), ('F0', ['d', 'e'], True), ('F2', ['f'], True)])
         self.assertEqual(how, 'exact')
 
     def test_equal_counts_of_unknown_order_split_the_same(self):
         windows, how = tr.group_tabs(self.order, {'F0': 2, 'F1': 2, 'F2': 2}, ['F0', 'F1', 'F2'], 0, {})
-        self.assertEqual([s for _, s in windows], [['a', 'b'], ['c', 'd'], ['e', 'f']])
+        self.assertEqual([s for _, s, _ in windows], [['a', 'b'], ['c', 'd'], ['e', 'f']])
         self.assertEqual(how, 'exact')
 
     def test_unknown_order_without_evidence_is_not_determinable(self):
-        _, how = tr.group_tabs(self.order, self.frames, ['F0', 'F1', 'F2'], 0, {})
+        windows, how = tr.group_tabs(self.order, self.frames, ['F1', 'F0', 'F2'], 1, {})
         self.assertEqual(how, 'not determinable')
+        self.assertEqual([known for _, _, known in windows], [True, False, False])
 
     def test_previous_receipt_decides_the_split(self):
         prior = {'a': 'X', 'b': 'Y', 'c': 'Y', 'd': 'Y', 'e': 'Z', 'f': 'Z'}
         windows, how = tr.group_tabs(self.order, self.frames, ['F0', 'F1', 'F2'], 0, prior)
-        self.assertEqual([s for _, s in windows], [['a'], ['b', 'c', 'd'], ['e', 'f']])
+        self.assertEqual([s for _, s, _ in windows], [['a'], ['b', 'c', 'd'], ['e', 'f']])
         self.assertEqual(how, 'previous receipt')
 
     def test_previous_receipt_that_disagrees_leaves_it_open(self):
@@ -226,7 +227,7 @@ def receipt(pid, screens, sessions=(), taken=1.0, boot='b'):
         tab.update(kind='claude', claude={'session': session, 'team': 't', 'proxy': False, 'pid': 9})
     return {'format': 1, 'taken_epoch': taken, 'taken_at': tr.local_time(taken), 'boot_id': boot,
             'terminal': {'running': pid is not None, 'pid': pid, 'start': '1' if pid else None, 'grouping': 'exact'},
-            'windows': [{'frame': 'F', 'selected': 0, 'tabs': tabs}] if tabs else [], 'swarms': []}
+            'windows': [{'frame': 'F', 'selected': 0, 'known': True, 'tabs': tabs}] if tabs else [], 'swarms': []}
 
 
 class Store(unittest.TestCase):
@@ -307,6 +308,14 @@ class Recorder(unittest.TestCase):
         r.start()
         self.assertEqual(self.store.archives(), [])
         self.assertEqual(r.watch.prior, {'a': 'F'})
+
+    def test_a_guessed_split_is_not_evidence_after_a_restart(self):
+        guessed = receipt(1, ['a'], ['u1'])
+        guessed['windows'][0]['known'] = False
+        self.store.write_current(guessed)
+        r = self.recorder(server=(1, '1'))
+        r.start()
+        self.assertEqual(r.watch.prior, {})
 
     def test_titles_alone_wait_for_the_refresh(self):
         r = self.recorder()
