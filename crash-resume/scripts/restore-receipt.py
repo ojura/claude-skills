@@ -282,6 +282,9 @@ class Restore:
             else:
                 return self.plan_lead(tab, cwd, title, facts, flag_table)
         elif kind == 'swarm-attach':
+            if (tr.tmux(tab['swarm']['socket'], 'list-clients', '-F', '#{client_tty}') or '').strip():
+                self.note(f'A client is attached to {tab["swarm"]["socket"]} already, so its tab is not opened again.')
+                return None
             self.rendezvous_dir.mkdir(parents=True, exist_ok=True)
             path = self.rendezvous_dir / f'{self.stamp}-{os.getpid()}-{len(self.pending_rendezvous) + 1}'
             path.unlink(missing_ok=True)
@@ -397,7 +400,7 @@ class Restore:
         for path, old in list(self.pending_rendezvous.items()):
             if reason is None and old in sockets:
                 answer = sockets[old]
-            elif reason is None and tr.SwarmWatch._tmux(old, 'has-session') is not None:
+            elif reason is None and tr.tmux(old, 'has-session') is not None:
                 answer = old  # the server outlived the crash and nothing on it needed resuming
             else:
                 answer = f'failed: {reason or "this restore did not resume any of its teammates"}'

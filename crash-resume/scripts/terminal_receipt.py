@@ -503,20 +503,22 @@ def swarm_dir():
     return Path(os.environ.get('TMUX_TMPDIR') or '/tmp') / f'tmux-{os.getuid()}'
 
 
+def tmux(name, *args):
+    """Output of a tmux command on the server with this socket name, or None when it fails,
+    as it does when the server does not run."""
+    try:
+        out = subprocess.run(['tmux', '-L', name, *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
 class SwarmWatch:
     """The tmux swarm servers and the agent in each pane. tmux is asked again only when the
     server processes or their pane processes changed."""
 
     def __init__(self):
         self.cache = {}  # socket -> (signature, swarm)
-
-    @staticmethod
-    def _tmux(name, *args):
-        try:
-            out = subprocess.run(['tmux', '-L', name, *args], capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        return out.stdout if out.returncode == 0 else None
 
     def swarms(self, procs):
         servers = {}
@@ -539,11 +541,11 @@ class SwarmWatch:
                 if cached and cached[0] == signature:
                     found.append(cached[1])
                     continue
-            panes_out = self._tmux(name, 'list-panes', '-a', '-F', '\t'.join((
+            panes_out = tmux(name, 'list-panes', '-a', '-F', '\t'.join((
                 '#{session_name}', '#{window_index}', '#{pane_index}', '#{pane_id}', '#{pane_pid}', '#{pane_current_path}')))
             if panes_out is None:
                 continue  # a socket left behind by a server that ended
-            layouts = self._tmux(name, 'list-windows', '-a', '-F', '#{session_name}\t#{window_index}\t#{window_layout}') or ''
+            layouts = tmux(name, 'list-windows', '-a', '-F', '#{session_name}\t#{window_index}\t#{window_layout}') or ''
             panes = []
             for line in panes_out.splitlines():
                 session, window, index, pane_id, pid, cwd = line.split('\t', 5)

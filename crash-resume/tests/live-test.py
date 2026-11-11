@@ -310,6 +310,8 @@ class Live:
         tab = wait_for(cli_tab, 'tab-in-window.py opened its tab')
         check(bool(tab) and tab.environ({'CRASH_RESUME_CLI_MARK'}).get('CRASH_RESUME_CLI_MARK') == 'yes',
               "tab-in-window.py's tab has the caller's environment")
+        wait_for(lambda: sum(len(w['tabs']) for w in (self.current() or {}).get('windows', ())) == 6,
+                 'the receipt has the added tab')
 
         # The daemon starts after a crash it did not see.
         self.stop_daemon()
