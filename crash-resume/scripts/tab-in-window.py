@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Open a tab in a given GNOME Terminal window and run a command in it.
 
-usage: tab-in-window.py <window> <cwd> <argv...>
+usage: tab-in-window.py [--bus-name NAME] <window> <cwd> <argv...>
 
 A `gnome-terminal --tab` call puts its tab in whichever terminal window was
 last active. This asks gnome-terminal-server over D-Bus instead: CreateInstance
@@ -9,6 +9,7 @@ with the window-id option adds the tab to that window, and Exec starts the
 command in it. The tab gets this script's environment, so run it under
 env-of-claude.sh. <window> is a window number or a path from
 `busctl --user tree org.gnome.Terminal`, such as /org/gnome/Terminal/window/5.
+--bus-name names another terminal server, such as a test instance started with --app-id.
 
 restore-receipt.py imports create_tab, which also opens a new window, adds a tab
 to the window that holds a given screen, and starts the profile's shell.
@@ -67,11 +68,14 @@ def create_tab(bus, cwd, argv, *, window_id=None, window_from_screen=None, title
 
 
 def main():
-    if len(sys.argv) < 4:
+    args, bus_name = sys.argv[1:], TERMINAL
+    if args[:1] == ['--bus-name'] and len(args) > 1:
+        bus_name, args = args[1], args[2:]
+    if len(args) < 3:
         sys.exit(__doc__)
-    window_id, cwd, argv = int(sys.argv[1].rstrip('/').rsplit('/', 1)[-1]), sys.argv[2], sys.argv[3:]
+    window_id, cwd, argv = int(args[0].rstrip('/').rsplit('/', 1)[-1]), args[1], args[2:]
     bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-    screen = create_tab(bus, cwd, argv, window_id=window_id, environ=dict(os.environb))
+    screen = create_tab(bus, cwd, argv, window_id=window_id, environ=dict(os.environb), bus_name=bus_name)
     print(f'started {argv[0]} in {screen}')
 
 

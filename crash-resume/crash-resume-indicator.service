@@ -1,0 +1,17 @@
+[Unit]
+Description=Crash-resume receipt of GNOME Terminal windows, tabs and Claude Code sessions, with a top-bar menu to restore them
+Documentation=file://%h/.claude/skills/crash-resume/SKILL.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B %h/.claude/skills/crash-resume/scripts/crash-resume-indicator.py
+Restart=on-failure
+RestartSec=5
+# A restore started from the menu runs in this unit's cgroup, and agent-resume can start tmux
+# swarm servers from it. Stopping or restarting the indicator ends only the indicator, so a
+# restore in progress and the teammates it started keep running.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

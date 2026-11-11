@@ -1,0 +1,15 @@
+#!/bin/sh
+# Test stub for agent-resume: logs its arguments and prints the lines restore-receipt.py reads
+# from a dry run. A teammate whose --agent-id runs already is reported as running.
+log=${CRASH_RESUME_STUB_LOG:-/tmp/crd-test/logs/stub.log}
+id=$1
+printf 'agent-resume proxy=%s args=%s\n' "${ANTHROPIC_BASE_URL:-none}" "$*" >> "$log"
+if pgrep -f -- "--agent-id $id " >/dev/null 2>&1; then
+  printf 'session  00000000-0000-4000-8000-00000000c0de\nsocket   %s  [live]\nnoop     %s is already running in pane %%0\n' "$CRASH_RESUME_STUB_SOCKET" "$id"
+  exit 0
+fi
+case " $* " in
+  *" --dry-run "*)
+    printf 'session  00000000-0000-4000-8000-00000000c0de\nsocket   %s  [live]\ncommand  claude --resume 00000000-0000-4000-8000-00000000c0de --agent-id %s --model \\\n           m-old --effort high\n\n' "$CRASH_RESUME_STUB_SOCKET" "$id" ;;
+  *) echo "stub resumed $id" ;;
+esac

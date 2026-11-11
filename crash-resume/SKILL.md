@@ -1,15 +1,18 @@
 ---
 name: crash-resume
-description: Bring back the Claude Code sessions, team leads and tmux teammates that a crash ended, whether the machine froze, a suspend failed, or GNOME Shell or gnome-terminal-server crashed. Finds what was running and what still runs, restarts the leads as plain sessions in one GNOME Terminal window with their team names, models and effort, resumes their teammates into tmux with agent-resume under the lead's environment, and gets each lead reading its team's mail again. Also restarts a tmux swarm that was started with the wrong environment, keeping its agents and layout. Use when the user asks to restore their Claude sessions, tabs, leads or teammates after a crash.
+description: Bring back the Claude Code sessions, team leads, tmux teammates and GNOME Terminal windows and tabs that a crash ended, whether the machine froze, a suspend failed, or GNOME Shell or gnome-terminal-server crashed. A daemon with a top-bar menu keeps a receipt of the windows, tabs, sessions and swarms and restores it; without a receipt, finds what was running from transcripts and the journal. Restarts the leads as plain sessions with their team names, models and effort, resumes their teammates into tmux with agent-resume under the lead's environment, and gets each lead reading its team's mail again. Also restarts a tmux swarm that was started with the wrong environment, keeping its agents and layout. Use when the user asks to restore their Claude sessions, tabs, windows, leads or teammates after a crash.
 ---
 
 # Crash resume
 
 A crash ends the claude processes of the desktop session: sessions in terminal tabs,
-team leads among them, and possibly the teammates in tmux swarms. This skill finds which
-of them were running, starts the leads again in one terminal window, resumes the
-teammates with agent-resume (from the team-necromancy skill), and gets each lead reading
-its team's mail.
+team leads among them, and possibly the teammates in tmux swarms. This skill brings back
+what was running: the terminal windows with their tabs, the leads, the teammates with
+agent-resume (from the team-necromancy skill), and each lead reading its team's mail.
+
+The first source is the receipt that `crash-resume-indicator.py` keeps while the desktop
+runs (next section). When there is no receipt from before the crash, steps 1 to 5 find
+what was running from transcripts, shell history and the journal, and restore it by hand.
 
 A *lead* here is a session that spawned teammates. A *plain lead* runs as an ordinary
 `claude --resume <uuid>`, with its team name given by the `CLAUDE_INTERNAL_ASSISTANT_TEAM_NAME`
@@ -17,6 +20,89 @@ environment variable. The user wants leads to run this way.
 
 The scripts are in `~/.claude/skills/crash-resume/scripts/`. Shell variables do not
 carry over between tool calls, so the commands below spell out that path.
+
+## The receipt
+
+`crash-resume-indicator.py` runs with the graphical session as the systemd user unit
+`crash-resume-indicator.service`, which is in this directory. Install it with
+`systemctl --user enable --now ~/.claude/skills/crash-resume/crash-resume-indicator.service`,
+and read its log with `journalctl --user -u crash-resume-indicator`.
+
+It keeps the receipt in `~/.local/state/crash-resume/receipts/current.json`: every terminal
+window with its tabs in order, and for each tab its working directory and title, and what
+runs in it. For a Claude Code session the receipt has its session id, team name, proxy
+choice and command line; for a tab attached to a tmux swarm, the socket; for any other
+command, its command line. It also has every tmux swarm server with the agent id,
+transcript, team and proxy choice of the teammate in each pane. The daemon rewrites the
+receipt, synced to disk, whenever something a restore uses changes, so a power loss leaves
+the receipt from the last change before it. Tab titles alone refresh it every five minutes.
+
+A receipt describes one run of gnome-terminal-server. When that server ends while the
+daemon runs (a crash ends every tab at once), or when the daemon starts after a reboot, a
+new login or a GNOME Shell crash and finds a receipt of a server that no longer runs, it
+moves that receipt to `receipts/archive/` before writing anything new; the newest 30 stay.
+A scan that finds tabs or sessions gone is written only when the next scan, three seconds
+later, still finds the same server, so a crash in progress does not replace the receipt
+from before it. The top-bar icon's menu shows when the current receipt was taken and offers
+the newest archived receipt: everything, one window, or one session. Older ones are in a
+submenu.
+
+How it ties tabs to windows and processes: gnome-terminal-server puts
+`GNOME_TERMINAL_SCREEN=/org/gnome/Terminal/screen/<uuid>` into the environment of the
+process it starts in each tab, so every process in a tab belongs to its tab exactly. The
+terminal's GNOME Shell search provider lists every tab's uuid, windows in the order they
+last had focus and each window's tabs in tab order; AT-SPI gives each window's tab count
+and tells the daemon when a window gets focus, which is when GTK moves it to the front of
+that order. Windows that existed before the daemon started and have not had focus since
+are in an order the daemon has not seen: with two or more of them holding different
+numbers of tabs, the receipt says "window grouping not determinable" (the menu shows it)
+and keeps every tab in order, but where one of those windows ends is a guess until each of
+them, or all but one, has had focus once. The search provider exists only while
+`gsettings get org.gnome.Terminal.Legacy.Settings shell-integration-enabled` is true.
+
+To restore from the receipt:
+
+1. Check that the receipt covers the crash. `restore-receipt.py` takes an archived receipt
+   from `ls -t ~/.local/state/crash-resume/receipts/archive/`. Its `taken_at` is the last
+   change before the crash, `archived_at` when the daemon kept it, and `archive_reason`
+   either "the terminal server ended" or "the daemon started and its terminal server no
+   longer ran". When the daemon was not running before the crash (its journal shows when it
+   ran), the receipt is older than the crash; go to step 1 below.
+2. `~/.claude/skills/crash-resume/scripts/restore-receipt.py <receipt> --dry-run` prints the
+   tabs it would open and the agent-resume commands it would run. Agree with the user on
+   what comes back, as in step 1.4 below.
+3. Run it from the menu, or `restore-receipt.py <receipt>` with `--window N` (the window's
+   number in the receipt, from 1) or `--session <uuid>`, each repeatable. From the menu, its
+   log and a JSON summary go to `~/.local/state/crash-resume/restores/`, and a notification
+   shows the result.
+4. Its report lists the leads that need a teammate spawn before they read their team's
+   mail (step 4 below), teammates it did not resume with the reason, and notes, such as a
+   lead that ran without `CLAUDE_INTERNAL_ASSISTANT_TEAM_NAME` after a resume: its process
+   did not show its old team name, and step 2 below finds it.
+
+What `restore-receipt.py` does, following steps 2 to 5 below:
+
+- It opens each window with its tabs in their order over D-Bus (`tab-in-window.py`'s
+  `create_tab`): the first tab opens the window and every further tab goes into the window
+  that holds the first one. The most recently focused window opens last, so it ends up in
+  front, and each window selects the tab it had selected.
+- A tab gets the terminal server's environment, which every new tab starts from, and runs
+  its command from an interactive zsh, `zsh -i -c`, which reads `~/.zshrc` first, as in a
+  new tab. That gives a lead the user's shell environment without a claude process to copy
+  it from, as after a reboot, and without the restoring program's own environment.
+- A lead runs through `restore-tab.sh` with its team name and proxy choice, the model and
+  effort that `crash-inventory.py --sessions --json` reads from its transcript, the flags
+  of its old command line that agent-resume forwards to a resumed session, and its launch
+  directory. A session that runs already is left alone and its tab is not opened.
+- Teammates come back one at a time with agent-resume after their leads run, each with a
+  dry run first and with `--model` or `--effort` where the dry run's command differs from
+  the transcript. A teammate is left alone when its lead is in the receipt but did not
+  start; a teammate of a team without a lead in the receipt starts with `--caller-env`,
+  through `with-proxy.sh` when it used the proxy.
+- A tab attached to a swarm runs `swarm-attach.sh`, which waits for the restore to name the
+  server agent-resume put the swarm on, or the surviving server, and attaches to it.
+- A tab that ran another command opens with that command typed at the prompt, ready to run
+  with Enter (`prefill-shell.sh`). A shell tab opens in its working directory.
 
 ## What a crash leaves behind
 
@@ -48,7 +134,7 @@ carry over between tool calls, so the commands below spell out that path.
 
 ## 1. Find what was running, and what still runs
 
-Run the inventory before resuming anything: a session resumed since the crash has a new
+Without a receipt from before the crash, run the inventory before resuming anything: a session resumed since the crash has a new
 modification time and drops out of the time-based selections.
 
 1. Find the crash time:
@@ -93,7 +179,9 @@ modification time and drops out of the time-based selections.
        started within a second of a teammate's last modification (its resume) and never
        stopped was running it.
    - `~/.claude/skills/crash-resume/scripts/crash-inventory.py --sessions <uuid or prefix>...`
-     inspects given sessions, including ones already resumed.
+     inspects given sessions, including ones already resumed. With `--json` it prints one
+     object per session (role, running PID, model, effort, launch directory and the rest of
+     the table), without the evidence for a lead's team name; `restore-receipt.py` reads it.
 
    It starts with one line per session: its role, the PID that runs it now, last
    modification, how its transcript ends, model, effort, entrypoint, launch directory and

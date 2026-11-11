@@ -2,8 +2,10 @@
 # usage: restore-tab.sh <team-name> <proxy|direct> <claude args...>
 # Runs claude in a terminal tab with CLAUDE_INTERNAL_ASSISTANT_TEAM_NAME set, through the
 # CLIProxyAPI proxy for "proxy", records the launch in the log crash-inventory.py reads, and
-# leaves an interactive shell in the tab when claude exits. Start it under env-of-claude.sh,
-# which supplies the user's shell environment.
+# leaves an interactive shell in the tab when claude exits. It needs the user's shell
+# environment: start it under env-of-claude.sh, which copies a plain claude's launch
+# environment, or from an interactive zsh in a tab that has the terminal server's
+# environment, as restore-receipt.py does, which reads ~/.zshrc as a new tab does.
 if (( $# < 3 )) || [[ $2 != proxy && $2 != direct ]]; then
   print -u2 "usage: restore-tab.sh <team-name> <proxy|direct> <claude args...>"
   exec zsh -i
