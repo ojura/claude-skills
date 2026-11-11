@@ -279,30 +279,52 @@ def process_start(pid):
     return stat[stat.rfind(')') + 2:].split()[19]
 
 
-def running_sessions():
-    """Live processes by session id (from the registry and --resume in a command line) and by
-    agent id (from --agent-id, which a teammate that Claude Code spawned has without --resume)."""
-    running = {}
+CLAUDE_VERSIONS = os.path.join(HOME, '.local', 'share', 'claude', 'versions')
+
+
+def is_claude(pid, argv):
+    """Whether a process runs Claude Code. A session started from a shell names itself
+    claude in argv[0]; a teammate that Claude Code spawns runs the versioned binary by its
+    path, ~/.local/share/claude/versions/<version>."""
+    if argv and os.path.basename(argv[0]).startswith('claude'):
+        return True
+    try:
+        return os.path.realpath(f'/proc/{pid}/exe').startswith(CLAUDE_VERSIONS + os.sep)
+    except OSError:
+        return False
+
+
+def live_registry():
+    """The live-session registry entries of running processes, by PID.
+
+    A crash leaves registry files behind, and after a reboot their PIDs can belong to other
+    processes, so an entry counts only when its procStart matches the live process."""
+    live = {}
     for entry in glob.glob(os.path.join(SESSIONS, '*.json')):
         try:
             d = json.load(open(entry))
         except (OSError, ValueError):
             continue
-        # A crash leaves registry files behind, and after a reboot their PIDs can belong to
-        # other processes, so the entry counts only when procStart matches the live process.
-        if d.get('sessionId') and str(d.get('procStart')) == process_start(d.get('pid')):
-            running[d['sessionId']] = d['pid']
+        if isinstance(d, dict) and d.get('sessionId') and str(d.get('procStart')) == process_start(d.get('pid')):
+            live[d['pid']] = d
+    return live
+
+
+def running_sessions():
+    """Live processes by session id (from the registry and --resume in a command line) and by
+    agent id (from --agent-id, which a teammate that Claude Code spawned has without --resume)."""
+    running = {d['sessionId']: pid for pid, d in live_registry().items()}
     for cmdline in glob.glob('/proc/[0-9]*/cmdline'):
+        pid = int(cmdline.split('/')[2])
         try:
-            args = open(cmdline, 'rb').read().split(b'\0')
+            args = [a.decode('utf-8', 'replace') for a in open(cmdline, 'rb').read().split(b'\0')]
         except OSError:
             continue
-        if not args or not os.path.basename(args[0].decode('utf-8', 'replace')).startswith('claude'):
+        if not is_claude(pid, args):
             continue
         for i, arg in enumerate(args[:-1]):
-            value = args[i + 1].decode('utf-8', 'replace')
-            if arg == b'--resume' and UUID.fullmatch(value) or arg == b'--agent-id':
-                running.setdefault(value, int(cmdline.split('/')[2]))
+            if arg == '--resume' and UUID.fullmatch(args[i + 1]) or arg == '--agent-id':
+                running.setdefault(args[i + 1], pid)
     return running
 
 
@@ -365,6 +387,25 @@ def print_table(leads, teammates):
     print()
 
 
+def print_json(sessions):
+    """One object per session, for programs such as restore-receipt.py. The fields are the
+    facts the table and the details print, without the evidence for a lead's team name,
+    which stays a judgement for the person or agent reading the human output."""
+    out = []
+    for s in sorted(sessions, key=lambda s: s['mtime']):
+        out.append({
+            'session': s['id'], 'transcript': s['path'], 'role': role(s), 'teammate': s['teammate'],
+            'agent': s['agent'], 'team': s['team'], 'running_pid': s['running'],
+            'last_modified': local(s['mtime']),
+            'ends_in_cost_state': s['last_type'] == 'cost-state', 'nul_bytes_at_end': s['nul_tail'],
+            'model': s['model'], 'model_from': s['model_from'], 'effort': s['effort'],
+            'entrypoint': s['entrypoint'], 'launch_directory': s['first_cwd'], 'last_cwd': s['cwd'],
+            'title': s['title'], 'version': s['version'], 'permission_mode': s['permission_mode'],
+        })
+    json.dump(out, sys.stdout, indent=1, ensure_ascii=False)
+    print()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = parser.add_mutually_exclusive_group(required=True)
@@ -375,6 +416,7 @@ def main():
     parser.add_argument('--until', help='with --since, the end of the window (default: now)')
     parser.add_argument('--before', type=int, default=60, help='seconds before --at to include (default 60)')
     parser.add_argument('--after', type=int, default=180, help='seconds after --at or the boot end (default 180)')
+    parser.add_argument('--json', action='store_true', help='print one JSON object per session instead of the report')
     args = parser.parse_args()
 
     paths, window = select(args)
@@ -384,7 +426,7 @@ def main():
         sys.exit(f'Every transcript was last modified outside {window}. A session resumed since the '
                  f'crash has moved out of this selection; inspect it with --sessions. After a freeze or a '
                  f'failed suspend, use --boot with the index of the boot that froze (journalctl --list-boots).')
-    if window:
+    if window and not args.json:
         print(f'transcripts selected: last modified in {window}')
     history = history_entries()
     launches = launch_log_lines()
@@ -403,6 +445,9 @@ def main():
         info['running'] = running.get(info['id']) or running.get(agent_id)
         sessions.append(info)
 
+    if args.json:
+        print_json(sessions)
+        return
     leads = [s for s in sessions if not s['teammate']]
     teammates = [s for s in sessions if s['teammate']]
     print(f'{len(leads)} lead or plain sessions, {len(teammates)} teammates\n')
