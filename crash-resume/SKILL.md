@@ -71,8 +71,9 @@ To restore from the receipt:
    from `ls -t ~/.local/state/crash-resume/receipts/archive/`. Its `taken_at` is the last
    change before the crash, `archived_at` when the daemon kept it, and `archive_reason`
    "the terminal server ended", "the daemon started and its terminal server no longer
-   ran", or that every tab or every Claude Code session ended while the server ran. When the daemon was not running before the crash (its journal shows when it
-   ran), the receipt is older than the crash; go to step 1 below.
+   ran", or that every tab or every Claude Code session ended while the server ran. When
+   the daemon was not running before the crash (its journal shows when it ran), the
+   receipt is older than the crash; go to step 1 below.
 2. `~/.claude/skills/crash-resume/scripts/restore-receipt.py <receipt> --dry-run` prints the
    tabs it would open and the agent-resume commands it would run. Agree with the user on
    what comes back, as in step 1.4 below.

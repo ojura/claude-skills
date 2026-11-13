@@ -13,8 +13,8 @@ server ends while the daemon runs (every tab vanishes at once when it crashes), 
 tab or every Claude Code session ends while the server still runs (the last window closed),
 or when the daemon starts and finds a receipt of a server that no longer runs (after a
 reboot, a logout and new login, or a GNOME Shell crash), the receipt moves to
-receipts/archive/ before anything is written over it, and the indicator's menu offers to resume it: everything, a window, or one
-Claude Code session. restore-receipt.py does the restore.
+receipts/archive/ before anything is written over it, and the indicator's menu offers to
+resume it: everything, a window, or one Claude Code session. restore-receipt.py does the restore.
 
 A scan that finds tabs, sessions or swarm panes gone is written only when the next scan
 finds the same terminal server still running: a crash in progress takes tabs away before
