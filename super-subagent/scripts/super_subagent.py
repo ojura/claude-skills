@@ -56,6 +56,11 @@ Guidelines (your directive may override any of these):
 - Be concise: as short as the answer allows, no shorter. Plain text, no preamble, no meta-commentary.
 - If you committed changes, list the paths and commit hashes in your report.
 </fork-boilerplate>"""
+WORKER_CHILD_BOOTSTRAP = """You are the child created by the parent's completed execution of the
+super-subagent workflow.
+
+Everything before this message is inherited reference.
+Execute the following directive from the parent yourself."""
 
 
 class UsageError(RuntimeError):
@@ -457,6 +462,22 @@ def make_agent_seed(
         if value is not None:
             seed[key] = value
     return seed
+
+
+def make_worker_child_seed(
+    agent_id: str,
+    session_id: str,
+    parent_uuid: str | None,
+    template_record: dict[str, Any],
+    *,
+    include_fork_boilerplate: bool,
+) -> dict[str, Any]:
+    text = (
+        FORK_BOILERPLATE + "\n\n" + WORKER_CHILD_BOOTSTRAP
+        if include_fork_boilerplate
+        else WORKER_CHILD_BOOTSTRAP
+    )
+    return make_agent_seed(agent_id, session_id, parent_uuid, template_record, text)
 
 
 def prepare_main_agent(
@@ -1051,55 +1072,6 @@ def copy_worker_records(
     return copied
 
 
-def make_completed_tail_record(
-    source_record: dict[str, Any],
-    parent_uuid: str | None,
-    target_id: str,
-    session_id: str,
-) -> dict[str, Any]:
-    source_message = source_record.get("message")
-    source_model = (
-        source_message.get("model") if isinstance(source_message, dict) else None
-    )
-    record: dict[str, Any] = {
-        "parentUuid": parent_uuid,
-        "isSidechain": True,
-        "agentId": target_id,
-        "type": "assistant",
-        "message": {
-            "id": "msg_" + secrets.token_hex(12),
-            "type": "message",
-            "role": "assistant",
-            "model": source_model or "inherit",
-            "stop_sequence": None,
-            "usage": {"input_tokens": 0, "output_tokens": 0},
-            "content": [
-                {
-                    "type": "text",
-                    "text": (
-                        "The source transcript snapshot ends here. The next user "
-                        "message is the new directive."
-                    ),
-                }
-            ],
-            "stop_reason": "end_turn",
-        },
-        "uuid": str(uuid.uuid4()),
-        "timestamp": datetime.now(timezone.utc)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z"),
-        "userType": "external",
-        "entrypoint": "cli",
-        "cwd": source_record.get("cwd", os.getcwd()),
-        "sessionId": session_id,
-    }
-    for key in ("version", "gitBranch", "slug"):
-        value = source_record.get(key)
-        if value is not None:
-            record[key] = value
-    return record
-
-
 def prepare_worker_agent(
     args: argparse.Namespace,
     source_id: str,
@@ -1124,30 +1096,16 @@ def prepare_worker_agent(
          if record.get("type") == "fork-context-ref" and record.get("agentId") == agent_id),
         None,
     )
-    last_message = snapshot.template_record.get("message")
-    has_completed_assistant_tail = (
-        snapshot.boundary_uuid is not None
-        and snapshot.template_record.get("type") == "assistant"
-        and isinstance(last_message, dict)
-        and last_message.get("stop_reason") is not None
-    )
-    boundary_records: list[dict[str, Any]] = []
-    if not has_completed_assistant_tail:
-        boundary_records.append(
-            make_completed_tail_record(
-                snapshot.template_record, snapshot.boundary_uuid, agent_id, session_id
-            )
+    boundary_records = [
+        make_worker_child_seed(
+            agent_id,
+            session_id,
+            snapshot.boundary_uuid,
+            snapshot.template_record,
+            include_fork_boilerplate=reference is None,
         )
+    ]
     target_records = copied + boundary_records
-    if reference is None:
-        target_records.append(
-            make_fork_seed(
-                agent_id,
-                session_id,
-                boundary_records[-1]["uuid"] if boundary_records else snapshot.boundary_uuid,
-                snapshot.template_record,
-            )
-        )
     transcript_bytes = b"".join(json_line(record) for record in target_records)
     metadata = {
         "agentType": "general-purpose" if fork_another_model else "fork",

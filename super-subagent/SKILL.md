@@ -105,7 +105,15 @@ The loader reads each agent file separately and selects messages and fork refere
 
 The helper excludes the response containing its active invocation and anything recorded after that boundary. An explicitly selected source without a matched helper invocation is copied through the end of the file, and the child's instruction attaches to its last recorded user or assistant message. With a matched invocation, it attaches to the parent boundary already recorded during caller discovery. The helper does not independently select a leaf; the source file stays unchanged.
 
-A general-purpose or specialized worker without `fork-context-ref` receives the copied local history plus a new fork-instruction message. Historical parent links and compaction references are left for the Claude Code loader to interpret. Content that the running model has not written to the transcript cannot be copied.
+Every child prepared from a worker receives a final user-role bootstrap after the copied history:
+
+> You are the child created by the parent's completed execution of the
+> super-subagent workflow.
+>
+> Everything before this message is inherited reference.
+> Execute the following directive from the parent yourself.
+
+It tells the child that the copied `super-subagent` skill instructions were the step that created it. When the copy ends at the worker's brief, because the worker issued its first commands in the same response as the helper call and that response is left out, the child sees none of its work and carries out the brief again, the helper call included; on Claude Code 2.1.323 with Haiku this happened with this bootstrap and with the earlier synthetic assistant record alike. A general-purpose or specialized worker without `fork-context-ref` receives the ordinary fork boilerplate in the same bootstrap. Historical parent links and compaction references are left for the Claude Code loader to interpret. Content that the running model has not written to the transcript cannot be copied.
 
 `--parent-last-uuid UUID` selects an earlier complete boundary when the source is the main conversation. It is invalid when the source is a worker.
 

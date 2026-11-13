@@ -1236,13 +1236,12 @@ class SuperSubagentTest(unittest.TestCase):
         for current in target_sidechain[1:]:
             self.assertIn(current["parentUuid"], prior_uuids)
             prior_uuids.add(current["uuid"])
-        self.assertEqual(target_sidechain[-1]["type"], "assistant")
+        self.assertEqual(target_sidechain[-2]["type"], "user")
+        self.assertEqual(target_sidechain[-1]["type"], "user")
+        self.assertEqual(target_sidechain[-1]["message"]["role"], "user")
         self.assertEqual(
-            target_sidechain[-1]["message"]["stop_reason"], "end_turn"
-        )
-        self.assertIn(
-            "next user message is the new directive",
             target_sidechain[-1]["message"]["content"][0]["text"],
+            super_subagent.WORKER_CHILD_BOOTSTRAP,
         )
         source_uuids = {
             record["uuid"]
@@ -1270,6 +1269,52 @@ class SuperSubagentTest(unittest.TestCase):
         self.assertEqual(metadata["agentType"], "fork")
         self.assertIs(metadata["isFork"], True)
         self.assertEqual(metadata["spawnDepth"], 2)
+
+    def test_prepare_from_worker_appends_user_bootstrap_after_completed_assistant(self):
+        self.write_parent(
+            [{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}]
+        )
+        source_id = "asource-fork-0123456789abcdef"
+        records = self.source_fork_records(source_id)
+        completed_tail = {
+            "type": "assistant",
+            "uuid": "source-completed-tail",
+            "parentUuid": "source-tool-result-2",
+            "isSidechain": True,
+            "agentId": source_id,
+            "timestamp": "2026-01-01T00:00:05Z",
+            "message": {
+                "id": "response-completed-tail",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+            },
+        }
+        active_index = next(
+            index
+            for index, record in enumerate(records)
+            if record.get("uuid") == "source-active-thinking"
+        )
+        records[active_index]["parentUuid"] = "source-completed-tail"
+        records.insert(active_index, completed_tail)
+        self.write_source_agent(source_id, records)
+
+        result = super_subagent.prepare_agent(self.worker_prepare_args())
+        target_records = [
+            json.loads(line) for line in Path(result["jsonl"]).read_text().splitlines()
+        ]
+        target_sidechain = target_records[1:]
+
+        self.assertEqual(result["copied_sidechain_records"], 6)
+        self.assertEqual(result["snapshot_boundary_records"], 1)
+        self.assertEqual(target_sidechain[-2]["type"], "assistant")
+        self.assertEqual(target_sidechain[-2]["message"]["content"][0]["text"], "done")
+        self.assertEqual(target_sidechain[-1]["type"], "user")
+        self.assertEqual(target_sidechain[-1]["message"]["role"], "user")
+        self.assertEqual(
+            target_sidechain[-1]["message"]["content"][0]["text"],
+            super_subagent.WORKER_CHILD_BOOTSTRAP,
+        )
 
     def test_prepare_from_worker_rejects_main_uuid_boundary(self):
         self.write_parent(
