@@ -814,6 +814,45 @@ def active_prepare_invocations(
     return invocations
 
 
+def completed_calls_before(
+    tail: list[dict[str, Any]], helper_uuid: str, boundary_uuid: str | None,
+) -> list[dict[str, Any]]:
+    """The records at the start of the caller's response that a child can keep: the tool calls
+    the response made before the helper call, each followed by its result.
+
+    Claude Code writes each block of a response as its own record and each result as soon as
+    its call finishes, so the calls before the helper call usually have their results in the
+    file when the helper runs. The kept records are the file-order prefix of `tail` that ends
+    before the helper's record and before the first call whose result is not in that prefix,
+    trimmed to end on a result, so the child's copy holds no call without its result and no
+    message of thinking or text alone. They must chain one after another from the boundary;
+    when they do not, as with parallel calls whose results link to their own calls, nothing is
+    kept and the copy ends at the boundary.
+    """
+    helper = next((n for n, record in enumerate(tail) if record.get("uuid") == helper_uuid), None)
+    if helper is None:
+        return []
+    kept = tail[:helper]
+    while True:
+        results = {tool_id for record in kept for tool_id in message_tool_result_ids(record)}
+        unanswered = next((n for n, record in enumerate(kept) if message_tool_use_ids(record) - results), None)
+        if unanswered is None:
+            break
+        kept = kept[:unanswered]
+    while kept and not message_tool_result_ids(kept[-1]):
+        kept = kept[:-1]
+    parent = boundary_uuid
+    for record in kept:
+        if not isinstance(record.get("uuid"), str):
+            continue
+        if record.get("parentUuid") != parent:
+            return []
+        if record.get("type") == "user" and not message_tool_result_ids(record):
+            return []
+        parent = record["uuid"]
+    return kept
+
+
 def resolved_invocation(invocation: PrepareInvocation) -> CallerSelection:
     snapshot = None
     if invocation.source_id is not None:
@@ -822,13 +861,17 @@ def resolved_invocation(invocation: PrepareInvocation) -> CallerSelection:
         offset = invocation.response_offset
         prefix = decode_transcript_records(data[:offset], invocation.transcript)
         tail = decode_transcript_records(data[offset:], invocation.transcript, data.count(b"\n", 0, offset) + 1)
+        kept = completed_calls_before(tail, invocation.assistant_uuid, invocation.boundary_uuid)
+        chained = [record for record in kept if isinstance(record.get("uuid"), str)]
+        boundary_uuid = chained[-1]["uuid"] if chained else invocation.boundary_uuid
         template = next(
-            (record for record in reversed(prefix) if record.get("uuid") == invocation.boundary_uuid),
+            (record for record in reversed(prefix + kept) if record.get("uuid") == boundary_uuid),
             invocation.template_record or {},
         )
+        dropped = tail[len(kept):]
         snapshot = WorkerSnapshot(
-            prefix, invocation.boundary_uuid, template, len(tail),
-            sorted({tool_id for record in tail for tool_id in message_tool_use_ids(record)}),
+            prefix + kept, boundary_uuid, template, len(dropped),
+            sorted({tool_id for record in dropped for tool_id in message_tool_use_ids(record)}),
         )
     return CallerSelection(invocation.source_id, invocation.transcript, invocation, snapshot)
 

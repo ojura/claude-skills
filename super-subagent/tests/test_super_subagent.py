@@ -1316,6 +1316,81 @@ class SuperSubagentTest(unittest.TestCase):
             super_subagent.WORKER_CHILD_BOOTSTRAP,
         )
 
+    def active_response_records(self, source_id, calls, results, helper_parent):
+        """The source fork with an active response that made `calls` before the helper call:
+        (uuid, call id, parent uuid) each, and `results` as (uuid, call id, parent uuid)."""
+        records = [r for r in self.source_fork_records(source_id)
+                   if r.get("uuid") not in ("source-active-thinking", "source-active-tool")]
+        helper = next(r for r in self.source_fork_records(source_id) if r.get("uuid") == "source-active-tool")
+        entries = []
+        for uuid_, call_id, parent in calls:
+            entries.append((uuid_, {
+                "type": "assistant", "uuid": uuid_, "parentUuid": parent, "isSidechain": True,
+                "agentId": source_id,
+                "message": {"id": "response-active", "role": "assistant", "stop_reason": "tool_use",
+                            "content": [{"type": "tool_use", "id": call_id, "name": "Read",
+                                         "input": {"file_path": "/fixture/" + call_id}}]},
+            }))
+        for uuid_, call_id, parent in results:
+            entries.append((uuid_, {
+                "type": "user", "uuid": uuid_, "parentUuid": parent, "isSidechain": True,
+                "agentId": source_id, "sourceToolAssistantUUID": parent,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": call_id, "content": "read " + call_id}]},
+            }))
+        order = [u for u, _, _ in calls] + [u for u, _, _ in results]
+        by_uuid = dict(entries)
+        return records, by_uuid, order, {**helper, "parentUuid": helper_parent}
+
+    def prepare_from(self, source_id, records):
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        self.write_source_agent(source_id, records)
+        result = super_subagent.prepare_agent(self.worker_prepare_args())
+        target = [json.loads(line) for line in Path(result["jsonl"]).read_text().splitlines()]
+        return result, target[1:]
+
+    def test_prepare_from_worker_keeps_completed_calls_of_the_helper_response(self):
+        # The response ran a Read, wrote its result, then called the helper: the layout
+        # Claude Code 2.1.323 writes for calls made one after another.
+        source_id = "asource-fork-0123456789abcdef"
+        records, by_uuid, _, helper = self.active_response_records(
+            source_id, [("call-before", "call_before", "source-tool-result-2")],
+            [("result-before", "call_before", "call-before")], "result-before")
+        result, sidechain = self.prepare_from(
+            source_id, records + [by_uuid["call-before"], by_uuid["result-before"], helper])
+
+        self.assertEqual([r.get("uuid") for r in sidechain[-3:-1]], ["call-before", "result-before"])
+        self.assertEqual(sidechain[-1]["parentUuid"], "result-before")
+        self.assertEqual(sidechain[-1]["message"]["content"][0]["text"],
+                         super_subagent.WORKER_CHILD_BOOTSTRAP)
+        self.assertEqual(result["dropped_active_records"], 1)
+        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active"])
+
+    def test_prepare_from_worker_drops_a_call_whose_result_is_not_written(self):
+        source_id = "asource-fork-0123456789abcdef"
+        records, by_uuid, _, helper = self.active_response_records(
+            source_id, [("call-before", "call_before", "source-tool-result-2")], [], "call-before")
+        result, sidechain = self.prepare_from(source_id, records + [by_uuid["call-before"], helper])
+
+        self.assertNotIn("call-before", [r.get("uuid") for r in sidechain])
+        self.assertEqual(sidechain[-1]["parentUuid"], "source-tool-result-2")
+        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active", "call_before"])
+
+    def test_prepare_from_worker_cuts_at_the_response_when_its_records_do_not_chain(self):
+        # Parallel calls whose results link to their own calls: the records do not chain one
+        # after another, so the copy ends where the response starts.
+        source_id = "asource-fork-0123456789abcdef"
+        records, by_uuid, order, helper = self.active_response_records(
+            source_id,
+            [("call-1", "call_1", "source-tool-result-2"), ("call-2", "call_2", "call-1")],
+            [("result-1", "call_1", "call-1"), ("result-2", "call_2", "call-2")], "result-2")
+        result, sidechain = self.prepare_from(
+            source_id, records + [by_uuid[u] for u in ("call-1", "call-2", "result-1", "result-2")] + [helper])
+
+        self.assertEqual(sidechain[-1]["parentUuid"], "source-tool-result-2")
+        self.assertEqual(result["dropped_active_records"], 5)
+        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_1", "call_2", "call_active"])
+
     def test_prepare_from_worker_rejects_main_uuid_boundary(self):
         self.write_parent(
             [{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}]
