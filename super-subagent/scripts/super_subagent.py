@@ -47,7 +47,7 @@ FORK_BOILERPLATE = """<fork-boilerplate>
 You are a worker fork. The transcript above is the parent's history: inherited reference, not your situation. You are NOT a continuation of that agent. Execute ONE directive, then stop.
 
 Hard rules:
-- Do NOT spawn subagents with the Agent tool. The "default to forking" guidance is for the parent; you ARE the fork, execute directly.
+- Do NOT spawn subagents with the Agent tool or with super_subagent.py prepare. The "default to forking" guidance is for the parent; you ARE the fork, execute directly.
 - One shot: report once and stop. No follow-up questions, no proposed next steps, no waiting for the user.
 
 Guidelines (your directive may override any of these):
@@ -61,10 +61,27 @@ super-subagent workflow.
 
 Everything before this message is inherited reference.
 Execute the following directive from the parent yourself."""
+# The tool results that Claude Code 2.1.323 writes into the history of one of its own forks: the
+# call that started the fork is answered with the first text when it is not an Agent call, and
+# every other call of the same response with the second.
+FORK_STARTED_RESULT = (
+    "This call started a fork, and that fork is you. "
+    "The call's other work and its result belong to the parent."
+)
+PARENT_CALL_RESULT = (
+    "This is the parent's call, not yours. "
+    "It may not have run yet, and its result goes to the parent."
+)
 
 
 class UsageError(RuntimeError):
     pass
+
+
+class UnansweredCall(NamedTuple):
+    tool_use_id: str
+    assistant_uuid: str
+    started_the_child: bool
 
 
 class WorkerSnapshot(NamedTuple):
@@ -72,7 +89,7 @@ class WorkerSnapshot(NamedTuple):
     boundary_uuid: str | None
     template_record: dict[str, Any]
     dropped_records: int
-    dropped_tool_ids: list[str]
+    unanswered_calls: list[UnansweredCall]
 
 
 class PrepareInvocation(NamedTuple):
@@ -390,28 +407,79 @@ def agent_identity(args: argparse.Namespace) -> tuple[str, str, str]:
     return description, agent_name, agent_id
 
 
-def spawn_depth(args: argparse.Namespace, source_path: Path | None = None) -> int:
+def read_agent_metadata(transcript_path: Path) -> dict[str, Any] | None:
+    """The metadata file beside an agent transcript, or None when it is missing or unreadable."""
+    metadata_path = transcript_path.with_name(
+        transcript_path.name.removesuffix(".jsonl") + ".meta.json"
+    )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return metadata if isinstance(metadata, dict) else None
+
+
+def spawn_depth(
+    args: argparse.Namespace, source_metadata: dict[str, Any] | None = None,
+    *, from_worker: bool = False,
+) -> int:
     requested = args.spawn_depth
     if requested is not None:
         if requested < 0:
             raise UsageError("--spawn-depth must be non-negative")
         return requested
-    if source_path is None:
+    if not from_worker:
         return 1
-
-    metadata_path = source_path.with_name(
-        source_path.name.removesuffix(".jsonl") + ".meta.json"
-    )
     source_depth = 1
-    try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        metadata = None
-    if isinstance(metadata, dict):
-        value = metadata.get("spawnDepth")
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            source_depth = value
+    value = (source_metadata or {}).get("spawnDepth")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        source_depth = value
     return source_depth + 1
+
+
+# Metadata keys that Claude Code reads when it resumes an agent that is not a fork: whether the
+# agent type is built in, the model and effort, and the request shape. A resumed agent's requests
+# count as non-interactive when requestNonInteractive is true, and that picks the identity line
+# at the head of its system prompt when the copied prompt snapshot does not record one.
+RESUME_SETTINGS = (
+    "isBuiltIn", "model", "pickedEffortModel", "effort", "requestShape", "requestNonInteractive",
+)
+
+
+def is_fork_metadata(metadata: dict[str, Any]) -> bool:
+    return metadata.get("isFork") is True or metadata.get("agentType") == "fork"
+
+
+def worker_child_settings(
+    source_metadata: dict[str, Any] | None, model: str, fork_another_model: bool,
+) -> dict[str, Any]:
+    """The agent type and resume settings of a child copied from a worker.
+
+    The child's first request reads the source's prefix from the prompt cache only when its
+    tools, system prompt and model equal those of the source's requests. A resumed fork takes
+    its tools, its model and whether its requests count as non-interactive, which picks the
+    identity line, from whoever resumes it; these match the source's only when the source is a
+    fork too, or when the source itself resumes the child. A child of a worker of another type
+    therefore takes the source's type and settings, so that Claude Code resolves its tools from
+    the same agent definition and its identity line from the same requestNonInteractive value,
+    whoever starts it.
+    """
+    agent_type = (source_metadata or {}).get("agentType")
+    if source_metadata is None or is_fork_metadata(source_metadata) or not (
+        isinstance(agent_type, str) and agent_type
+    ):
+        if fork_another_model:
+            return {"agentType": "general-purpose", "model": model}
+        return {"agentType": "fork", "isFork": True, "model": "inherit"}
+    settings: dict[str, Any] = {"agentType": agent_type}
+    for key in RESUME_SETTINGS:
+        if key in source_metadata:
+            settings[key] = source_metadata[key]
+    if fork_another_model:
+        settings["model"] = model
+        # It names the model that the source's effort was picked for.
+        settings.pop("pickedEffortModel", None)
+    return settings
 
 
 def make_fork_seed(
@@ -433,6 +501,36 @@ def make_agent_seed(
     template_record: dict[str, Any],
     text: str,
 ) -> dict[str, Any]:
+    return make_user_record(
+        agent_id, session_id, parent_uuid, template_record, [{"type": "text", "text": text}],
+    )
+
+
+def make_call_result(
+    agent_id: str,
+    session_id: str,
+    parent_uuid: str | None,
+    template_record: dict[str, Any],
+    call: UnansweredCall,
+) -> dict[str, Any]:
+    """The result of a call in the copied response, in the words Claude Code uses for its forks."""
+    text = FORK_STARTED_RESULT if call.started_the_child else PARENT_CALL_RESULT
+    record = make_user_record(agent_id, session_id, parent_uuid, template_record, [{
+        "type": "tool_result",
+        "tool_use_id": call.tool_use_id,
+        "content": [{"type": "text", "text": text}],
+    }])
+    record["sourceToolAssistantUUID"] = call.assistant_uuid
+    return record
+
+
+def make_user_record(
+    agent_id: str,
+    session_id: str,
+    parent_uuid: str | None,
+    template_record: dict[str, Any],
+    content: list[dict[str, Any]],
+) -> dict[str, Any]:
     seed: dict[str, Any] = {
         "parentUuid": parent_uuid,
         "isSidechain": True,
@@ -441,12 +539,7 @@ def make_agent_seed(
         "type": "user",
         "message": {
             "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": text,
-                }
-            ],
+            "content": content,
         },
         "uuid": str(uuid.uuid4()),
         "timestamp": datetime.now(timezone.utc)
@@ -814,43 +907,79 @@ def active_prepare_invocations(
     return invocations
 
 
-def completed_calls_before(
-    tail: list[dict[str, Any]], helper_uuid: str, boundary_uuid: str | None,
-) -> list[dict[str, Any]]:
-    """The records at the start of the caller's response that a child can keep: the tool calls
-    the response made before the helper call, each followed by its result.
-
-    Claude Code writes each block of a response as its own record and each result as soon as
-    its call finishes, so the calls before the helper call usually have their results in the
-    file when the helper runs. The kept records are the file-order prefix of `tail` that ends
-    before the helper's record and before the first call whose result is not in that prefix,
-    trimmed to end on a result, so the child's copy holds no call without its result and no
-    message of thinking or text alone. They must chain one after another from the boundary;
-    when they do not, as with parallel calls whose results link to their own calls, nothing is
-    kept and the copy ends at the boundary.
-    """
-    helper = next((n for n, record in enumerate(tail) if record.get("uuid") == helper_uuid), None)
-    if helper is None:
+def ordered_tool_use_ids(entry: dict[str, Any]) -> list[str]:
+    if entry.get("type") != "assistant":
         return []
-    kept = tail[:helper]
-    while True:
-        results = {tool_id for record in kept for tool_id in message_tool_result_ids(record)}
-        unanswered = next((n for n, record in enumerate(kept) if message_tool_use_ids(record) - results), None)
-        if unanswered is None:
-            break
-        kept = kept[:unanswered]
-    while kept and not message_tool_result_ids(kept[-1]):
-        kept = kept[:-1]
-    parent = boundary_uuid
-    for record in kept:
-        if not isinstance(record.get("uuid"), str):
-            continue
-        if record.get("parentUuid") != parent:
-            return []
-        if record.get("type") == "user" and not message_tool_result_ids(record):
-            return []
-        parent = record["uuid"]
-    return kept
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return []
+    return [
+        block["id"] for block in content
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+        and isinstance(block.get("id"), str)
+    ]
+
+
+def helper_response_copy(
+    tail: list[dict[str, Any]], invocation: PrepareInvocation,
+) -> tuple[list[dict[str, Any]], list[UnansweredCall]]:
+    """The records of the caller's response that the child's copy keeps, and its calls that have
+    no result in them.
+
+    The copy keeps every record written from the start of the response through the helper
+    call's record, so the child sees the call that created it. Of the records written after
+    the helper call, it keeps the rest of the same response, the results of its calls and any
+    record that one of these names as its parent. Claude Code writes each block of a response
+    as its own record and each result as its own record linked to its call, and calls that run
+    in parallel can have their results written after later calls. The returned calls are in
+    the order the response made them, the helper call marked as the one that started the child.
+    """
+    helper = next(
+        (n for n, record in enumerate(tail) if record.get("uuid") == invocation.assistant_uuid), None,
+    )
+    if helper is None:
+        return [], []
+
+    def belongs(record: dict[str, Any]) -> bool:
+        return record.get("agentId") == invocation.source_id and record.get("isSidechain") is True
+
+    def in_response(record: dict[str, Any]) -> bool:
+        message = record.get("message")
+        if record.get("type") != "assistant" or not belongs(record) or not isinstance(message, dict):
+            return False
+        if invocation.response_id is not None:
+            return message.get("id") == invocation.response_id
+        return record.get("uuid") == invocation.assistant_uuid
+
+    calls: dict[str, str] = {}
+    for record in tail:
+        if in_response(record) and isinstance(record.get("uuid"), str):
+            for tool_id in ordered_tool_use_ids(record):
+                calls.setdefault(tool_id, record["uuid"])
+    later = tail[helper + 1:]
+    keep = [
+        in_response(record) or (
+            record.get("type") == "user" and belongs(record)
+            and bool(results := message_tool_result_ids(record)) and results <= calls.keys()
+        )
+        for record in later
+    ]
+    positions = {record["uuid"]: n for n, record in reversed(list(enumerate(later)))
+                 if isinstance(record.get("uuid"), str)}
+    pending = [n for n, flag in enumerate(keep) if flag]
+    while pending:
+        parent = later[pending.pop()].get("parentUuid")
+        n = positions.get(parent) if isinstance(parent, str) else None
+        if n is not None and not keep[n]:
+            keep[n] = True
+            pending.append(n)
+    kept = tail[:helper + 1] + [record for record, flag in zip(later, keep) if flag]
+    answered = {tool_id for record in kept for tool_id in message_tool_result_ids(record)}
+    return kept, [
+        UnansweredCall(tool_id, assistant_uuid, tool_id == invocation.tool_use_id)
+        for tool_id, assistant_uuid in calls.items() if tool_id not in answered
+    ]
 
 
 def resolved_invocation(invocation: PrepareInvocation) -> CallerSelection:
@@ -861,17 +990,15 @@ def resolved_invocation(invocation: PrepareInvocation) -> CallerSelection:
         offset = invocation.response_offset
         prefix = decode_transcript_records(data[:offset], invocation.transcript)
         tail = decode_transcript_records(data[offset:], invocation.transcript, data.count(b"\n", 0, offset) + 1)
-        kept = completed_calls_before(tail, invocation.assistant_uuid, invocation.boundary_uuid)
+        kept, unanswered = helper_response_copy(tail, invocation)
         chained = [record for record in kept if isinstance(record.get("uuid"), str)]
         boundary_uuid = chained[-1]["uuid"] if chained else invocation.boundary_uuid
         template = next(
-            (record for record in reversed(prefix + kept) if record.get("uuid") == boundary_uuid),
+            (record for record in kept if record.get("uuid") == invocation.assistant_uuid),
             invocation.template_record or {},
         )
-        dropped = tail[len(kept):]
         snapshot = WorkerSnapshot(
-            prefix + kept, boundary_uuid, template, len(dropped),
-            sorted({tool_id for record in dropped for tool_id in message_tool_use_ids(record)}),
+            prefix + kept, boundary_uuid, template, len(tail) - len(kept), unanswered,
         )
     return CallerSelection(invocation.source_id, invocation.transcript, invocation, snapshot)
 
@@ -967,6 +1094,50 @@ def caller_invocation_id(required: bool = False) -> str | None:
     return value
 
 
+def has_finished_prepare_call(path: Path, invocation_id: str) -> bool:
+    """Whether the transcript holds a Bash call that assigns the invocation id to a prepare
+    command and has its result."""
+    data = path.read_bytes()
+    for _, record in matching_records(data, invocation_id, path):
+        message = record.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if record.get("type") != "assistant" or not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") != "Bash":
+                continue
+            tool_input = block.get("input")
+            command = tool_input.get("command") if isinstance(tool_input, dict) else None
+            tool_id = block.get("id")
+            if (
+                not isinstance(tool_id, str) or not tool_id or not isinstance(command, str)
+                or not command_invokes_prepare(command, None, invocation_id)
+            ):
+                continue
+            if any(tool_id in message_tool_result_ids(result)
+                   for _, result in matching_records(data, tool_id, path)):
+                return True
+    return False
+
+
+def refuse_reused_invocation(invocation_id: str, transcripts: Iterable[Path]) -> None:
+    """A child's copy keeps the prepare call that created it, with the command and its
+    invocation id. Running that command again would prepare another child from the child."""
+    for path in transcripts:
+        try:
+            finished = has_finished_prepare_call(path, invocation_id)
+        except (OSError, UsageError):
+            # Caller discovery reads the same transcripts and reports these failures.
+            continue
+        if finished:
+            raise UsageError(
+                f"invocation id {invocation_id} belongs to a prepare call that has already "
+                f"finished, in {path}. A prepare command copied from a transcript must not be "
+                "repeated: that call has prepared its agent, and if you are that agent, your "
+                "task is the directive you were sent."
+            )
+
+
 def discover_prepare_caller(
     args: argparse.Namespace,
     parent_jsonl: Path,
@@ -984,6 +1155,10 @@ def discover_prepare_caller(
         source_id, source_path = selected
         source_is_explicit = bool(args.from_agent_id or args.from_agent_name)
         invocation_id = caller_invocation_id(required=not source_is_explicit)
+        if invocation_id is not None:
+            refuse_reused_invocation(
+                invocation_id, [parent_jsonl, *(path for _, path in transcript_candidates)],
+            )
         invocations = active_prepare_invocations(
             source_path, source_id, args.description, invocation_id,
             None if source_is_explicit else time.time() - CALLER_INVOCATION_MAX_AGE_SECONDS,
@@ -1020,6 +1195,9 @@ def discover_prepare_caller(
     deadline = time.monotonic() + timeout
     started_wall = time.time()
     read_errors: dict[Path, str] = {}
+    refuse_reused_invocation(
+        invocation_id, [parent_jsonl, *(path for _, path in transcript_candidates)],
+    )
 
     def scan_transcript(path: Path, source_id: str | None) -> list[PrepareInvocation]:
         try:
@@ -1139,24 +1317,32 @@ def prepare_worker_agent(
          if record.get("type") == "fork-context-ref" and record.get("agentId") == agent_id),
         None,
     )
-    boundary_records = [
-        make_worker_child_seed(
-            agent_id,
-            session_id,
-            snapshot.boundary_uuid,
-            snapshot.template_record,
-            include_fork_boilerplate=reference is None,
-        )
-    ]
+    # Resuming drops an assistant record whose calls lack results, so every call of the copied
+    # response gets one before the bootstrap. The new records chain one after another, which
+    # leaves the bootstrap as the only one that is not the parent of another record.
+    boundary_records: list[dict[str, Any]] = []
+    parent_uuid = snapshot.boundary_uuid
+    for call in snapshot.unanswered_calls:
+        boundary_records.append(make_call_result(
+            agent_id, session_id, parent_uuid, snapshot.template_record, call,
+        ))
+        parent_uuid = boundary_records[-1]["uuid"]
+    boundary_records.append(make_worker_child_seed(
+        agent_id,
+        session_id,
+        parent_uuid,
+        snapshot.template_record,
+        include_fork_boilerplate=reference is None,
+    ))
     target_records = copied + boundary_records
     transcript_bytes = b"".join(json_line(record) for record in target_records)
+    source_metadata = read_agent_metadata(source_path)
+    settings = worker_child_settings(source_metadata, model, fork_another_model)
     metadata = {
-        "agentType": "general-purpose" if fork_another_model else "fork",
-        **({} if fork_another_model else {"isFork": True}),
+        **settings,
         "description": description,
         "name": agent_name,
-        "spawnDepth": spawn_depth(args, source_path),
-        "model": model,
+        "spawnDepth": spawn_depth(args, source_metadata, from_worker=True),
         "parentAgentId": source_id,
     }
     jsonl_path, meta_path = publish_agent_files(
@@ -1167,13 +1353,14 @@ def prepare_worker_agent(
         "name": agent_name,
         "description": description,
         "mode": "fork-another-model" if fork_another_model else "fork",
-        "model": model,
+        "agent_type": settings["agentType"],
+        "model": settings.get("model", model),
         **({"cache_warning": cache_warning} if cache_warning else {}),
         "source_agent_id": source_id,
         "copied_sidechain_records": sum(record.get("type") != "fork-context-ref" for record in copied),
         "snapshot_boundary_records": len(boundary_records),
         "dropped_active_records": snapshot.dropped_records,
-        "dropped_unmatched_tool_use_ids": snapshot.dropped_tool_ids,
+        "answered_tool_use_ids": [call.tool_use_id for call in snapshot.unanswered_calls],
         "parent_session_id": session_id,
         "parent_last_uuid": (
             reference.get("parentLastUuid") if reference is not None else None

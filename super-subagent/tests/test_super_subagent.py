@@ -1124,7 +1124,7 @@ class SuperSubagentTest(unittest.TestCase):
         })
         result, copied = self.prepare_history_fixture(records)
         self.assert_copied_history(records, copied, source_id, result["agent_id"])
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], [])
+        self.assertEqual(result["answered_tool_use_ids"], [])
         self.assertEqual(result["dropped_active_records"], 0)
 
     def test_prepare_worker_copies_a_completed_file_with_older_unfinished_turns(self):
@@ -1170,8 +1170,9 @@ class SuperSubagentTest(unittest.TestCase):
         })
         with self.caller_environment():
             result, copied = self.prepare_history_fixture(records, from_agent_id=None)
-        self.assert_copied_history(records[:-3], copied, source_id, result["agent_id"])
-        self.assertEqual(result["dropped_active_records"], 3)
+        self.assert_copied_history(records[:-1], copied, source_id, result["agent_id"])
+        self.assertNotIn("input-after-helper", json.dumps(copied))
+        self.assertEqual(result["dropped_active_records"], 1)
 
     def test_worker_copy_uses_the_history_already_resolved_by_discovery(self):
         self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
@@ -1211,9 +1212,8 @@ class SuperSubagentTest(unittest.TestCase):
             [{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}]
         )
         source_id = "asource-fork-0123456789abcdef"
-        source = self.write_source_agent(
-            source_id, self.source_fork_records(source_id)
-        )
+        written = self.source_fork_records(source_id)
+        source = self.write_source_agent(source_id, written)
         source_bytes = source.read_bytes()
 
         result = super_subagent.prepare_agent(self.worker_prepare_args())
@@ -1226,21 +1226,32 @@ class SuperSubagentTest(unittest.TestCase):
         self.assertEqual(source.read_bytes(), source_bytes)
         self.assertEqual(target_records[0]["type"], "fork-context-ref")
         self.assertEqual(target_records[0]["agentId"], result["agent_id"])
-        self.assertEqual(len(target_sidechain), 6)
-        self.assertEqual(result["copied_sidechain_records"], 5)
-        self.assertEqual(result["snapshot_boundary_records"], 1)
-        self.assertEqual(result["dropped_active_records"], 2)
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active"])
+        # The whole source through the helper call, its result and the bootstrap.
+        self.assertEqual(len(target_sidechain), 9)
+        self.assertEqual(result["copied_sidechain_records"], 7)
+        self.assertEqual(result["snapshot_boundary_records"], 2)
+        self.assertEqual(result["dropped_active_records"], 0)
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
         self.assertEqual(target_sidechain[0]["parentUuid"], None)
         prior_uuids = {target_sidechain[0]["uuid"]}
         for current in target_sidechain[1:]:
             self.assertIn(current["parentUuid"], prior_uuids)
             prior_uuids.add(current["uuid"])
-        self.assertEqual(target_sidechain[-2]["type"], "user")
-        self.assertEqual(target_sidechain[-1]["type"], "user")
-        self.assertEqual(target_sidechain[-1]["message"]["role"], "user")
+        result_record, bootstrap = target_sidechain[-2:]
+        self.assertEqual(result_record["type"], "user")
+        self.assertEqual(result_record["parentUuid"], "source-active-tool")
+        self.assertEqual(result_record["sourceToolAssistantUUID"], "source-active-tool")
+        self.assertEqual(result_record["agentId"], result["agent_id"])
+        self.assertIs(result_record["isSidechain"], True)
+        self.assertEqual(result_record["message"], {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": "call_active",
+            "content": [{"type": "text", "text": super_subagent.FORK_STARTED_RESULT}],
+        }]})
+        self.assertEqual(bootstrap["type"], "user")
+        self.assertEqual(bootstrap["parentUuid"], result_record["uuid"])
+        self.assertEqual(bootstrap["message"]["role"], "user")
         self.assertEqual(
-            target_sidechain[-1]["message"]["content"][0]["text"],
+            bootstrap["message"]["content"][0]["text"],
             super_subagent.WORKER_CHILD_BOOTSTRAP,
         )
         source_uuids = {
@@ -1250,27 +1261,24 @@ class SuperSubagentTest(unittest.TestCase):
         }
         target_uuids = {record["uuid"] for record in target_sidechain}
         copied_history = target_records[:1 + result["copied_sidechain_records"]]
-        self.assert_copied_history(
-            self.source_fork_records(source_id)[:-2], copied_history, source_id, result["agent_id"]
-        )
-        self.assertNotIn(target_sidechain[-1]["uuid"], source_uuids)
+        self.assert_copied_history(written, copied_history, source_id, result["agent_id"])
+        self.assertNotIn(result_record["uuid"], source_uuids)
+        self.assertNotIn(bootstrap["uuid"], source_uuids)
         copied_tool_references = [
             record["sourceToolAssistantUUID"]
             for record in target_sidechain
             if isinstance(record.get("sourceToolAssistantUUID"), str)
         ]
-        self.assertEqual(len(copied_tool_references), 1)
         self.assertTrue(set(copied_tool_references) <= target_uuids)
-        self.assertEqual(copied_tool_references, ["source-assistant-tool-1"])
+        self.assertEqual(copied_tool_references, ["source-assistant-tool-1", "source-active-tool"])
         rendered = Path(result["jsonl"]).read_text()
         self.assertIn("sidechain-only-orchid-915", rendered)
-        self.assertNotIn("call_active", rendered)
         self.assertEqual(metadata["parentAgentId"], source_id)
         self.assertEqual(metadata["agentType"], "fork")
         self.assertIs(metadata["isFork"], True)
         self.assertEqual(metadata["spawnDepth"], 2)
 
-    def test_prepare_from_worker_appends_user_bootstrap_after_completed_assistant(self):
+    def test_prepare_from_worker_keeps_the_completed_response_before_the_helper_response(self):
         self.write_parent(
             [{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}]
         )
@@ -1305,10 +1313,13 @@ class SuperSubagentTest(unittest.TestCase):
         ]
         target_sidechain = target_records[1:]
 
-        self.assertEqual(result["copied_sidechain_records"], 6)
-        self.assertEqual(result["snapshot_boundary_records"], 1)
-        self.assertEqual(target_sidechain[-2]["type"], "assistant")
-        self.assertEqual(target_sidechain[-2]["message"]["content"][0]["text"], "done")
+        self.assertEqual(result["copied_sidechain_records"], 8)
+        self.assertEqual(result["snapshot_boundary_records"], 2)
+        self.assertEqual(
+            [record.get("uuid") for record in target_sidechain[-5:-2]],
+            ["source-completed-tail", "source-active-thinking", "source-active-tool"],
+        )
+        self.assertEqual(target_sidechain[-2]["message"]["content"][0]["tool_use_id"], "call_active")
         self.assertEqual(target_sidechain[-1]["type"], "user")
         self.assertEqual(target_sidechain[-1]["message"]["role"], "user")
         self.assertEqual(
@@ -1349,7 +1360,28 @@ class SuperSubagentTest(unittest.TestCase):
         target = [json.loads(line) for line in Path(result["jsonl"]).read_text().splitlines()]
         return result, target[1:]
 
-    def test_prepare_from_worker_keeps_completed_calls_of_the_helper_response(self):
+    def result_texts(self, sidechain):
+        return {
+            block["tool_use_id"]: block["content"][0]["text"]
+            for record in sidechain if record.get("type") == "user"
+            and isinstance(record["message"]["content"], list)
+            for block in record["message"]["content"]
+            if block.get("type") == "tool_result" and isinstance(block.get("content"), list)
+        }
+
+    def assert_one_new_leaf(self, sidechain, new_count):
+        """Claude Code resumes from the newest record that is not another record's parent, so
+        the records the helper adds chain one after another and end with the bootstrap."""
+        new = sidechain[-new_count:]
+        parents = {record.get("parentUuid") for record in sidechain}
+        self.assertEqual([record["uuid"] for record in new if record["uuid"] not in parents],
+                         [new[-1]["uuid"]])
+        for before, after in zip(new, new[1:]):
+            self.assertEqual(after["parentUuid"], before["uuid"])
+        self.assertEqual(new[-1]["message"]["content"][0]["text"],
+                         super_subagent.WORKER_CHILD_BOOTSTRAP)
+
+    def test_prepare_from_worker_keeps_the_helper_call_after_completed_calls(self):
         # The response ran a Read, wrote its result, then called the helper: the layout
         # Claude Code 2.1.323 writes for calls made one after another.
         source_id = "asource-fork-0123456789abcdef"
@@ -1359,37 +1391,166 @@ class SuperSubagentTest(unittest.TestCase):
         result, sidechain = self.prepare_from(
             source_id, records + [by_uuid["call-before"], by_uuid["result-before"], helper])
 
-        self.assertEqual([r.get("uuid") for r in sidechain[-3:-1]], ["call-before", "result-before"])
-        self.assertEqual(sidechain[-1]["parentUuid"], "result-before")
-        self.assertEqual(sidechain[-1]["message"]["content"][0]["text"],
-                         super_subagent.WORKER_CHILD_BOOTSTRAP)
-        self.assertEqual(result["dropped_active_records"], 1)
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active"])
+        self.assertEqual([r.get("uuid") for r in sidechain[-5:-2]],
+                         ["call-before", "result-before", "source-active-tool"])
+        self.assertEqual(sidechain[-2]["parentUuid"], "source-active-tool")
+        self.assertEqual(self.result_texts(sidechain), {"call_active": super_subagent.FORK_STARTED_RESULT})
+        self.assert_one_new_leaf(sidechain, 2)
+        self.assertEqual(result["dropped_active_records"], 0)
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
 
-    def test_prepare_from_worker_drops_a_call_whose_result_is_not_written(self):
+    def test_prepare_from_worker_answers_an_earlier_call_whose_result_is_not_written(self):
         source_id = "asource-fork-0123456789abcdef"
         records, by_uuid, _, helper = self.active_response_records(
             source_id, [("call-before", "call_before", "source-tool-result-2")], [], "call-before")
         result, sidechain = self.prepare_from(source_id, records + [by_uuid["call-before"], helper])
 
-        self.assertNotIn("call-before", [r.get("uuid") for r in sidechain])
-        self.assertEqual(sidechain[-1]["parentUuid"], "source-tool-result-2")
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active", "call_before"])
+        self.assertEqual([r.get("uuid") for r in sidechain[-5:-3]], ["call-before", "source-active-tool"])
+        self.assertEqual(self.result_texts(sidechain), {
+            "call_before": super_subagent.PARENT_CALL_RESULT,
+            "call_active": super_subagent.FORK_STARTED_RESULT,
+        })
+        self.assertEqual([r["sourceToolAssistantUUID"] for r in sidechain[-3:-1]],
+                         ["call-before", "source-active-tool"])
+        self.assert_one_new_leaf(sidechain, 3)
+        self.assertEqual(result["answered_tool_use_ids"], ["call_before", "call_active"])
 
-    def test_prepare_from_worker_cuts_at_the_response_when_its_records_do_not_chain(self):
-        # Parallel calls whose results link to their own calls: the records do not chain one
-        # after another, so the copy ends where the response starts.
+    def test_prepare_from_worker_keeps_parallel_calls_whose_results_link_to_their_calls(self):
         source_id = "asource-fork-0123456789abcdef"
         records, by_uuid, order, helper = self.active_response_records(
             source_id,
             [("call-1", "call_1", "source-tool-result-2"), ("call-2", "call_2", "call-1")],
             [("result-1", "call_1", "call-1"), ("result-2", "call_2", "call-2")], "result-2")
-        result, sidechain = self.prepare_from(
-            source_id, records + [by_uuid[u] for u in ("call-1", "call-2", "result-1", "result-2")] + [helper])
+        response = [by_uuid[u] for u in ("call-1", "call-2", "result-1", "result-2")] + [helper]
+        result, sidechain = self.prepare_from(source_id, records + response)
 
-        self.assertEqual(sidechain[-1]["parentUuid"], "source-tool-result-2")
-        self.assertEqual(result["dropped_active_records"], 5)
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_1", "call_2", "call_active"])
+        self.assert_copied_history(records[1:] + response, sidechain, source_id, result["agent_id"])
+        self.assertEqual(self.result_texts(sidechain), {"call_active": super_subagent.FORK_STARTED_RESULT})
+        self.assert_one_new_leaf(sidechain, 2)
+        self.assertEqual(result["dropped_active_records"], 0)
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
+
+    def test_prepare_from_worker_answers_later_calls_and_keeps_late_results(self):
+        # A Read before the helper call finished after the helper's record was written, and the
+        # response made another call after it. Records of the source's next turn are left out.
+        source_id = "asource-fork-0123456789abcdef"
+        records, by_uuid, _, helper = self.active_response_records(
+            source_id, [("call-before", "call_before", "source-tool-result-2")],
+            [("result-before", "call_before", "call-before")], "call-before")
+        later_call = {
+            "type": "assistant", "uuid": "call-after", "parentUuid": "source-active-tool",
+            "isSidechain": True, "agentId": source_id,
+            "message": {"id": "response-active", "role": "assistant", "stop_reason": "tool_use",
+                        "content": [{"type": "tool_use", "id": "call_after", "name": "Read",
+                                     "input": {"file_path": "/fixture/after"}}]},
+        }
+        next_turn = {
+            "type": "attachment", "uuid": "next-turn", "parentUuid": "call-after",
+            "isSidechain": True, "agentId": source_id,
+            "attachment": {"type": "queued_command", "prompt": "later input"},
+        }
+        result, sidechain = self.prepare_from(
+            source_id, records + [by_uuid["call-before"], helper, by_uuid["result-before"],
+                                  later_call, next_turn])
+
+        self.assertEqual([r.get("uuid") for r in sidechain[-7:-3]],
+                         ["call-before", "source-active-tool", "result-before", "call-after"])
+        self.assertNotIn("next-turn", [r.get("uuid") for r in sidechain])
+        self.assertEqual(self.result_texts(sidechain), {
+            "call_active": super_subagent.FORK_STARTED_RESULT,
+            "call_after": super_subagent.PARENT_CALL_RESULT,
+        })
+        self.assertEqual(sidechain[-3]["parentUuid"], "call-after")
+        self.assert_one_new_leaf(sidechain, 3)
+        self.assertEqual(result["dropped_active_records"], 1)
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active", "call_after"])
+
+    def test_prepare_from_worker_keeps_a_record_that_a_later_call_chains_to(self):
+        source_id = "asource-fork-0123456789abcdef"
+        records, _, _, helper = self.active_response_records(source_id, [], [], "source-tool-result-2")
+        progress = {
+            "type": "progress", "uuid": "helper-progress", "parentUuid": "source-active-tool",
+            "isSidechain": True, "agentId": source_id, "data": {"type": "bash_progress"},
+        }
+        later_call = {
+            "type": "assistant", "uuid": "call-after", "parentUuid": "helper-progress",
+            "isSidechain": True, "agentId": source_id,
+            "message": {"id": "response-active", "role": "assistant", "stop_reason": "tool_use",
+                        "content": [{"type": "tool_use", "id": "call_after", "name": "Read",
+                                     "input": {"file_path": "/fixture/after"}}]},
+        }
+        result, sidechain = self.prepare_from(source_id, records + [helper, progress, later_call])
+
+        self.assertEqual([r.get("uuid") for r in sidechain[-6:-3]],
+                         ["source-active-tool", "helper-progress", "call-after"])
+        self.assert_one_new_leaf(sidechain, 3)
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active", "call_after"])
+
+    def prepare_call(self, uuid_, parent, call_id, agent_id, description="Continue the source fork"):
+        return {
+            "type": "assistant", "uuid": uuid_, "parentUuid": parent, "isSidechain": True,
+            "agentId": agent_id, "timestamp": time.time(),
+            "message": {"id": "response-" + uuid_, "role": "assistant", "stop_reason": "tool_use",
+                        "content": [{"type": "tool_use", "id": call_id, "name": "Bash", "input": {
+                            "command": invocation_command(
+                                f"python3 super_subagent.py prepare '{description}'"),
+                        }}]},
+        }
+
+    def test_prepare_refuses_the_invocation_id_of_a_finished_call(self):
+        source_id = "asource-fork-0123456789abcdef"
+        records = self.source_fork_records(source_id)
+        records.append({
+            "type": "user", "uuid": "helper-result", "parentUuid": "source-active-tool",
+            "isSidechain": True, "agentId": source_id, "sourceToolAssistantUUID": "source-active-tool",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_active", "content": "{}"}]},
+        })
+        records.append(self.prepare_call("repeated-call", "helper-result", "call_repeated", source_id))
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        source = self.write_source_agent(source_id, records)
+        for changes in ({"from_agent_id": None}, {}):
+            with self.subTest(changes=changes), self.caller_environment():
+                with self.assertRaisesRegex(super_subagent.UsageError,
+                                            "copied from a transcript must not be repeated") as caught:
+                    super_subagent.prepare_agent(self.worker_prepare_args(**changes))
+                self.assertIn(TEST_CALLER_INVOCATION_ID, str(caught.exception))
+                self.assertIn(str(source), str(caught.exception))
+        self.assertEqual(sorted(p.name for p in source.parent.glob("agent-*.jsonl")), [source.name])
+
+    def test_a_child_that_reruns_the_copied_prepare_command_is_refused(self):
+        source_id = "asource-fork-0123456789abcdef"
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        self.write_source_agent(source_id, self.source_fork_records(source_id))
+        with self.caller_environment():
+            child = super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=None))
+        child_path = Path(child["jsonl"])
+        bootstrap = json.loads(child_path.read_text().splitlines()[-1])
+        # The child runs the command it sees in its copy of the source's response.
+        with child_path.open("a") as handle:
+            handle.write(json.dumps(self.prepare_call(
+                "child-rerun", bootstrap["uuid"], "call_child_rerun", child["agent_id"])) + "\n")
+        with self.caller_environment(), self.assertRaisesRegex(
+                super_subagent.UsageError, "must not be repeated"):
+            super_subagent.prepare_agent(self.worker_prepare_args(
+                from_agent_id=None, agent_id="agrandchild-0123456789abcdef"))
+        self.assertFalse(child_path.with_name("agent-agrandchild-0123456789abcdef.jsonl").exists())
+
+    def test_prepare_refuses_an_invocation_id_finished_in_the_main_transcript(self):
+        self.write_parent([
+            {"type": "user", "uuid": "parent-root-uuid", "parentUuid": None},
+            {**self.main_prepare_record(invocation_command(
+                "python3 super_subagent.py prepare 'Continue the source fork'")),
+             "parentUuid": "parent-root-uuid"},
+            {"type": "user", "uuid": "main-result", "parentUuid": "prepare-call",
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "call_prepare", "content": "{}"}]}},
+        ])
+        source_id = "asource-fork-0123456789abcdef"
+        self.write_source_agent(source_id, self.source_fork_records(source_id))
+        with self.caller_environment(), self.assertRaisesRegex(
+                super_subagent.UsageError, "must not be repeated"):
+            super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=None))
 
     def test_prepare_from_worker_rejects_main_uuid_boundary(self):
         self.write_parent(
@@ -1418,7 +1579,7 @@ class SuperSubagentTest(unittest.TestCase):
             )
 
         self.assertEqual(result["source_agent_id"], source_id)
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active"])
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
 
     def test_prepare_from_worker_waits_for_delayed_caller_publication(self):
         self.write_parent(
@@ -1444,7 +1605,7 @@ class SuperSubagentTest(unittest.TestCase):
             publisher.join()
 
         self.assertEqual(result["source_agent_id"], source_id)
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active"])
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
 
     def test_prepare_ignores_stale_unresolved_call_while_current_call_is_published(self):
         description = "Continue the current caller"
@@ -1511,7 +1672,7 @@ class SuperSubagentTest(unittest.TestCase):
 
         self.assertGreaterEqual(elapsed, 0.55)
         self.assertEqual(result["source_agent_id"], source_id)
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_active"])
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
 
     def test_command_detection_requires_an_executed_prepare_command(self):
         description = "Review the caller"
@@ -1801,11 +1962,12 @@ class SuperSubagentTest(unittest.TestCase):
         rendered = json.dumps(copied)
         self.assertIn("later completed turn", rendered)
         self.assertIn("call_old", rendered)
-        self.assertNotIn("call_current", rendered)
         later = next(record for record in copied if record.get("message", {}).get("content") == "later completed turn")
         self.assertEqual(later["parentUuid"], "old-tool")
-        self.assert_copied_history(records[1:-1], copied, source_id, result["agent_id"])
-        self.assertEqual(result["dropped_unmatched_tool_use_ids"], ["call_current"])
+        # The interrupted call keeps its missing result; the current call is answered.
+        self.assert_copied_history(records[1:], copied, source_id, result["agent_id"])
+        self.assertEqual(result["answered_tool_use_ids"], ["call_current"])
+        self.assertEqual(copied[-2]["message"]["content"][0]["tool_use_id"], "call_current")
 
     def test_prepare_worker_preserves_progress_alias_ancestry(self):
         self.write_parent(
@@ -2103,6 +2265,86 @@ class SuperSubagentTest(unittest.TestCase):
         )
         metadata = json.loads(Path(result["meta"]).read_text())
         self.assertEqual(metadata["spawnDepth"], 3)
+        self.assertEqual(metadata["agentType"], "general-purpose")
+        self.assertNotIn("isFork", metadata)
+
+    def general_worker_metadata(self, **changes):
+        # What Claude Code 2.1.323 writes for a general-purpose worker started in the
+        # background by the Agent tool with model haiku.
+        return {
+            "agentType": "general-purpose", "isBuiltIn": True, "description": "worker",
+            "toolUseId": "toolu_01Kjq4tiR38RBE4wa9yPp439", "spawnDepth": 1,
+            "requestShape": "background", "requestNonInteractive": True, "model": "haiku",
+            "pickedEffortModel": "claude-haiku-5-5", "effort": "low",
+            "launchedWithDefaults": True, "finished": True, **changes,
+        }
+
+    def prepare_child_of(self, metadata, **changes):
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        source_id = "ageneral-worker-0123456789abcdef"
+        records = [r for r in self.source_fork_records(source_id) if r.get("type") != "fork-context-ref"]
+        self.write_source_agent(source_id, records, metadata=metadata)
+        result = super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=source_id, **changes))
+        return result, json.loads(Path(result["meta"]).read_text())
+
+    def test_child_of_a_general_worker_resumes_as_its_agent_type(self):
+        # A resumed fork takes its tools, model and identity line from whoever resumes it, so a
+        # child of a general-purpose worker that the main conversation starts would not send the
+        # worker's prefix. The child takes the source's type and resume settings instead.
+        result, metadata = self.prepare_child_of(self.general_worker_metadata())
+        self.assertEqual(metadata, {
+            "agentType": "general-purpose", "isBuiltIn": True, "model": "haiku",
+            "pickedEffortModel": "claude-haiku-5-5", "effort": "low",
+            "requestShape": "background", "requestNonInteractive": True,
+            "description": "Continue the source fork", "name": "continue-source-fork",
+            "spawnDepth": 2, "parentAgentId": "ageneral-worker-0123456789abcdef",
+        })
+        self.assertEqual(result["mode"], "fork")
+        self.assertEqual(result["agent_type"], "general-purpose")
+        self.assertEqual(result["model"], "haiku")
+
+    def test_child_of_a_specialized_worker_keeps_the_type_and_omits_absent_settings(self):
+        result, metadata = self.prepare_child_of({"agentType": "Explore", "spawnDepth": 2})
+        self.assertEqual(
+            {key: metadata.get(key) for key in ("agentType", "isFork", "model", "spawnDepth")},
+            {"agentType": "Explore", "isFork": None, "model": None, "spawnDepth": 3},
+        )
+        self.assertEqual(result["model"], "inherit")
+
+    def test_child_of_a_general_worker_on_another_model(self):
+        result, metadata = self.prepare_child_of(
+            self.general_worker_metadata(), model="gpt-6.1-sol", fork_another_model=True,
+        )
+        self.assertEqual(metadata["agentType"], "general-purpose")
+        self.assertEqual(metadata["model"], "gpt-6.1-sol")
+        self.assertNotIn("pickedEffortModel", metadata)
+        self.assertEqual(metadata["requestNonInteractive"], True)
+        self.assertEqual(result["mode"], "fork-another-model")
+
+    def test_child_of_a_fork_or_of_a_worker_without_metadata_is_a_fork(self):
+        for number, metadata in enumerate((
+            {"agentType": "fork", "isFork": True, "requestNonInteractive": False, "model": "inherit"},
+            {"agentType": "general-purpose", "isFork": True},
+            {"spawnDepth": 1},
+            None,
+        )):
+            with self.subTest(metadata=metadata):
+                self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+                source_id = "ageneral-worker-0123456789abcdef"
+                source = self.write_source_agent(
+                    source_id, self.source_fork_records(source_id), metadata=metadata or {},
+                )
+                if metadata is None:
+                    source.with_name(f"agent-{source_id}.meta.json").unlink()
+                result = super_subagent.prepare_agent(self.worker_prepare_args(
+                    from_agent_id=source_id, agent_id=f"achild-{number:016x}",
+                ))
+                child = json.loads(Path(result["meta"]).read_text())
+                self.assertEqual(
+                    {key: child.get(key) for key in ("agentType", "isFork", "model")},
+                    {"agentType": "fork", "isFork": True, "model": "inherit"},
+                )
+                self.assertNotIn("requestNonInteractive", child)
 
     def test_prepare_finds_worker_inside_workflow_directory(self):
         self.write_parent(
