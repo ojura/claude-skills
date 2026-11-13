@@ -446,11 +446,11 @@ def write(a, topics, words, ranges, target):
     sidechain = not any(o.get("type") in ("user", "assistant") and not o.get("isSidechain")
                         for o in objs)
     if sidechain:
-        path, breaks, agent, ref, _ = extract.sidechain_path(objs, a.agent)
-        belongs = lambda o: o.get("isSidechain") and o.get("agentId") == agent
+        path, breaks, agent, ref, _ = extract.sidechain_path(objs)
+        belongs = extract.in_sidechain
     else:
         path, breaks = extract.active_path(objs)
-        agent, ref, belongs = None, None, (lambda o: not o.get("isSidechain"))
+        agent, ref, belongs = None, None, extract.in_main
     if not path:
         return {"ok": False, "message": "%s does not contain a user or assistant message to "
                                         "render." % target}
@@ -545,7 +545,7 @@ def write(a, topics, words, ranges, target):
     with open(target, "a", encoding="utf-8") as fh:
         fh.write(("" if ends_line else "\n") + "".join(jline(r) + "\n" for r in records))
 
-    problem = check_written(target, sidechain, agent, summary_uuid)
+    problem = check_written(target, sidechain, summary_uuid)
     if problem is not None:
         os.truncate(target, old_size)
         return {"ok": False, "message": "Not written: %s. The appended records were removed; the "
@@ -572,18 +572,18 @@ def by_uuid_get(ref, objs):
     return next((o for o in objs if o.get("uuid") == ref["parentLastUuid"]), {})
 
 
-def check_written(target, sidechain, agent, summary_uuid):
+def check_written(target, sidechain, summary_uuid):
     """What is wrong with the written file, or None: a resume must start from the summary, and
     extract.py must read the summary as a pseudocompaction."""
     objs, _ = extract.load(target)
     if sidechain:
         # Where Claude Code's resume starts: the agent's newest record that is not the parent of
         # another of its records, compact_boundary records aside.
-        mine = [o for o in objs if o.get("isSidechain") and o.get("agentId") == agent and "uuid" in o]
+        mine = [o for o in objs if extract.in_sidechain(o) and "uuid" in o]
         parents = {o.get("parentUuid") for o in mine}
         leaves = [o for o in mine if o["uuid"] not in parents and not extract.is_boundary(o)]
         leaf = max(leaves, key=lambda o: o.get("timestamp") or "", default=None)
-        path = extract.sidechain_path(objs, agent)[0]
+        path = extract.sidechain_path(objs)[0]
     else:
         prompts = [o for o in objs if o.get("type") == "last-prompt"]
         leaf = {"uuid": prompts[-1].get("leafUuid")} if prompts else None
@@ -691,7 +691,7 @@ def run_command(session, words, budget, answerer):
         by_uuid = {o["uuid"]: o for o in objs if "uuid" in o}
         try:
             report, summary = plan(a, topics, words_, ranges, source, path, breaks, by_uuid, objs,
-                                   skipped, lambda o: not o.get("isSidechain"), budget)
+                                   skipped, extract.in_main, budget)
         except ValueError as error:
             report, summary = {"ok": False, "message": refusal(error)}, None
     if not report["ok"]:
@@ -776,7 +776,7 @@ def main():
     by_uuid = {o["uuid"]: o for o in objs if "uuid" in o}
     try:
         report, summary = plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs,
-                               skipped, lambda o: not o.get("isSidechain"), a.budget,
+                               skipped, extract.in_main, a.budget,
                                holds=("the summary holds", "the summary would hold"))
     except ValueError as error:
         report, summary = {"ok": False, "message": str(error)}, None

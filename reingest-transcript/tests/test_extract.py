@@ -55,16 +55,23 @@ def worker_compaction():
 
 
 class PathTests(unittest.TestCase):
-    def test_the_main_conversation_leaves_out_the_workers_records(self):
-        objects = [
-            turn("main-1", None, "user", "main root"),
-            turn("worker-1", None, "user", "worker root", sidechain=True, agent="a1"),
-            turn("main-2", "main-1", "assistant", "main answer"),
-            turn("worker-2", "worker-1", "assistant", "worker answer", sidechain=True, agent="a1"),
-        ]
-        path, breaks = extract.active_path(objects)
-        self.assertEqual([record["uuid"] for record in path], ["main-1", "main-2"])
-        self.assertEqual(breaks, [])
+    def test_each_scope_finds_nothing_in_the_other_scopes_transcript(self):
+        main = [turn("main-1", None, "user", "main prompt"),
+                turn("main-2", "main-1", "assistant", "main answer")]
+        worker = [turn("worker-1", None, "user", "brief", sidechain=True, agent="a1"),
+                  turn("worker-2", "worker-1", "assistant", "answer", sidechain=True, agent="a1")]
+        self.assertEqual([r["uuid"] for r in extract.active_path(main)[0]], ["main-1", "main-2"])
+        self.assertEqual(extract.active_path(worker)[0], [])
+        with self.assertRaisesRegex(ValueError, "does not contain a worker's user or assistant"):
+            extract.sidechain_path(main)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "agent-a1.jsonl"
+            source.write_text("".join(json.dumps(record) + "\n" for record in worker))
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), str(source), str(Path(directory) / "out")],
+                text=True, capture_output=True)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("for a worker's transcript, add --scope sidechain", completed.stderr)
 
     def test_a_forks_path_leaves_out_the_main_conversation_and_returns_its_fork_context_ref(self):
         objects = [
@@ -103,17 +110,6 @@ class PathTests(unittest.TestCase):
         self.assertEqual([record["uuid"] for record in path],
                          ["before-1", "before-2", "B1", "S1", "after-1"])
         self.assertEqual(breaks, [])
-
-    def test_a_file_with_several_workers_needs_an_agent_id(self):
-        objects = [
-            turn("a1-1", None, "user", "one", sidechain=True, agent="a1"),
-            turn("a2-1", None, "user", "two", sidechain=True, agent="a2"),
-        ]
-        with self.assertRaisesRegex(ValueError, "the records of several workers"):
-            extract.sidechain_path(objects)
-        path, _, agent, _, _ = extract.sidechain_path(objects, "a2")
-        self.assertEqual(agent, "a2")
-        self.assertEqual([record["uuid"] for record in path], ["a2-1"])
 
 
 class SidechainCliTests(unittest.TestCase):
@@ -256,7 +252,7 @@ class ParentLinkTests(unittest.TestCase):
 
     def marker(self, objects):
         path, _ = extract.active_path([dict(o) for o in objects])
-        return next(o for o in path if str(o.get("uuid")).startswith("pfgk-"))
+        return next(o for o in path if extract.is_repair_marker(o))
 
     def first_kept_names_its_parent(self):
         # The first kept message keeps its link to the record before the compaction, and only
@@ -288,16 +284,13 @@ class ParentLinkTests(unittest.TestCase):
         self.assertIn("its summary and 3 kept messages follow u2, the last other record before the "
                       "boundary; the first kept message also names u2 as its parent", stdout)
         self.assertNotIn("Gaps in the rendering", stdout)
-        self.assertEqual(self.marker(objects)["uuid"], "pfgk-seamClean-B0000001")
         [summary] = [r for r in rendered if r["r"] == "summary"]
         self.assertEqual(summary["t"], "the compaction summary")
-        self.assertEqual([r["opened"] for r in rendered if r["r"] == "interval"],
-                         ["session start", "compaction"])
-        # With a second message that starts a conversation, proven is false, and the marker's
-        # uuid stays pfgk-seamClean because the first kept message names its parent. Patch K
-        # would name this marker pfgk-seam.
-        another = [turn("u0", None, "user", "another start")] + objects
-        self.assertEqual(self.marker(another)["uuid"], "pfgk-seamClean-B0000001")
+        # The marker that stands in for the boundary starts interval 2, and its uuid names the
+        # boundary: pseudocompaction summaries list it in holds.
+        self.assertEqual([(r["opened"], r["start"]) for r in rendered if r["r"] == "interval"],
+                         [("session start", "u1"), ("compaction", "repair-B0000001")])
+        self.assertEqual(self.marker(objects)["uuid"], "repair-B0000001")
 
     def test_kept_messages_under_the_summary_follow_the_last_record_before_the_boundary(self):
         # Every kept message is under the summary, the first one directly.
@@ -320,51 +313,7 @@ class ParentLinkTests(unittest.TestCase):
         self.assertIn("its summary and 2 kept messages follow a1, the last other record before the "
                       "boundary\n", stdout)
         self.assertNotIn("Gaps in the rendering", stdout)
-        # The links from a1 lead to u1, the only message in the file that starts a conversation,
-        # so proven is true and the marker's uuid starts with pfgk-seamClean.
-        self.assertEqual(self.marker(objects)["uuid"], "pfgk-seamClean-B0000002")
-
-    def test_a_repair_is_not_a_gap_when_two_messages_have_no_parent(self):
-        # u0 and u1 both start a conversation, so proven is false and the marker's uuid is
-        # pfgk-seam-B0000003. Pseudocompaction summaries list that uuid in holds as the start of
-        # the interval the compaction opens, so every rendering must give the marker that uuid.
-        objects = [
-            turn("u0", None, "user", "another root"),
-            turn("u1", None, "user", "first prompt"),
-            turn("a1", "u1", "assistant", "pre-compaction reply"),
-            boundary("B0000003", "tl", ["hd", "tl"], "S3"),
-            turn("S3", "B0000003", "user", "summary three", isCompactSummary=True),
-            turn("hd", "S3", "assistant", "preserved head"),
-            turn("tl", "hd", "user", "preserved tail"),
-            turn("lf", "tl", "assistant", "latest"),
-        ]
-        rendered, stdout = run_main(objects)
-        self.assertIn("after the last other record written before the boundary.",
-                      breaks(rendered)[0])
-        self.assertIn("its summary and 2 kept messages follow a1", stdout)
-        self.assertNotIn("Gaps in the rendering", stdout)
-        self.assertEqual(self.marker(objects)["uuid"], "pfgk-seam-B0000003")
-
-    def test_kept_messages_do_not_follow_a_workers_record_written_before_the_boundary(self):
-        objects = [
-            turn("u1", None, "user", "first prompt"),
-            turn("a1", "u1", "assistant", "pre-compaction reply"),
-            turn("sc", None, "user", "a worker's brief", sidechain=True, agent="w1"),
-            boundary("B0000004", "tl", ["hd", "tl"], "S4"),
-            turn("S4", "B0000004", "user", "summary four", isCompactSummary=True),
-            turn("hd", "S4", "assistant", "preserved head"),
-            turn("tl", "hd", "user", "preserved tail"),
-            turn("lf", "tl", "assistant", "latest"),
-        ]
-        path, _ = extract.active_path([dict(o) for o in objects])
-        marker = next(o for o in path if str(o.get("uuid")).startswith("pfgk-"))
-        self.assertEqual(marker["parentUuid"], "a1")
-        self.assertNotIn("sc", [o.get("uuid") for o in path])
-        rendered, stdout = run_main(objects)
-        self.assertEqual(texts(rendered), [
-            "first prompt", "pre-compaction reply", "summary four", "preserved head",
-            "preserved tail", "latest"])
-        self.assertIn("its summary and 2 kept messages follow a1", stdout)
+        self.assertEqual(self.marker(objects)["uuid"], "repair-B0000002")
 
     def loop(self):
         # p and q name each other as their parent, and r, the newest message, names q.
@@ -619,7 +568,7 @@ class MessageSourceTests(unittest.TestCase):
         objects = [
             turn("u1", None, "user", "start", origin={"kind": "human"}),
             turn("a1", "u1", "assistant", "answer"),
-            turn("s1", None, "user", summary, isCompactSummary=True, logicalParentUuid="a1"),
+            *compaction("b1", "a1", "s1", summary),
             turn("a2", "s1", "assistant", "continuing"),
         ]
         rendered = turns(run_cli(objects)[0])
@@ -854,6 +803,22 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(texts(rendered), ["first prompt", "second prompt", "third prompt"])
         self.assertEqual([(r["k"], r.get("resumed", False)) for r in rendered if r["r"] == "interval"],
                          [(3, False), (2, False), (1, False), (2, True), (3, True)])
+
+    def test_records_under_a_start_the_conversation_does_not_have_are_not_copied(self):
+        # P1 lists interval 1 by its start u1, and a second interval by a start, X1, that is not
+        # an interval of this conversation.
+        p1_body = [{"r": "interval", "k": 1, "start": "u1"}, {"r": "user", "t": "first prompt"},
+                   {"r": "interval", "k": 2, "start": "X1"}, {"r": "user", "t": "not here"}]
+        objects = [
+            turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
+            *pseudo("B1", "u1", "P1", ["u1", "X1"], p1_body),
+            turn("u2", "P1", "user", "second prompt", origin={"kind": "human"}),
+        ]
+        rendered, _ = render(objects, "--intervals", "live")
+        self.assertEqual(texts(rendered), ["first prompt", "second prompt"])
+        [copied] = [r for r in rendered if r["r"] == "copied"]
+        self.assertEqual(copied["holds"], [1])
+        self.assertNotIn(None, [r.get("k") for r in rendered if r["r"] == "interval"])
 
     def test_last_1_keeps_the_newest_interval_and_budget_1_keeps_none(self):
         rendered, stdout = render(self.chain(), "--intervals", "all", "--last", "1")

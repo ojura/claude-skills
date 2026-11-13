@@ -3,10 +3,10 @@
 
 The script follows each message's parent link from the newest message back to the first, so it
 renders the conversation as it went on, without the branches it left, such as an edited prompt
-or a retried response. `--scope main` renders the main session without its workers' records.
-`--scope sidechain` renders one worker's own records. The transcript of a fork of the main
-session does not contain the conversation the fork inherited: its `fork-context-ref` record names
-the parent's last message in that conversation, and the report shows that message.
+or a retried response. `--scope main` renders a main session's transcript, and `--scope
+sidechain` a worker's transcript, which holds that worker's own records. The transcript of a fork
+of the main session does not contain the conversation the fork inherited: its `fork-context-ref`
+record names the parent's last message in that conversation, and the report shows that message.
 
 The conversation is cut into intervals at its compactions. Interval 1 runs from the first message
 to the first compaction; the live interval runs from the last compaction to the newest message.
@@ -67,8 +67,8 @@ caveat is left out in every mode.
 
 Usage:
     python3 extract.py <SESSION.jsonl | session id> <OUT> [--scope main|sidechain]
-        [--agent-id ID] [--topics LIST] [--intervals LIST] [--last N] [--budget TOKENS]
-        [--format jsonl|md] [--cap 300] [--meta stub|drop|keep]
+        [--topics LIST] [--intervals LIST] [--last N] [--budget TOKENS] [--format jsonl|md]
+        [--cap 300] [--meta stub|drop|keep]
 
 `--intervals` takes a comma-separated list of `missing`, `live`, `all`, and interval numbers or
 ranges (`3`, `2-4`; 1 is the oldest). The default is `missing` for --scope main and
@@ -168,11 +168,11 @@ DECODER = json.JSONDecoder()
 
 
 def records(line):
-    """The JSON records on one line, in order; normally there is one. The harness sometimes
-    writes two records on one line without a newline between them, such as a teammate's first
-    user record (the brief) followed by an agent-name record, or a message followed by a
-    cost-state record. json.loads refuses such a line whole, so this function decodes the records
-    one after the other. Raises ValueError when the rest of the line is not valid JSON."""
+    """The JSON records on one line, in order; normally there is one. Claude Code sometimes
+    writes two records on one line without a newline between them, such as a cost-state or
+    atis-latch record next to another record. json.loads refuses such a line whole, so this
+    function decodes the records one after the other. Raises ValueError when the rest of the line
+    is not valid JSON."""
     out, pos = [], 0
     while pos < len(line):
         obj, end = DECODER.raw_decode(line, pos)
@@ -199,19 +199,25 @@ def load(path):
     return objs, skipped
 
 
-GHOST_PREFIX = "pfgk-"
-CONTINUATION_PREAMBLE = "This session is being continued from a previous conversation"
+# The subtype of the marker record that stands in for the boundary of a repaired compaction, and
+# the start of the marker's uuid, which ends with the boundary's uuid.
+REPAIR_SUBTYPE = "preserved-tail-repair"
+REPAIR_PREFIX = "repair-"
 
 
 def edge(rec):
     """The parent link to follow: logicalParentUuid when the record has one, else parentUuid.
-    A compaction boundary has a logicalParentUuid and a null parentUuid, and so does a summary
-    written without a boundary before it, such as a fork's pseudocompaction."""
+    A compaction boundary has a logicalParentUuid and a null parentUuid, and so does the summary
+    that pseudocompact.py writes into a fork's transcript, which has no boundary before it."""
     return rec.get("logicalParentUuid") or rec.get("parentUuid")
 
 
 def is_boundary(rec):
     return rec.get("type") == "system" and rec.get("subtype") == "compact_boundary"
+
+
+def is_repair_marker(rec):
+    return rec.get("type") == "system" and rec.get("subtype") == REPAIR_SUBTYPE
 
 
 def is_queued(rec):
@@ -249,42 +255,18 @@ def content_text(rec):
     return ""
 
 
-def starts_conversation(rec, belongs):
-    """Whether `rec` starts a conversation: a user or assistant record among the selected ones,
-    not text the harness added, without a parent link, and neither a compaction summary nor a
-    repair marker."""
-    return (belongs(rec) and rec.get("type") in ("user", "assistant") and not rec.get("isMeta")
-            and not edge(rec) and not rec.get("isCompactSummary")
-            and not str(rec.get("uuid", "")).startswith(GHOST_PREFIX))
-
-
-def walk_to_root(start, index, belongs):
-    """Follows the parent links from `start`, and returns the records it passed and why it
-    stopped: "origin" at a record that starts a conversation, "preamble" when that record is a
-    continuation summary, "fork" when it is a record copied from another session (it has
-    forkedFrom.sessionId), "none" at another record without a
-    parent link, "cycle" at a record it passed already, and "dangling" at a parent that is not in
-    `index`. A port of walkToRoot in ~/claude-patches/src/pfg-core.js, with the same reasons."""
-    cur, seen, path = index.get(start), set(), []
+def follow_links(start, index):
+    """The records reached by following the parent links from `start` through `index`, and
+    whether the links lead back to a record already reached."""
+    cur, seen, reached = index.get(start), set(), []
     while cur is not None:
         if cur.get("uuid") in seen:
-            return path, "cycle"
+            return reached, True
         seen.add(cur.get("uuid"))
-        path.append(cur)
-        if starts_conversation(cur, belongs):
-            if content_text(cur).startswith(CONTINUATION_PREAMBLE):
-                return path, "preamble"
-            if (cur.get("forkedFrom") or {}).get("sessionId"):
-                return path, "fork"
-            return path, "origin"
+        reached.append(cur)
         ref = edge(cur)
-        if not ref:
-            return path, "none"
-        nxt = index.get(ref)
-        if nxt is None:
-            return path, "dangling"
-        cur = nxt
-    return path, "none"
+        cur = index.get(ref) if ref else None
+    return reached, False
 
 
 def repair_preserved_tail_cycles(objs, belongs):
@@ -305,23 +287,15 @@ def repair_preserved_tail_cycles(objs, belongs):
     It repairs this layout only; walk_path reports any other loop.
 
     The record is chosen by its position in the file. Each repair records whether the first kept
-    message's own record also names that record as its parent (`recorded`), and `proven`: the
-    file has exactly one message that starts a conversation and is not a fork copy, and the links
-    from that record lead back to it without passing a fork copy or a pfgk-seam- marker. The
-    report and the rendering do not show `proven`, but the marker's uuid depends on it:
-    pfgk-seamClean-<boundary> when the repair is recorded or proven, pfgk-seam-<boundary>
-    otherwise, <boundary> being the boundary uuid's first 8 characters. d1e.js uses the same
-    names but chooses seamClean only when the repair is proven. The marker starts the interval
-    that the compaction opens, and a pseudocompaction summary lists the uuid of each interval's
-    start in its `holds`, so a marker with a different uuid would not match the summaries already
-    written.
+    message's own record also names that record as its parent (`recorded`). The marker's uuid is
+    REPAIR_PREFIX followed by the boundary's uuid; the marker starts the interval that the
+    compaction opens, so a pseudocompaction summary lists that uuid in its `holds`.
 
     Changes `objs`: inserts each marker before its boundary and rewrites the kept messages'
     parent links on every copy of each record. The function looks for the record before the
-    boundary, and follows links, only among the records `belongs` selects (`index`), so it never
-    chooses a record of another conversation written just before the boundary, such as a worker's
-    record in an older main file. A compaction at the start of the file, with no record before
-    its boundary, is not repaired; walk_path reports its loop."""
+    boundary, and follows links, only among the records `belongs` selects (`index`). A compaction
+    at the start of the file, with no record before its boundary, is not repaired; walk_path
+    reports its loop."""
     repairs = []
     index = {o["uuid"]: o for o in objs if "uuid" in o and belongs(o)}
     i = 0
@@ -342,32 +316,23 @@ def repair_preserved_tail_cycles(objs, belongs):
         if b["logicalParentUuid"] != tail or segment.get("tailUuid") not in (None, tail):
             i += 1
             continue
-        lpath, reason = walk_to_root(tail, index, belongs)
-        if reason != "cycle" or not any(r.get("uuid") == b.get("uuid") for r in lpath):
+        reached, looped = follow_links(tail, index)
+        if not looped or not any(r.get("uuid") == b.get("uuid") for r in reached):
             i += 1
             continue
         window = set(uuids)
         pred = next((objs[j]["uuid"] for j in range(i - 1, -1, -1)
                      if objs[j].get("uuid") in index and objs[j]["uuid"] not in window
-                     and not objs[j]["uuid"].startswith(GHOST_PREFIX)), None)
+                     and not is_repair_marker(objs[j])), None)
         if pred is None:
             i += 1
             continue
-        recorded = index[head].get("parentUuid") == pred
-        firsts = [o for o in objs if starts_conversation(o, belongs)
-                  and not (o.get("forkedFrom") or {}).get("sessionId")]
-        ppath, preason = walk_to_root(pred, index, belongs)
-        proven = (len(firsts) == 1 and preason == "origin"
-                  and ppath[-1].get("uuid") == firsts[0].get("uuid")
-                  and not any((r.get("forkedFrom") or {}).get("sessionId") for r in ppath)
-                  and not any(str(r.get("uuid", "")).startswith(GHOST_PREFIX + "seam-")
-                              for r in ppath))
-        marker_uuid = "%s%s-%s" % (GHOST_PREFIX, "seamClean" if proven or recorded else "seam",
-                                   str(b.get("uuid"))[:8])
+        marker_uuid = REPAIR_PREFIX + str(b.get("uuid"))
         rep = {"boundary": b.get("uuid"), "ts": b.get("timestamp") or "", "tail": tail,
-               "count": len(uuids), "predecessor": pred, "recorded": recorded,
-               "proven": proven, "summary": preserved.get("anchorUuid"), "marker": marker_uuid}
-        marker = {"type": "system", "subtype": "preserved-tail-repair", "uuid": marker_uuid,
+               "count": len(uuids), "predecessor": pred,
+               "recorded": index[head].get("parentUuid") == pred,
+               "summary": preserved.get("anchorUuid"), "marker": marker_uuid}
+        marker = {"type": "system", "subtype": REPAIR_SUBTYPE, "uuid": marker_uuid,
                   "parentUuid": pred, "timestamp": b.get("timestamp"),
                   "isSidechain": b.get("isSidechain"), "repair": rep}
         if "agentId" in b:
@@ -486,46 +451,39 @@ def break_note(brk):
             % missing)
 
 
+def in_main(rec):
+    """Whether a record belongs to a main session's conversation."""
+    return not rec.get("isSidechain")
+
+
+def in_sidechain(rec):
+    """Whether a record belongs to a worker's conversation."""
+    return bool(rec.get("isSidechain"))
+
+
 def active_path(objs):
     """The main conversation, first message first, and the places where its recorded links
     could not be followed."""
-    return walk_path(objs, lambda o: not o.get("isSidechain"))
+    return walk_path(objs, in_main)
 
 
-def sidechain_path(objs, requested_agent_id=None):
-    """One worker's own records, without the conversation it inherited, as (path, breaks, agent
+def sidechain_path(objs):
+    """A worker's own records, without the conversation it inherited, as (path, breaks, agent
     id, its last fork-context-ref or None, the number of its fork-context-refs).
 
-    The transcript of a fork of the main session starts with a `fork-context-ref` record,
-    followed by the fork's own records, whose `isSidechain` field is true. The reference does not
-    have a UUID or a parent link, so it is returned separately. Other workers, including most
-    forks of workers, do not have a reference; their first message is their first record without
-    a parent.
+    A worker's transcript holds that worker's records, each with `isSidechain` true and the
+    worker's `agentId`. The transcript of a fork of the main session starts with a
+    `fork-context-ref` record, which does not have a UUID or a parent link, so it is returned
+    separately. Other workers, including most forks of workers, do not have a reference; their
+    first message is their first record without a parent.
     """
-    ids = []
-    for o in objs:
-        if (o.get("isSidechain") and o.get("type") in ("user", "assistant")
-                and isinstance(o.get("agentId"), str) and o["agentId"] not in ids):
-            ids.append(o["agentId"])
-    if requested_agent_id is not None:
-        if requested_agent_id not in ids:
-            raise ValueError("the transcript does not contain user or assistant records of agent %s"
-                             % requested_agent_id)
-        agent_id = requested_agent_id
-    elif len(ids) == 1:
-        agent_id = ids[0]
-    elif not ids:
+    agents = [o.get("agentId") for o in objs
+              if o.get("isSidechain") and o.get("type") in ("user", "assistant")]
+    if not agents:
         raise ValueError("the transcript does not contain a worker's user or assistant records")
-    else:
-        raise ValueError("the transcript contains the records of several workers (%s); pick one "
-                         "with --agent-id" % ", ".join(ids))
-
-    belongs = lambda o: o.get("isSidechain") and o.get("agentId") == agent_id
-    path, breaks = walk_path(objs, belongs)
-    references = [o for o in objs
-                  if o.get("type") == "fork-context-ref" and o.get("agentId") == agent_id]
-    reference = references[-1] if references else None
-    return path, breaks, agent_id, reference, len(references)
+    path, breaks = walk_path(objs, in_sidechain)
+    references = [o for o in objs if o.get("type") == "fork-context-ref"]
+    return path, breaks, agents[-1], (references[-1] if references else None), len(references)
 
 
 def meta_stub(txt, node):
@@ -694,8 +652,9 @@ def source_of(node, text, origin, is_meta, command_mode):
 
     `origin` is the record's `origin`, or `attachment.origin` for a queued message. Text the
     user typed has `origin.kind == "human"`, and stays the user's when it quotes an agent's
-    message block. A task notification has `origin.kind == "task-notification"`; an older
-    queued one has only `commandMode: "task-notification"`. A peer's message has
+    message block. A task notification has `origin.kind == "task-notification"`, or, when the
+    producer of a queued one does not give it an origin, only `commandMode: "task-notification"`,
+    which Claude Code reads as a task notification too. A peer's message has
     `origin.kind == "peer"` and `isMeta: true` (so shortening every isMeta record would hide it),
     with its words in an `<agent-message>` or `<cross-session-message>` block. A message from a
     fork's coordinator has `origin.kind == "coordinator"` and no block. A teammate's message has
@@ -799,16 +758,13 @@ def tool_results(records):
 
 def starts_interval(rec):
     """Whether a record starts an interval: a compact_boundary; the marker that stands in for the
-    boundary of a repaired compaction; or a summary written without a boundary before it, that
-    is, a user record with a null parentUuid that is a compaction summary or names the record
-    before it in logicalParentUuid. pseudocompact.py writes a fork's pseudocompaction that way,
-    since a boundary would cut off the conversation the fork inherited."""
-    if is_boundary(rec):
-        return True
-    if rec.get("type") == "system" and rec.get("subtype") == "preserved-tail-repair":
+    boundary of a repaired compaction; or a /pseudocompact summary without a boundary before it,
+    a user record with a null parentUuid. pseudocompact.py writes a fork's pseudocompaction that
+    way, since a boundary would cut off the conversation the fork inherited."""
+    if is_boundary(rec) or is_repair_marker(rec):
         return True
     return (rec.get("type") == "user" and rec.get("parentUuid") is None
-            and bool(rec.get("isCompactSummary") or rec.get("logicalParentUuid")))
+            and pseudo_summary(rec) is not None)
 
 
 def pseudo_summary(rec):
@@ -850,14 +806,9 @@ def split_intervals(path, by_uuid):
         if not starts_interval(first):
             continue
         if first.get("type") == "user":
-            iv["head"], iv["head_pos"], iv["opened"] = first, 0, "compaction"
-            written = pseudo_summary(first)
-            if written is not None:
-                iv["pseudocompact"] = written
-                iv["opened"] = ("pseudocompaction" if written["head"]["pseudocompact"] == "reingest"
-                                else "pseudocompaction --truncate")
-            continue
-        if first.get("subtype") == "preserved-tail-repair":
+            boundary = {}
+            iv["head"], iv["head_pos"] = first, 0
+        elif is_repair_marker(first):
             boundary = by_uuid.get(first["repair"]["boundary"]) or {}
             head = by_uuid.get(first["repair"].get("summary") or "")
             iv["head"], iv["head_pos"] = head, 0
@@ -1147,8 +1098,12 @@ class Renderer:
         intervals that are rendered from the transcript in this rendering and, when
         `kept_starts` is given, for intervals outside it."""
         written = iv["pseudocompact"]
-        wanted = lambda s: s not in rendered_starts and (kept_starts is None or s in kept_starts)
-        holds = sorted(k_of[s] for s in written["head"].get("holds", []) if s in k_of and wanted(s))
+        # Only the records of intervals that this conversation has. The records of a start that
+        # is not in k_of would come without an interval number, and that interval counts as
+        # missing, so they would also be rendered from the transcript.
+        wanted = lambda s: (s in k_of and s not in rendered_starts
+                            and (kept_starts is None or s in kept_starts))
+        holds = sorted(k_of[s] for s in written["head"].get("holds", []) if wanted(s))
         out = [{"r": "copied", "at": iv["from"], "holds": holds}]
         keep = True
         for line in written["body"]:
@@ -1342,15 +1297,14 @@ def fork_point(reference):
     return None
 
 
-def walk(objs, scope="main", agent_id=None):
+def walk(objs, scope="main"):
     """The conversation of a scope: (path, breaks, belongs, sidechain agent, fork reference,
     number of fork references)."""
     if scope == "main":
         path, breaks = active_path(objs)
-        return path, breaks, (lambda o: not o.get("isSidechain")), None, None, 0
-    path, breaks, agent, reference, count = sidechain_path(objs, agent_id)
-    return (path, breaks, (lambda o: o.get("isSidechain") and o.get("agentId") == agent),
-            agent, reference, count)
+        return path, breaks, in_main, None, None, 0
+    path, breaks, agent, reference, count = sidechain_path(objs)
+    return path, breaks, in_sidechain, agent, reference, count
 
 
 def coverage_lines(objs, path, breaks, belongs):
@@ -1370,11 +1324,10 @@ def coverage_lines(objs, path, breaks, belongs):
     repaired_bounds = {r["boundary"] for r in repaired}
 
     def apart(o):
-        walked, _ = walk_to_root(o.get("uuid"), index, belongs)
-        return not any(r.get("uuid") in on_path for r in walked)
+        reached, _ = follow_links(o.get("uuid"), index)
+        return not any(r.get("uuid") in on_path for r in reached)
 
-    unreached = [o for o in objs if belongs(o) and starts_interval(o)
-                 and not str(o.get("uuid", "")).startswith(GHOST_PREFIX)
+    unreached = [o for o in objs if belongs(o) and starts_interval(o) and not is_repair_marker(o)
                  and o.get("uuid") not in on_path and o.get("uuid") not in repaired_bounds
                  and apart(o)]
     gaps = []
@@ -1471,9 +1424,7 @@ def main():
     ap.add_argument("jsonl", help="the session or worker transcript, or a session id")
     ap.add_argument("out", help="output path")
     ap.add_argument("--scope", choices=("main", "sidechain"), default="main",
-                    help="main: the main conversation; sidechain: one worker's own records")
-    ap.add_argument("--agent-id",
-                    help="the worker's agent id, needed only when the transcript has several workers")
+                    help="main: a main session's transcript; sidechain: a worker's transcript")
     ap.add_argument("--topics", default=",".join(DEFAULT_TOPICS),
                     help="what to render, comma-separated: %s, or all (default: %s)"
                          % (", ".join(TOPICS), ",".join(DEFAULT_TOPICS)))
@@ -1490,11 +1441,9 @@ def main():
                     help="text the harness adds as a user message, such as a skill's contents: "
                          "shorten it to its first line (default), drop it, or keep it whole")
     ap.add_argument("--format", choices=("jsonl", "md"), default="jsonl",
-                    help="jsonl (default): one record per line; md: the same records as prose "
-                         "under banners")
+                    help="jsonl (default): one record per line; md: the records as plain text, "
+                         "each under a banner line")
     a = ap.parse_args()
-    if a.scope == "main" and a.agent_id:
-        ap.error("--agent-id is valid only with --scope sidechain")
     try:
         topics = parse_topics(a.topics)
         # The main conversation is read back by itself, and the live interval is in its
@@ -1511,7 +1460,7 @@ def main():
         print("note: skipped line %d, which is not valid JSON; a process killed while writing "
               "leaves such a line" % n)
     try:
-        path, breaks, belongs, agent, reference, reference_count = walk(objs, a.scope, a.agent_id)
+        path, breaks, belongs, agent, reference, reference_count = walk(objs, a.scope)
     except ValueError as error:
         ap.error(str(error))
     by_uuid = {o["uuid"]: o for o in objs if "uuid" in o}
