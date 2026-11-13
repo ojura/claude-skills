@@ -84,8 +84,10 @@ To restore from the receipt:
    `receipts/saves/`, which has `saved_at`, the time it was saved, instead of the
    archive fields.
 2. `~/.claude/skills/crash-resume/scripts/restore-receipt.py <receipt> --dry-run` prints the
-   tabs it would open and the agent-resume commands it would run. Agree with the user on
-   what comes back, as in step 1.4 below.
+   tabs it would open, the agent-resume commands it would run, and the teammates it would
+   leave alone because they run already or their lead does not. It asks agent-resume's own
+   dry run about each teammate, as a restore does, which takes seconds per teammate. Agree
+   with the user on what comes back, as in step 1.4 below.
 3. Run it from the menu, or `restore-receipt.py <receipt>` with `--window N` (the window's
    number in the receipt, from 1) or `--session <uuid>`, each repeatable. From the menu, its
    log and a JSON summary go to `~/.local/state/crash-resume/restores/`, and a notification

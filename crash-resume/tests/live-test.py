@@ -235,6 +235,12 @@ class Live:
         check(after and after['windows'] == [] and any(s['socket'] == SOCKET for s in after['swarms']),
               'the receipt after the crash has no tabs and still the swarm')
 
+        # Teammate 2 ends too, so the dry run has a teammate that runs and one to resume.
+        mate2 = next(p['pid'] for s in before['swarms'] for p in s['panes']
+                     if p.get('agent_id') == 'mate2@session-c0ffee02')
+        os.kill(mate2, signal.SIGTERM)
+        wait_for(lambda: not Path(f'/proc/{mate2}').exists(), 'teammate 2 ends')
+
         # Restore into a new terminal server.
         self.start_server()
         server2 = tr.TerminalWatch(self.bus, APP).server_identity()[0]
@@ -244,8 +250,9 @@ class Live:
         check(f'session-c0ffee01 direct --model m1 --effort high --dangerously-skip-permissions --resume {U1}' in dry,
               'dry run: lead 1 through restore-tab.sh with its flags')
         check(f'session-c0ffee02 proxy --model m2 --resume {U2}' in dry, 'dry run: lead 2 through the proxy')
-        check(dry.count('would run:') == 2 and 'agent-resume mate1@session-c0ffee01 --no-attach' in dry,
-              'dry run: both teammates through agent-resume after their leads')
+        check('mate1@session-c0ffee01: already running' in dry and dry.count('would run:') == 1
+              and 'agent-resume mate2@session-c0ffee02 --no-attach' in dry,
+              'dry run: teammate 1 outlived the crash, teammate 2 comes back through agent-resume after its lead')
         numbers = [i for i, w in enumerate(before['windows'], 1) if len(w['tabs']) in (4, 1)]
         summary = self.scratch / 'logs' / 'restore.json'
         out = subprocess.run([*restore, *sum((['--window', str(n)] for n in numbers), []), '--summary', str(summary)],

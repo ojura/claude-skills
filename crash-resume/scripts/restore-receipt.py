@@ -107,10 +107,12 @@ def carried_flags(argv, table):
 
 
 def run(argv, log):
-    print(f'$ {shlex.join(map(str, argv))}', file=log, flush=True)
+    """Run argv and return its status and output; log None runs it without printing."""
+    if log:
+        print(f'$ {shlex.join(map(str, argv))}', file=log, flush=True)
     out = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     text = ANSI.sub('', out.stdout + out.stderr)
-    if text.strip():
+    if log and text.strip():
         print(text.rstrip(), file=log, flush=True)
     return out.returncode, text
 
@@ -344,7 +346,8 @@ class Restore:
 
     def resume_teammates(self, teams, live_teams):
         """Resume the teammates of the given teams one at a time and return {socket before
-        the crash: socket now}."""
+        the crash: socket now}. A dry run asks agent-resume's own dry run which teammates
+        run already, as a restore does, and prints the commands a restore would run."""
         receipt_lead_teams = {t['claude'].get('team') for w in self.receipt.get('windows', []) for t in w['tabs']
                               if t['kind'] == 'claude' and not t['claude'].get('agent_id')}
         panes = [(s['socket'], p) for s in self.receipt.get('swarms', []) for p in s['panes']
@@ -358,26 +361,27 @@ class Restore:
             elif team in receipt_lead_teams:
                 entry['status'] = 'its lead is in the receipt but not running; restore the lead first'
                 self.result['teammates'].append(entry)
+                if self.args.dry_run:
+                    print(f'{entry["agent_id"]}: {entry["status"]}', file=self.log)
                 continue
             else:
                 # The team's lead is not coming back, so its environment cannot be read.
                 prefix, extra = ([str(WITH_PROXY)] if pane.get('proxy') else []), ['--caller-env']
             base = [*prefix, 'agent-resume', pane['agent_id'], *extra, '--no-attach']
-            if self.args.dry_run:
-                print(f'would run: {shlex.join(interactive(base))}', file=self.log)
-                continue
-            code, text = run(interactive([*base, '--dry-run']), self.log)
+            code, text = run(interactive([*base, '--dry-run']), None if self.args.dry_run else self.log)
             plans.append((entry, base, code, dry_run_facts(text)))
         facts = inventory_facts({dry['session'] for *_, dry in plans if dry['session']}, self.log)
         sockets = {}
         for entry, base, code, dry in plans:
-            self.result['teammates'].append(entry)
             if code != 0:
                 entry['status'] = f'agent-resume --dry-run failed with status {code}'
-                continue
-            if dry['running']:
+            elif dry['running']:
                 entry.update(status='already running', socket=dry['socket'])
                 sockets.setdefault(entry['old_socket'], dry['socket'])
+            if 'status' in entry:
+                self.result['teammates'].append(entry)
+                if self.args.dry_run:
+                    print(f'{entry["agent_id"]}: {entry["status"]}', file=self.log)
                 continue
             row = facts.get(dry['session'] or '', {})
             model, effort = tr.flag_value(dry['command'], '--model'), tr.flag_value(dry['command'], '--effort')
@@ -388,6 +392,10 @@ class Restore:
             if row.get('effort') in EFFORT_LEVELS and row['effort'] != effort:
                 effort = row['effort']
                 flags += ['--effort', effort]
+            if self.args.dry_run:
+                print(f'would run: {shlex.join(interactive([*base, *flags]))}', file=self.log)
+                continue
+            self.result['teammates'].append(entry)
             code, _ = run(interactive([*base, *flags]), self.log)
             entry.update(session=dry['session'], socket=dry['socket'], model=model, effort=effort,
                          status='resumed' if code == 0 else f'agent-resume failed with status {code}')
