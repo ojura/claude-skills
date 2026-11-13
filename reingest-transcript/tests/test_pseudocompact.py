@@ -141,6 +141,7 @@ class CommandTests(unittest.TestCase):
             "--topics tools": "Unknown topic tools",
             "--last": "--last needs a value.",
             "--dry-run=x": "--dry-run does not take a value.",
+            "--dry": "--dry is not an option of /pseudocompact.",
         }
         for words, start in cases.items():
             report, summary = self.command(words)

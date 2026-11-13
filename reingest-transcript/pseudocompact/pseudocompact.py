@@ -599,7 +599,7 @@ def check_written(target, sidechain, agent, summary_uuid):
 def command_options(words):
     """The /pseudocompact words as the options plan() and write() take, or a Refusal saying what
     is wrong with them."""
-    cp = Parser(prog="/pseudocompact", add_help=False)
+    cp = Parser(prog="/pseudocompact", add_help=False, allow_abbrev=False)
     for flag, value, _ in COMMAND_OPTIONS:
         if value is None:
             cp.add_argument(flag, action="store_true")

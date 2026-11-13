@@ -125,8 +125,9 @@ export const register: Register = on => {
 
   // Draws the command's output row line by line, as pseudocompact.py lays it out, after a dim
   // gutter like the engine's. The row's text starts with the plugin's name, which this drawing
-  // leaves out. A field's label is dim and an option's name bold, so the values stand out; a row
-  // that the engine marks as an error is drawn by the engine.
+  // leaves out. A field's label, which starts with a letter or a dash, is dim and an option's
+  // name bold, so the values stand out; a row that the engine marks as an error is drawn by the
+  // engine.
   on('ui.render', { component: 'CommandOutput', props: { command: 'pseudocompact' } }, ($, e, next) => {
     if (e.props.isErrored) return next(e)
     const { Box, Text } = $.ui.resolve(e)
@@ -137,7 +138,7 @@ export const register: Register = on => {
         <Text dimColor>{'  ⎿  '}</Text>
         <Box flexDirection="column">
         {text.split('\n').map(line => {
-          const labelled = /^ {2}(\S+(?: \S+)?)( {2,})(\S.*)$/.exec(line)
+          const labelled = /^ {2}([A-Za-z-]\S*(?: \S+)?)( {2,})(\S.*)$/.exec(line)
           if (labelled === null) return <Text>{line === '' ? ' ' : line}</Text>
           const [, label = '', gap = '', value = ''] = labelled
           return (

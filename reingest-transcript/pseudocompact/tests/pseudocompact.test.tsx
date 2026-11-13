@@ -162,7 +162,7 @@ test('the output row draws each line, with field labels and option names in text
     const { Text } = $.ui.resolve(e)
     return <Text>engine</Text>
   })
-  const text = 'pseudocompact: Dry run, nothing changed: the context would hold interval 1 of 1, ~1k tokens.\n  topics      user, assistant\n  left out    interval 2, by --last 1\n\n  --dry-run   show what the context would hold'
+  const text = 'pseudocompact: Dry run, nothing changed: the context would hold interval 1 of 1, ~1k tokens.\n  topics      user, assistant\n  left out    interval 2, by --last 1\n\n  --dry-run   show what the context would hold\n  10  compaction (auto)  11-01 22:56  11-03 03:36  ~153k tok  rendered'
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({
       plugin: 'pseudocompact',
@@ -175,6 +175,8 @@ test('the output row draws each line, with field labels and option names in text
     expect((await ui.find({ type: 'Text', text: /^left out$/ }))?.text).toBe('left out')
     expect((await ui.find({ type: 'Text', text: /^--dry-run$/ }))?.text).toBe('--dry-run')
     expect(await ui.find({ type: 'Text', text: /^engine$/ })).toBeUndefined()
+    // A table row is not a field, though its interval number sits where a label would.
+    expect(await ui.find({ type: 'Text', text: /^10$/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /^Dry run/ }))?.text).toMatch(/^Dry run, nothing changed/)
     await ui.unmount()
   }
