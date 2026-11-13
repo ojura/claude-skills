@@ -7,38 +7,44 @@ lives here because it was started while tracing cross-session messaging and
 
 ## Why this exists
 
-Any telemetry-off setting (`DISABLE_TELEMETRY`, `DO_NOT_TRACK`,
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`) disables GrowthBook, so Claude Code
-does not fetch flags. A flag then reads the disk cache at
-`cachedGrowthBookFeatures` in `~/.claude.json` only if
-`CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` is true and the provider is
-`firstParty`. Otherwise every flag reads its default, and every feature behind
-a default-false flag is off. Since 2.1.293 that variable is ignored, without a
-warning, when it comes from a settings file, so it has to be in the environment
-Claude Code is launched with; see
-[How a flag read resolves](#how-a-flag-read-resolves-21296).
+Claude Code 2.1.323 fetches its server-side feature flags only while GrowthBook
+is enabled, and that needs the telemetry level `default`: `DISABLE_TELEMETRY` or
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` with any non-empty value (`0`
+included), or a true `DO_NOT_TRACK`, disables it. While it is disabled, a flag
+reads the disk cache `cachedGrowthBookFeatures` in `~/.claude.json` only when
+`CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` is true in the environment Claude
+Code was launched with and the provider is `firstParty`; otherwise every flag
+reads its default, and every feature behind a default-false flag is off. The
+other conditions are in [How a flag read
+resolves](#how-a-flag-read-resolves-21323).
 
-With telemetry off, ordinary flag reads therefore depend on the value in that
-cache or on an env override. A feature can impose further requirements:
-[native restart](#native-restart-tengu_fancy_wand-21296) requires a payload fetched
-by the current process and does not accept a disk-cache value alone. This
-registry records the flag reads and the conditions imposed by their callers.
-
-Of the three telemetry-off settings, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
-also disables `/feedback` and the `SendFeedback` tool.
+The disk cache does not reach every flag. 81 names are never read from disk, and
+some features accept only a value from a payload that the running process
+fetched itself: native `/restart` is one of them ([Native
+restart](#native-restart-tengu_fancy_wand-21323)). This registry records the
+flag reads and the conditions their callers add.
 
 A process with GrowthBook enabled replaces `cachedGrowthBookFeatures` with each
-payload it fetches, so a hand edit of the cache lasts only until the next such
+payload it processes, so a hand edit of the cache lasts only until the next such
 fetch.
 
-A flag read is `k("name", default)` in the 2.1.296 and 2.1.304 bundles, `tt`
-in 2.1.234 and `nt` in 2.1.226: first argument the flag name, second the value
-returned when the flag cannot be read. `cj("name")` is the async boolean form,
-default false.
-`Vue("name", default, validator)` reads a config object. To see what a flag
-does, find its read site and follow the value, never the name. The names are
-deliberately opaque (`tengu_thrifty_sonic`, `tengu_hover_rest`), so the name
-does not tell what the flag does. Record only what a read site proves.
+Of the three telemetry-off settings, only
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` also disables `/feedback` ("has been
+disabled via the CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC environment
+variable").
+
+In 2.1.323 the flag readers have source names in the export list of the
+GrowthBook module, and this registry uses those names. The ordinary read is
+`getFeatureValue_CACHED_MAY_BE_STALE(name, default)`: first argument the flag
+name, second the value returned when the flag cannot be read.
+`getFeatureValue_SESSION_PINNED` keeps the first value it returns for the rest
+of the session, `getDynamicConfig_BLOCKS_ON_INIT` and
+`checkGate_CACHED_OR_BLOCKING` wait for the first fetch, and
+`getFeatureValueWithSource_CACHED_MAY_BE_STALE` also returns where the value
+came from. To see what a flag does, find its read site and follow the value,
+never the name. The names are deliberately opaque (`tengu_thrifty_sonic`,
+`tengu_hover_rest`), so the name does not tell what the flag does. Record only
+what a read site proves.
 
 ## Two ways to turn one on
 
@@ -70,7 +76,7 @@ the binary actually reads, from 2.1.226 unless a row says otherwise:
 | `CLAUDE_CODE_WALNUT_SPIRE` | `tengu_walnut_spire` |
 | `CLAUDE_CODE_ARTIFACT_DIRECT_UPLOAD` | `tengu_cobalt_plinth_direct` |
 | `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK` | `tengu_disable_streaming_to_non_streaming_fallback` |
-| `CLAUDE_CODE_ENABLE_TODO_TOOLS` | `tengu_rosy_wren` (task tools; both new in 2.1.234) |
+| `CLAUDE_CODE_ENABLE_TODO_TOOLS` | `tengu_rosy_wren` (task tools; both new in 2.1.234). 2.1.323 does not contain `tengu_rosy_wren`; its task-tool check reads the variable and model conditions (not traced further) |
 | `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` | `tengu_splendid_horizon` (2.1.296, only the `enabled` field: a true value turns the auto-deny timer off; an env variable cannot set the timer's length) |
 
 These are only the `flag-OR-env` overrides. Env vars that control behaviour on
@@ -98,53 +104,158 @@ rest of that file stays unchanged:
    the expected delta
 4. write to a temp file, `os.replace` into place
 
-## How a flag read resolves (2.1.296)
+## How a flag read resolves (2.1.323)
 
-`k(name, default)` returns `getFeatureValueWithSource(name, default).value`,
-which checks in this order:
+`getFeatureValue_CACHED_MAY_BE_STALE(name, default)` returns the `value` of the
+client's `getFeatureValueWithSource(name, default)`, which checks in this order:
 
-1. Overrides (source `override`). Public builds stub both override sources:
-   `getEnvironmentOverrides()` returns `null` and `readConfigOverrides()`
-   returns `undefined`, so this step never applies. The client is given a
-   `readEnvironmentOverrides` dependency that returns
-   `CLAUDE_INTERNAL_FC_OVERRIDES`, but it is never called, so that variable does
-   not have an effect.
+1. Overrides (source `override`). The public build stubs both override sources:
+   `getEnvironmentOverrides(){return null}` and `readConfigOverrides(){return}`,
+   so this step never applies. `CLAUDE_INTERNAL_FC_OVERRIDES` is handed to the
+   client as the dependency `readEnvironmentOverrides`, which nothing calls, so
+   the variable does not have an effect on flag reads.
 2. If GrowthBook is disabled and the disk cache is not readable while disabled,
    the default (source `disabled`).
-3. The value in a payload this process fetched (source `payload`).
-4. If this process holds a payload that lacks the name, the default.
-5. For a fixed set of `tengu_*` names that are never read from disk, the
-   default. 2.1.296 has seven such names, 2.1.310 has 25, and 2.1.314 and
-   2.1.316 have 33 (the set `Dr` that `getFeatureValueWithSource` checks).
-   2.1.314 adds `tengu_composed_plum`, `tengu_groovy_ember`, `tengu_starry_wall`,
-   `tengu_enchanted_nest`, `tengu_foamy_pelican`, `tengu_mellow_rainbow`,
-   `tengu_plaid_kettle` and `tengu_steady_scroll`, so a cache edit of one of
-   them does not take effect. 2.1.316 drops `tengu_enchanted_nest`, which it no
-   longer contains, and adds `tengu_toasty_beacon`.
-6. `cachedGrowthBookFeatures[name]` from `~/.claude.json` (source `disk`).
-7. Otherwise the default.
+3. The value in the payload this process holds, the map
+   `remoteEvalFeatureValues` (source `payload`). A served `null` counts as
+   served but returns the default.
+4. If the process holds a payload at all (`holdsAnswer()`), the default (source
+   `fallback`): a name missing from the latest payload reads its default, not
+   its disk value.
+5. For the 81 names listed below, the default (source `fallback`).
+6. The saved flags (source `disk`): `cachedGrowthBookFeatures`, or
+   `cachedFeatureFlags` when that key is missing, from the global config.
+7. Otherwise the default (source `fallback`).
 
-GrowthBook is enabled (`mg()`) only when all of these hold:
+The saved flags in step 6 come from `readSavedFlags()`, which returns
+`this.ownSavedFlags?.flags??this.deps.readGlobalConfig()`. The global config is
+`~/.claude.json` (or `.claude.json` in `CLAUDE_CONFIG_DIR`); in a remote
+session's `claude mcp serve --transport http` tool server and in a BYOC review
+session the client reads an empty object instead. `ownSavedFlags` is the
+process's own last payload: when `refreshAfterAuthChange` rebuilds the client
+after a new bearer for the same account and organization, it keeps the previous
+payload there, so reads during the rebuild return the old values with source
+`disk`. The client drops `ownSavedFlags` when the next payload is processed, and
+when the first initialization after the rebuild ends with a client built without
+auth or for another account or organization.
 
-- `DISABLE_GROWTHBOOK` is not true;
-- the provider is `firstParty`, or `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` is true;
-- a host gateway credential is not present;
-- the telemetry level is `default`: `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
-  and `DISABLE_TELEMETRY` are unset (any non-empty value counts, `0` included)
-  and `DO_NOT_TRACK` is not true;
-- `CLAUDE_CODE_CUSTOM_OAUTH_URL` is unset.
+The client also has a mode that takes only some flags from the server
+(`clientTakesOnlyFlags`, the set holding `tengu_plugin_hooks_modules`), in which
+a payload counts as a partial answer (`holdsPartialAnswer()`) and does not make
+`hasFreshGrowthBookFeatures()` true. The dependency that turns it on requires a
+check that always returns false in the public build, so in 2.1.323 the mode is
+never on.
 
-The disk cache is readable while GrowthBook is disabled (`nB()`) only when
-`CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` is true, `DISABLE_GROWTHBOOK` is
-not true, the telemetry level is not `default`, and the provider is
-`firstParty`.
-`ANTHROPIC_BASE_URL` does not take part in either check, so a session routed
-through a proxy reads flags the same way as a direct one.
+The other readers differ from this order:
+
+- `getFeatureValue_SESSION_PINNED` stores the first value it returns in the
+  session's `pinnedFeatureValues` map and returns that value for the rest of the
+  session. 108 flags are read this way, among them `tengu_cedar_lantern`,
+  `tengu_auto_mode_config`, `tengu_thinking_block_resumption`,
+  `tengu_snappy_pelican` and `tengu_violin_wood`. A change to such a flag takes
+  effect in a new session.
+- `getDynamicConfig_BLOCKS_ON_INIT` and `getFeatureValue_DEPRECATED` return the
+  default when GrowthBook is disabled, otherwise wait for the first
+  initialization and return the payload value. They never read the disk cache.
+- `checkGate_CACHED_OR_BLOCKING` returns false when GrowthBook is disabled, even
+  when the disk cache is readable. Otherwise a payload `true` returns true, and
+  so does a disk `true` (except for the 81 names) even while the process holds a
+  payload that says `false`; anything else waits for the first initialization
+  and returns the payload value. In 2.1.323 this check is read at 19 sites for
+  12 flags, all about remote and cloud sessions, Remote Control, ultrareview and
+  ultraplan, and channels: `tengu_ccr_bridge` (4 sites),
+  `tengu_sessions_elevated_auth_enforcement` (3, trusted-device enrollment),
+  `tengu_ccr_bundle_seed_enabled` (3), `tengu_violin_wood`, `tengu_violin_strad`,
+  `tengu_violin_amati`, `tengu_violin_fret`, `tengu_violin_chinrest` (beside the
+  text "Hooks from this machine are not used in cloud sessions yet"),
+  `tengu_on_branch_default_guard_observe`, `tengu_woven_harbor` (the session API
+  version of ultrareview and ultraplan sessions), `tengu_harbor` (read in the
+  startup dialogs before a channels check) and `tengu_drifting_twilight`, whose
+  only read sits behind a condition that is always false and does not run. A
+  `false` meant to turn one of these off takes effect only once the disk cache
+  holds it too, after a process that received it has written its payload.
+- `checkGate_OWN_OFF_FIRST` returns false when the flag's own read is not `true`
+  and comes from the payload, or is a fallback while the process holds a
+  payload; otherwise it applies `checkGate_CACHED_OR_BLOCKING`. A payload
+  `false` therefore turns such a gate off. 2.1.323 reads `tengu_violin_maple` (2
+  sites) and `tengu_violin_willow` this way.
+- `isServedFeatureSource(source)` is true for `payload`, `override` and
+  `disabled`, true for `fallback` only while the process holds a payload, and
+  false for `disk`. Callers use it so that a disk value does not decide: a kill
+  switch read as `value === false && isServedFeatureSource(source)` turns its
+  feature off only with a fetched `false` or with GrowthBook disabled.
+  `isGateOffInOwnEvaluation(name)` is true when the value is not `true` and its
+  source passes `isServedFeatureSource`.
+
+GrowthBook is enabled (`isGrowthBookEnabled`) only when all of these hold:
+
+- `CLAUDE_CODE_DISABLE_FEATURE_FLAGS` and `DISABLE_GROWTHBOOK` are not true;
+- the telemetry level is `default`. It is computed from `process.env` on each
+  call: a non-empty `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` gives
+  `"essential-traffic"`, a non-empty `DISABLE_TELEMETRY` gives `"no-telemetry"`,
+  a true `DO_NOT_TRACK` gives `"no-telemetry"`. Any non-empty string counts for
+  the first two, `0` and `false` included;
+- the provider is `firstParty`, or `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` is
+  true. A Cloud gateway sign-in makes the provider `gateway`;
+- the host's gateway credential slot (`gatewayAuth()`) is empty. Only a Cloud
+  gateway sign-in fills it: `CLAUDE_CODE_USE_GATEWAY` with `ANTHROPIC_BASE_URL`
+  and a token ("CLAUDE_CODE_USE_GATEWAY is set but ..."), a saved
+  `enterpriseGateway` sign-in, or a gateway `/login`;
+- `CLAUDE_CODE_CUSTOM_OAUTH_URL` is unset or empty.
+
+`ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` are not among these conditions,
+so a session routed through a local proxy is enabled once the telemetry level is
+`default`; what it fetches is in [Authentication](#authentication-21323).
+
+The disk cache is readable while GrowthBook is disabled
+(`isDiskCacheReadableWhileDisabled`) only when
+`CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` is true,
+`CLAUDE_CODE_DISABLE_FEATURE_FLAGS` and `DISABLE_GROWTHBOOK` are not true, the
+telemetry level is not `default`, and the provider is `firstParty`.
+
+The 81 names that are never read from disk. A process that does not hold a
+payload reads their defaults, and the client leaves them out when it writes the
+cache:
+
+`tengu_steady_bittern`, `tengu_twinkly_clover`, `tengu_shiny_hamming`,
+`tengu_vivid_alpaca`, `tengu_wondrous_tulip`, `tengu_brisk_kiwi`,
+`tengu_candid_juniper`, `tengu_hollow_curlew`, `tengu_gentle_wagtail`,
+`tengu_soft_pascal`, `tengu_cozy_hamming`, `tengu_mossy_kepler`,
+`tengu_sorted_metcalfe`, `tengu_piped_popcorn`, `tengu_cozy_axolotl`,
+`tengu_idempotent_music`, `tengu_iterative_lightning`, `tengu_modular_marble`,
+`tengu_warm_elephant`, `tengu_peaceful_lemur`, `tengu_steady_wilkes`,
+`tengu_level_harbor`, `tengu_steadfast_wren`, `tengu_cheeky_toucan`,
+`tengu_valiant_lantern`, `tengu_level_plover`, `tengu_splendid_lynx`,
+`tengu_proud_book`, `tengu_steady_juniper`, `tengu_hushed_heron`,
+`tengu_limber_finch`, `tengu_keen_sparrow`, `tengu_tender_mitten`,
+`tengu_snug_quill`, `tengu_mellow_rainbow`, `tengu_fizzy_galaxy`,
+`tengu_zesty_noodle`, `tengu_humble_bumblebee`, `tengu_mellow_heron`,
+`tengu_staged_frost`, `tengu_crinkled_scarecrow`, `tengu_honest_magpie`,
+`tengu_peppy_pixel`, `tengu_deep_sphinx`, `tengu_misty_fiddle`,
+`tengu_sleepy_haybale`, `tengu_hidden_spindle`, `tengu_wondrous_haven`,
+`tengu_mighty_flask`, `tengu_goofy_hare`, `tengu_squishy_ullman`,
+`tengu_steady_scroll`, `tengu_wise_brook`, `tengu_plumb_marten`,
+`tengu_fallow_lantern`, `tengu_moonlit_wreath`, `tengu_fizzy_wren`,
+`tengu_mellow_hollerith`, `tengu_quill_meadow`, `tengu_starry_wall`,
+`tengu_groovy_ember`, `tengu_composed_plum`, `tengu_witty_kay`,
+`tengu_snappy_seal`, `tengu_jaunty_salamander`, `tengu_kind_dewdrop`,
+`tengu_thistle_orrery`, `tengu_lexical_dragonfly`, `tengu_proud_pearl`,
+`tengu_patient_walnut`, `tengu_steady_quail`, `tengu_snug_wall`,
+`tengu_deep_twilight`, `tengu_foamy_pelican`, `tengu_curried_trinket`,
+`tengu_mossy_squid`, `tengu_toasty_beacon`, `tengu_plaid_kettle`,
+`tengu_mellow_kestrel`, `tengu_peaceful_origami`, `tengu_parallel_sunrise`.
+
+Compared with 2.1.314 (33 names), 2.1.323 adds 51 names and drops
+`tengu_cobalt_plinth_orpine`, `tengu_enchanted_nest` and `tengu_zippy_harbor`.
+The flags edited by hand in Juraj's cache that 2.1.323 still reads
+(`tengu_tidy_frost`, `tengu_compact_cache_prefix`,
+`tengu_saffron_credits_only_tiers`, `tengu_saffron_lattice`) are not in the set;
+`tengu_maple_ferry` and `tengu_wobbly_petal` do not occur in 2.1.323.
 
 ### Since 2.1.293 the disk-cache variable must be in the launch environment
 
-`filterSettingsEnv` drops, without a warning, every settings-file env key in a
-fixed set of names that settings files may not set. 2.1.293 added
+`filterSettingsEnv` drops every settings-file env key in a fixed set of names
+that settings files may not set. 2.1.293 added
 `CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` to that set; the set in 2.1.292
 does not contain it. `DISABLE_TELEMETRY` is not in the set. So when both come
 only from `~/.claude/settings.json`, GrowthBook is disabled, the disk cache is
@@ -183,13 +294,31 @@ To keep disk reads, set `CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF=1` in the
 environment of whatever starts `claude` (the shell or the launcher). Setting it
 in a settings file still works in 2.1.292 and earlier.
 
-In 2.1.310 the set has 94 names (`Le` in the module that holds
-`strippedSettingsEnv`), and a hooks module cannot set them either: the
-`$.env.set` handler refuses each of them with the warning `<name> is unchanged:
-only the environment Claude Code starts with, or Claude Code itself, may give it
-this value (host rule)`. So a plugin such as cc-env-overrides cannot supply the
-variable to a process that started without it. A process gets it only from its
-launch environment:
+In 2.1.323 a settings file cannot set a name for which the host rule holds: the
+names in a fixed list of 63 (among them `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`,
+`ANTHROPIC_UNIX_SOCKET`, the credential file-descriptor variables and the
+background-session variables), the names in a second list of 138 that includes
+`CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF`,
+`CLAUDE_CODE_FLAG_FETCH_WAIT_MS`, `CLAUDE_CODE_FEATURE_FLAGS_KICK_FROM_INIT` and
+`CLAUDE_CODE_GROWTHBOOK_KICK_FROM_INIT`, a list of 70 host-session names, names
+that start with `CLAUDE_CODE_DISABLE_DIR_`, and a few names whose value decides
+(for example `DISABLE_COMPACT` with a value that is not true). The settings
+loader drops such an entry and writes the warning "in settings is ignored: no
+settings file can give it this value, only the environment Claude Code is
+started with or Claude Code itself." to the debug log, and the `$.env.set`
+handler of a hooks module refuses it with "is unchanged: only the environment
+Claude Code starts with, or Claude Code itself, may give it this value (host
+rule)". So a plugin such as cc-env-overrides cannot supply the disk-cache
+variable to a process that started without it. `DISABLE_TELEMETRY`,
+`DO_NOT_TRACK`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
+`DISABLE_GROWTHBOOK`, `CLAUDE_CODE_DISABLE_FEATURE_FLAGS` and
+`CLAUDE_INTERNAL_FC_OVERRIDES` are not in these lists, so a settings `env` entry
+can set them. A change made in a running process (an edit of a settings file or
+a `$.env.set`) does not start a GrowthBook client that was built while
+GrowthBook was disabled: that client keeps its empty result and does not fetch
+until it is rebuilt, by a restart or by `refreshGrowthBookAfterAuthChange` or
+`resetGrowthBook`. A process gets the disk-cache variable only from its launch
+environment:
 
 - A teammate that Claude Code spawns in tmux inherits it from its lead, because
   `createExternalSwarmSession()` starts the swarm server with the lead's
@@ -212,97 +341,476 @@ launch environment:
   variable. User settings may set it; a session started by hand and a tool
   that runs `claude` itself, such as `agent-resume`, do not go through it.
 
-## Feature fetching and local responses (2.1.296)
+## Feature fetching and local responses (2.1.323)
 
-### Endpoint selection
+### Endpoint and request
 
-`zBn()` returns the fixed host `https://api.anthropic.com/`, and `zO()` returns
-client key `sdk-zAZezfDKGoZuXXKe` (`/tmp/claude-2.1.296.js:2243`).
-`CLAUDE_CODE_GB_BASE_URL` is declared in the environment registry but is not read
-by this public build's host selector. `ANTHROPIC_BASE_URL` does not redirect
-GrowthBook requests either.
+The host is fixed: the host function ignores its argument and returns the
+literal `"https://api.anthropic.com/"`, and the GrowthBook SDK strips the
+trailing slash. `CLAUDE_CODE_GB_BASE_URL` occurs only in the environment
+registry and in two lists of URL variables, and `ANTHROPIC_BASE_URL` does not
+change the GrowthBook host, so the only ways to answer locally are an
+`HTTPS_PROXY` that intercepts TLS or a redirect of the name `api.anthropic.com`.
 
-The normal request is `POST /api/eval/sdk-zAZezfDKGoZuXXKe`. The SDK builds its
-JSON body from `attributes`, `forcedVariations`, `forcedFeatures`, and `url`
-(`:2229`). When `tengu_gb_eval_authed_enable` is truthy, the client first tries
-`/api/eval-authed/sdk-zAZezfDKGoZuXXKe`; a failed request falls back to the ordinary
-endpoint (`:2243`). Authentication headers, when available, accompany these
-requests. Attributes can include account, organization, device and session
-identifiers and an email address.
+The client key is `sdk-zAZezfDKGoZuXXKe`. The normal request is `POST
+https://api.anthropic.com/api/eval/sdk-zAZezfDKGoZuXXKe` with
+`redirect:"error"`. While `tengu_gb_eval_authed_enable` reads true (from the
+payload or the disk cache), the client first posts the same body to
+`/api/eval-authed/sdk-zAZezfDKGoZuXXKe` with auth headers resolved for that
+request, and falls back to `/api/eval` when that request fails ("GrowthBook
+eval-authed returned non-ok; falling back to /api/eval", "GrowthBook eval-authed
+fetch threw; falling back to /api/eval").
 
-A local response can represent an entry from `cachedGrowthBookFeatures` as
-`"name": {"defaultValue": value}` inside a top-level `features` object.
-`processRemoteEvalPayload()` also accepts `value` in place of `defaultValue`.
-Boolean values written directly under `features` are rejected as non-object
-entries. Include the intended set of cached flags, because a populated response
-makes names missing from it use their defaults instead of disk-cache values.
+The request headers are `Content-Type: application/json`, `User-Agent:
+claude-code/2.1.323` and the auth headers resolved when the client was built
+(see [Authentication](#authentication-21323)). The body is
+`{"attributes":{...},"forcedVariations":{},"forcedFeatures":[],"url":""}`. The
+attributes are built once per client by `getUserAttributes()`; only keys with a
+value are sent:
 
-### Transport and telemetry
+- `id` and `deviceID` (the device ID), `sessionId`, `platform`, `userType`
+  (`"external"`), `appVersion` (`"2.1.323"`);
+- `apiBaseUrlHost`: the host of `ANTHROPIC_BASE_URL` when it is set and is not
+  `api.anthropic.com`, so a proxied session sends `127.0.0.1:8317`;
+- `organizationUUID` and `accountUUID` (from the login, or from
+  `CLAUDE_CODE_ORGANIZATION_UUID` and `CLAUDE_CODE_ACCOUNT_UUID` when the OAuth
+  token comes from the environment); `subscriptionType`, `rateLimitTier`,
+  `firstTokenTime`; `organizationRole` and `subscriptionCreatedAt` from
+  `oauthAccount` when its IDs match;
+- `entrypoint`, `sessionOrigin`, `sessionCreatedAt`, `ccrDerivedSurface`,
+  `ccrSessionSurface`, `dispatchEntrypoint`, `atisPin`, `hasUsedRemoteSession`,
+  `hasRemoteEnvironment`, `slackTagConnected`, `githubActionsMetadata` (under
+  GitHub Actions);
+- `sdkCachePartition`: `"no-credential"` when the client has no auth, and
+  `served-to-bearer:<uuid>` in the separate one-off client of
+  `fetchFeatureValueServedToBearer`.
 
-The public build supports `HTTPS_PROXY`/`HTTP_PROXY` and `NODE_EXTRA_CA_CERTS`.
-A TLS-intercepting local proxy could answer the fixed GrowthBook origin with
-local data. This requires proxy routing and a certificate trusted by the client;
-it is not a direct localhost endpoint setting. Redirecting DNS or operating-system
-traffic would also need trusted TLS and can affect other applications. The
-pre-fetch `mg()` check still applies under both approaches.
+`email` and `releaseChannel` are never set in this build.
 
-GrowthBook fetching requires the application's telemetry level to be `default`.
-`DISABLE_TELEMETRY` must be unset or empty, rather than set to the nonempty strings
-`"0"` or `"false"`; the other conditions under
-[How a flag read resolves](#how-a-flag-read-resolves-21296) still apply.
-Blocking telemetry transmission through a proxy is a separate configuration from
-keeping that application opt-out enabled. Proxy filtering alone does not prove
-that a network client which ignores the proxy cannot transmit data.
+The SDK keeps an in-memory cache of responses keyed by the attributes `id`,
+`organizationUUID`, `slackTagConnected`, `atisPin`, `ccrDerivedSurface`,
+`ccrSessionSurface`, `dispatchEntrypoint` and `sdkCachePartition`. It opens a
+`GET /sub/<client key>` event stream only when a response has the header
+`x-sse-support: enabled` and the runtime defines `globalThis.EventSource`. Bun
+1.3.13 does not define it, and the only `EventSource` class in the 2.1.323
+executable (Bun 1.4.4) is the stub in Bun's `undici` module, so the stream is
+most likely never opened; a local responder should not send that header.
 
-`tengu_frond_boric` is an object read by `mOt(pipeline)` with default `{}`.
-A boolean `firstParty: true` stops first-party event emission and is checked by
-that event exporter's `isKilled` callback (`:2274`). `datadog: true` stops Datadog
-event dispatch (`:14582`). These fields do not disable the separate first-party
-metrics reader. `Dn()` adds that reader independently of the user OpenTelemetry
-exporters when `Ve()` permits it (`:36322` and `:36324`). Its exporter can request
-`/api/claude_code/organizations/metrics_enabled` and post to
-`/api/claude_code/metrics`. `OTEL_LOGS_EXPORTER` and `OTEL_METRICS_EXPORTER` do not
-control those first-party event and metric exporters, and `OTEL_SDK_DISABLED`
-is not referenced in this build's JavaScript. `DISABLE_ERROR_REPORTING` independently disables the
-error-reporting check at `:8323`. When `Ve()` permits first-party metrics, these
-controls do not disable that reader, so they do not replace the global
-`DISABLE_TELEMETRY` opt-out.
+### Transport
 
-### Initialization, refresh and cache writes
+The SDK's fetch is `globalThis.fetch`, which Claude Code wraps before it builds
+the client: every request gets an abort signal that fires after 30000 ms and the
+options of Claude Code's own request builder, computed for each request from
+`process.env`:
 
-Missing authentication skips the initial SDK `init()` fetch but retains the
-client. `initializeClient()` still starts periodic refresh, and a later
-`refreshFeatures()` can make an unauthenticated request that a local responder
-can accept. The default interval is 360 minutes. A positive numeric value of
-`tengu_gb_refresh_interval_minutes` is clamped to a nominal 5 through 360 minutes,
-then multiplied by a random factor from 0.9 to 1.1 and capped at 360 minutes
-(`:2274`).
+- The proxy is the first non-empty one of `https_proxy`, `HTTPS_PROXY`,
+  `http_proxy` and `HTTP_PROXY`; it must parse as a URL with a host. It is
+  skipped when `no_proxy` or `NO_PROXY` is `*` or names the host, a suffix
+  starting with `.`, or `host:port`. `ALL_PROXY` is not used here. A
+  `Proxy-Authorization` header comes from a configured proxy auth helper.
+- TLS uses Claude Code's CA list for its own hosts (`anthropic.com`,
+  `claude.ai`, `claude.com` and their subdomains): bundled and system roots as
+  `CLAUDE_CODE_CERT_STORE` selects, plus the certificates in
+  `NODE_EXTRA_CA_CERTS`, and a client certificate from
+  `CLAUDE_CODE_CLIENT_CERT`, `CLAUDE_CODE_CLIENT_KEY` and
+  `CLAUDE_CODE_CLIENT_KEY_PASSPHRASE`. Certificates on the CLI's deny list are
+  ignored, and so is a certificate that names itself as issuer when its own key
+  does not verify its signature (unless
+  `CLAUDE_CODE_DISABLE_SELF_NAMED_CERT_DROP=1`); a self-signed local root CA
+  passes both. The list is built at first use and rebuilt when applying the
+  settings environment changes `NODE_EXTRA_CA_CERTS`, `CLAUDE_CODE_CERT_STORE`
+  or `NODE_OPTIONS`, or when the file's content changes.
 
-Calling `initialize()` while fetching is disabled stores promises that resolve
-to `null`. Clearing the telemetry setting alone does not replace those promises.
-`refreshAfterAuthChange()` resets the client before initializing it again
-(`:2243`). Transport trust and routing must also be configured. A successful
-later payload emits a refresh event; the interactive session subscribes with
-`eu(this.refilterCommands)` and rebuilds its command list (`:40875`). Command
-availability is therefore recalculated after a fetch, rather than fixed at
-startup. This does not establish that a running native process can adopt a new
-proxy or certificate configuration through environment changes alone.
+Settings files may set `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and
+`NODE_EXTRA_CA_CERTS`. Entries in user, global and policy settings are written
+into `process.env` at the start of `init()`, before the proxy agents are
+configured and before the first GrowthBook request; project and local entries
+follow after the trust step. The settings filters drop these names only in
+host-managed, Cowork, untrusted-folder, host-spawned and stored-login-pinned
+sessions. An edit of the settings `env` in a running, trusted session applies
+the new values and rebuilds the proxy agents; a removed key keeps its old value
+in `process.env`.
 
-The fetched response is written back to `cachedGrowthBookFeatures` and updates
-`cachedGrowthBookFeaturesAt`. A response containing only `defaultValue` entries
-also clears `cachedExperimentFeatures` and `cachedExperimentData`, because the
-client rebuilds those from `source: "experiment"`, `experiment.key`, and
-`experimentResult.variationId` in the response. The Slack-specific client mode
-skips these disk writes. Serving static cached values does not perform fresh
-server-side targeting.
+There is no retry within a request. The SDK treats a status other than 2xx as an
+error ("HTTP error: ") and reads the body as JSON.
 
-The endpoint, initialization and command-refresh checks were matched against the
-installed 2.1.296 executable. Thirteen isolated checks using extracted request
-and client functions, test SDK dependencies, Bun 1.3.13, and a loopback-only TLS
-proxy verified payload handling and refresh behavior. That is not an end-to-end
-native transport test: the installed executable embeds Bun 1.4.3. Network
-namespace isolation was unavailable in the test environment, so the native
-application was not run with feature fetching enabled.
+### Authentication (2.1.323)
+
+`getFeatureFlagAuthHeaders` resolves the headers in this order: the WIF token of
+an active Anthropic profile when no API key is set; an error for a provider
+other than `firstParty`; the claude.ai OAuth token, as `Authorization: Bearer
+<token>` and `anthropic-beta: oauth-2025-04-20`, when the OAuth login may be
+used for Anthropic auth; an error for a Cloud gateway; an API key as
+`x-api-key`; and last `Authorization: Bearer <ANTHROPIC_AUTH_TOKEN>` without the
+beta header, only when `ANTHROPIC_BASE_URL` is unset or has the host
+`api.anthropic.com` and `ANTHROPIC_UNIX_SOCKET` is unset. Otherwise it returns
+the error "No API key available". The OAuth login may not be used while
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` or `apiKeyHelper` is in use (outside
+host-managed sessions). An `x-api-key` is removed again unless the API host is
+first party or the key has the format of an Anthropic key.
+
+So the GrowthBook requests of these sessions have these auth headers:
+
+| session | auth headers |
+|---|---|
+| stored claude.ai login | `Authorization: Bearer <access token>`, `anthropic-beta: oauth-2025-04-20` |
+| `CLAUDE_CODE_OAUTH_TOKEN`, no `ANTHROPIC_AUTH_TOKEN` | the same with that token |
+| cc-token proxy: `ANTHROPIC_BASE_URL=http://127.0.0.1:8317`, `ANTHROPIC_AUTH_TOKEN` | none ("No API key available") |
+| `ANTHROPIC_AUTH_TOKEN` with `ANTHROPIC_BASE_URL` unset | `Authorization: Bearer <ANTHROPIC_AUTH_TOKEN>` |
+| `ANTHROPIC_API_KEY` (approved in an interactive session, or any print run), `ANTHROPIC_BASE_URL` unset | `x-api-key: <ANTHROPIC_API_KEY>` |
+| the same with `ANTHROPIC_BASE_URL=http://127.0.0.1:8317` | `x-api-key` only when the key starts with `sk-ant-` or is `sk-` followed by 86 letters, digits, `_` or `-`; otherwise none, but without an error |
+
+Before it resolves the headers for a new client, the client runs the OAuth
+refresh check for at most 5000 ms ("GrowthBook pre-init OAuth refresh" is the
+timeout's label; a timeout logs "GrowthBook: pre-init OAuth refresh failed
+(timeout)"). The check refreshes a stored login whose access token has expired;
+a token from the environment has no refresh token and is left alone. Without
+workspace trust the client uses `{headers:{},error:"trust not established"}` and
+skips this step; a non-interactive run counts as trusted.
+
+An API key that the header resolver removes leaves the headers empty without an
+error, so the client counts as built with auth: it sends the first request at
+startup, without a credential, and does not add the `no-credential` partition.
+An `ANTHROPIC_API_KEY` that an interactive session has not approved is not used
+at all, and the resolver goes on to the `ANTHROPIC_AUTH_TOKEN` step.
+
+A client built without auth (any error above) adds
+`sdkCachePartition:"no-credential"` to its attributes, skips the initial fetch
+and starts the periodic loop. Each later refresh of such a client first resolves
+the headers again and rebuilds the client when they now include an
+`Authorization` header; otherwise it fetches without auth.
+
+### Response handling
+
+Claude Code reads only the `features` object of the response; the SDK also
+stores `savedGroups` and `experiments`. For each entry of `features`:
+
+- an entry that is not an object is skipped ("processRemoteEvalPayload: skipped
+  non-object features");
+- the value is `value` when that key is present, otherwise `defaultValue`; an
+  entry where it is undefined is skipped ("processRemoteEvalPayload: skipped
+  value-less entries"); a `null` value is kept and reads as the default;
+- `source: "experiment"` with a string `experiment.key` and a numeric
+  `experimentResult.variationId` records the experiment for exposure logging;
+- a `source` other than `"defaultValue"` and `"unknownFeature"` marks the name
+  as served with a non-default value.
+
+A response without usable entries leaves the current payload in place. A
+response with at least one replaces the whole map, so every name the latest
+payload lacks reads its default from then on (it does not fall back to the disk
+cache). A local responder should therefore send the complete set of flags it
+wants in force, each as `"name": {"value": <value>}` or `"name":
+{"defaultValue": <value>}`.
+
+### Initialization, timing and refresh (2.1.323)
+
+`initializeGrowthBook()` builds the client and sends the first request once per
+client. In an interactive session the launch code arms the fetch hold described
+below and runs the minimum-version check, which reads `tengu_version_config`
+with `getDynamicConfig_BLOCKS_ON_INIT` once the hold is over; that first
+initialization sends the first request (0.13 to 0.27 s after launch in the live
+check). The trust step of the startup screens then calls `resetGrowthBook()` and
+`initializeGrowthBook()` again. The new client takes the response from the SDK's
+in-memory cache when the first response has arrived, shares the first request
+while it is still in flight, and sends a new request when the first one failed.
+When onboarding has not been completed, startup waits up to 2000 ms for it ("GB
+post-onboarding init"). With an empty disk cache and telemetry on, startup also
+waits up to 1500 ms at the step logged as `gb-before-tools`. Print and SDK runs
+wait up to 1500 ms when the cache is empty, and remote non-interactive runs
+(`CLAUDE_CODE_REMOTE`) wait up to `CLAUDE_CODE_FLAG_FETCH_WAIT_MS` (default 3000
+ms); the wait is logged as `startup_flag_fetch_wait`. When the project's
+`.claude/settings.json` or `.claude/settings.local.json` has `env` entries that
+apply only after trust, the first fetch is held until the trust step applies
+them.
+
+The first request runs under the SDK's 5000 ms init timeout. A response that
+arrives later is cached by the SDK but not processed, and the process holds no
+payload until its next refresh, so a local responder has to answer within those
+5 seconds.
+
+After each initialization the client starts its refresh loop. Before each wait
+it reads `getRefreshConfig()`:
+
+- `tengu_gb_refresh_interval_minutes` `null` or absent: exactly 360 minutes;
+- a positive number, or a string that `Number()` turns into one: clamped to 5
+  through 360 minutes, multiplied by a random factor from 0.9 to 1.1 and capped
+  at 360, so `5` gives 4.5 to 5.5 minutes;
+- any other value: 324 to 360 minutes.
+
+The flag is read through the ordinary reader, so a disk value counts while the
+process holds no payload. A changed value applies from the next wait; the
+running wait is not shortened, but every client rebuild starts a new loop that
+reads the current value at once. While the flag is set, a refresh that did not
+complete a successful fetch is retried once after a random 0 to 5 seconds. An
+exception in the loop waits 60 seconds.
+`CLAUDE_CODE_FEATURE_FLAGS_REFRESH_INTERVAL_MS` is declared in the environment
+registry as an integer and is never read, so it does not change the interval.
+
+`hastenFirstFeatureFlagPayload()` shortens the waits before the first payload of
+a client with auth to 60 seconds, doubling each time, with 10% jitter. Its only
+caller is the remote tool bridge.
+
+Paths that make a running process fetch before its next periodic refresh:
+
+- `refreshGrowthBookAfterAuthChange()` resets the client, keeps the old payload
+  as `ownSavedFlags` when the account and organization stay the same, and
+  initializes again, which fetches at once. Its callers: `/login` and an account
+  switch, the adoption of a login made in another terminal (only while the
+  session shows a login notice), Cloud gateway and desktop-launcher sign-ins, a
+  change of the `slackTagConnected` attribute, and the Remote Control
+  eligibility check when the process holds no payload. The refresh loop itself
+  calls it when the auth headers fail, when the bearer changed, or when a client
+  built without auth now gets an `Authorization` header; those checks run only
+  at a periodic refresh.
+- `resetGrowthBook()` followed by `initializeGrowthBook()`: at the trust step,
+  after the trust prompts of the agents view and of the Remote Control bridge,
+  and when a prepared spare process takes over a session.
+- `refreshGrowthBookFeatures()`: the organization-config check at sign-in,
+  remote and Cowork session features, the artifact comment acknowledgement, and
+  the bridge's minimum-version check.
+- After the bootstrap request, the client refetches when the `atisPin` attribute
+  changed and `tengu_serene_teacup` (default true) holds.
+
+A change to `~/.claude/.credentials.json` (such as cc-token's token switch)
+reloads the OAuth token cache and emits a credentials-changed event, but its
+listeners do not refresh GrowthBook unless the session shows a login notice; the
+client keeps its old bearer until the next periodic refresh. A hooks module's
+`$.env.set` writes `process.env` and reconfigures the proxy agents; it does not
+refresh GrowthBook either. So the shortest delay between a served change and its
+effect in a running process is the refresh interval, at least 4.5 minutes with a
+served `tengu_gb_refresh_interval_minutes` of `5`.
+
+A processed payload emits the refresh event (`onGrowthBookRefresh`). The
+interactive session rebuilds its command list on it, and other listeners recheck
+their flags (sandbox write rules, the plugin hooks modules switch, brief mode
+and others).
+
+### Cache writes
+
+After processing a payload the client writes to the global config, through
+`syncRemoteEvalToDisk`:
+
+- `cachedFeatureFlags`: an object of plain values, `{"name": value}`, for every
+  entry in the processed payload (a `null` value included) except the 81 names
+  that are never read from disk. Entries skipped while processing (non-objects,
+  entries without a value) are not written, and neither are the entries' other
+  fields (`source`, `rules`, experiment details);
+- `cachedExperimentData` (`{"name": {"experimentId", "variationId", "value"}}`
+  for experiment entries, again without the 81 names) and
+  `cachedExperimentFeatures` (their sorted names);
+- `cachedFeatureFlagsAt`, and also `cachedGrowthBookFeatures` (the same object
+  as `cachedFeatureFlags`) and `cachedGrowthBookFeaturesAt` when the file
+  already has one of those two keys or has no `cachedFeatureFlagsAt`.
+
+Each key is replaced as a whole, so a hand edit of `cachedGrowthBookFeatures` is
+lost. The keys are global: the write is not partitioned by account or
+credential. The attribute `sdkCachePartition` (`"no-credential"`,
+`served-to-bearer:<uuid>`) only goes into the request and the SDK's in-memory
+cache key, and `ownSavedFlags` stays in memory. A client built without auth
+writes its unauthenticated payload over the account's values, unless an earlier
+client in the same process had auth; the one-off client of
+`fetchFeatureValueServedToBearer` does not write (`saveGlobalConfig:()=>{}`).
+
+The write is skipped when the client was built before trust, when it lost its
+auth during the session, while the Slack tag is connected, in a diskless launch
+and in a remote session's `claude mcp serve --transport http` tool server. In
+non-interactive runs and remote sessions it is also skipped when the values did
+not change; an interactive session rewrites the file after every processed
+refresh.
+
+So the disk cache is how served values reach the start of the next process.
+Every read made before the first payload is processed takes the disk value: the
+first fetch starts during startup, from the minimum-version check, and its
+payload arrives a fraction of a second later, while some startup decisions are
+made earlier or are kept. The interactive session builds its built-in tool list
+with a function that remembers its last result and recomputes it only when one
+of its inputs changes (the permission context, the agent definitions, brief
+mode, the main-loop model and a few others); a refresh event does not change
+those inputs. A tool's `isEnabled` check, such as `PushNotification`'s ordinary
+read of `tengu_kairos_push_notifications`, therefore keeps the value it read
+when the list was built until one of those inputs changes or the process
+restarts. Reads through `getFeatureValue_SESSION_PINNED` made before the first
+payload keep the disk value for the whole session. Which other flags are first
+read before the first payload depends on the order of startup work and cannot be
+listed from the code alone.
+
+A running process rereads `~/.claude.json` when another process writes it: the
+config cache watches the file (polling every 1000 ms, or file events with a 200
+ms settle time and a 60 s safety poll) and installs the newer content. Flag
+reads use it only while the process holds no payload.
+
+### What else the telemetry level controls (2.1.323)
+
+GrowthBook fetches only at the telemetry level `default`, and that level also
+turns on Claude Code's own telemetry. A first-party session without
+`DISABLE_TELEMETRY`, `DO_NOT_TRACK` and
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` sends or runs the following;
+`ANTHROPIC_BASE_URL` does not change any of these hosts, and the provider of a
+proxied session stays `firstParty`:
+
+- First-party events to `https://api.anthropic.com/api/event_logging/v2/batch`,
+  with `x-service-name: claude-code`. `tengu_1p_event_batch_config` sets the
+  batch size and delay and can change `baseUrl` and `path`. The OAuth credential
+  is attached only for that host and only from a claude.ai login, so a proxied
+  session sends none ("credential withheld: this telemetry endpoint is not the
+  host it belongs to"). Failed batches are kept in
+  `~/.claude/telemetry/1p_failed_events.<session>.<run>.json` and retried when
+  the session starts again.
+- A second sender of event rows for built-in plugins, to the same endpoint; it
+  needs a first-party credential ("this session has no first-party credential to
+  authorize"), so proxied sessions do not send.
+- Datadog logs to `https://http-intake.logs.us5.datadoghq.com/api/v2/logs`, for
+  an allowlist of event names, while `tengu_log_datadog_events` is true. The
+  token is built into the binary. Proxied sessions send too.
+- Datadog error reports to
+  `https://browser-intake-us5-datadoghq.com/api/v2/logs` while
+  `tengu_orford_ness` is true, unless `DISABLE_ERROR_REPORTING` is set, the base
+  URL is not first party, or the auth source is `ANTHROPIC_AUTH_TOKEN`
+  (`blocked_auth_token_env`) or `apiKeyHelper`. A report includes up to 50
+  boolean flag values whose payload `source` was not `defaultValue` or
+  `unknownFeature`.
+- A metrics reader for `/api/claude_code/metrics`, which first asks
+  `/api/claude_code/organizations/metrics_enabled`. It is built only for
+  sessions that are not claude.ai OAuth (or for team and enterprise plans), and
+  a proxied session sends nothing because no credential passes ("Auth error: no
+  credential usable for the metrics opt-out check").
+- Startup analytics that run `gh auth token`, `rg --files` and `git log`, the
+  GitHub repository visibility probe of auto mode, a voice `/api/hello` probe
+  after a transcription failure, and feedback surveys.
+
+`tengu_frond_boric` is an object read with the ordinary reader, default `{}`.
+`firstParty: true` stops first-party events and exposure records, and `datadog:
+true` stops Datadog logs; neither stops the built-in plugins' event rows,
+Datadog error reports or the metrics reader. A `sample_rate` of 0 for an event
+name in `tengu_event_sampling_config` drops that event from both event sinks.
+These flags are not among the 81 names, so their disk values apply until a
+process holds a payload; after that, a payload that lacks them makes them read
+their defaults, so a value kept on disk no longer stops anything.
+
+The event logger, Datadog and the metrics reader are set up once at startup,
+after the settings environment has been applied, so a level change needs a new
+process. Settings `env` values are applied with `Object.assign(process.env,
+...)`: removing `DISABLE_TELEMETRY` from `~/.claude/settings.json` does not
+unset it in a running process.
+
+Exposure records exist only for flags whose payload entry has `source:
+"experiment"`: the client logs `growthbook_experiment` events with the
+experiment and variation IDs, user attributes and the flag name, once per flag
+and client, and drops them while the first-party sink is off or
+`tengu_frond_boric.firstParty` is true. They do not include the flag's value or
+source, and ordinary flag reads are not recorded.
+
+### Proxied sessions: base URL set or unset (2.1.323)
+
+A cc-token proxy session sets `ANTHROPIC_BASE_URL` to the proxy
+(`http://127.0.0.1:8317`) and `ANTHROPIC_AUTH_TOKEN` to the proxy's client
+token. If `ANTHROPIC_BASE_URL` is left unset instead and an intercepting
+`HTTPS_PROXY` hands the requests to CLIProxyAPI, the provider is `firstParty` in
+both cases and the claude.ai OAuth login is unused in both (the
+`ANTHROPIC_AUTH_TOKEN` rule above), but every check that asks for a first-party
+base URL (`ANTHROPIC_BASE_URL` unset or `api.anthropic.com`, or
+`_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL`) changes its answer. From code
+reading, the changes that involve flags or GrowthBook:
+
+- GrowthBook sends `Authorization: Bearer <ANTHROPIC_AUTH_TOKEN>` and fetches at
+  startup, where the proxy session fetches without auth hours later; the
+  `apiBaseUrlHost` attribute disappears.
+- Message threads: the request builder adds `thread:{type:create}` and the beta
+  `message-threads-2026-08-12` when `CLAUDE_CODE_TETHER_LIVE` is true, or, with
+  that variable unset, when the base URL is first party and
+  `tengu_curious_tower` (default false) is true. Organizations with zero data
+  retention are excluded while `tengu_twinkly_sunrise` holds, and a 400 that
+  names the beta turns it off for the session ("[tether] server rejected the
+  message-threads beta header"). `CLAUDE_CODE_TETHER_LIVE=0` turns it off.
+- Side queries that use the small fast model, such as session titles
+  (`generate_session_title`), use the session's main-loop model when the base
+  URL is not first party, and the `haiku` alias (`claude-haiku-5-5`) when it is.
+  `ANTHROPIC_SMALL_FAST_MODEL` or `ANTHROPIC_DEFAULT_HAIKU_MODEL` decides in
+  both cases.
+- Gateway model discovery (`GET <base URL>/v1/models?limit=1000`, keeping ids
+  that match `claude` or `anthropic`, cached in `gateway-models.json`) runs only
+  with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`, provider `firstParty` and a
+  base URL that is set and not first party. With the base URL unset it logs
+  "[gatewayDiscovery] skipped: ANTHROPIC_BASE_URL is unset".
+- The request headers for a first-party base URL (`x-client-request-id`,
+  `x-claude-code-sandy-plover` and the hint headers that
+  `CLAUDE_CODE_GATEWAY_HINT_HEADERS` controls; without that variable a
+  first-party base URL or `tengu_splendid_sutton` turns them on) and the betas
+  such as `cache-diagnosis-2026-04-07` are sent only with the base URL unset.
+- Thinking written by another model is kept or removed only with a first-party
+  base URL; then `CLAUDE_CODE_RUSTLING_PIXEL` or `tengu_rustling_pixel` decides.
+  With the proxy base URL it is always removed.
+- The cache renewal of `tengu_sequential_cloud` stays off in both cases.
+
+### Live checks (2.1.323, 2026-11-13)
+
+Checked live with the native 2.1.323 executable and a local TLS-intercepting
+proxy that answered the GrowthBook requests
+(`~/gb-intercept-20261113/tools/gbproxy.py`; logs in
+`~/gb-intercept-20261113/logs`). These results agree with the code reading
+above:
+
+- Transport: the GrowthBook request goes through `HTTPS_PROXY` and trusts
+  `NODE_EXTRA_CA_CERTS`, whether both come from the launch environment or only
+  from the `env` block of `settings.json`. The debug log shows "CA certs:
+  Appended extra certificates from NODE_EXTRA_CA_CERTS", and the CA lists are
+  rebuilt after the settings environment is applied. Under strace every TCP
+  connection went to the proxy, without DNS lookups, and nothing tried a direct
+  connection when the proxy port was closed.
+- Timing: in a direct session the first request left 0.13 to 0.27 s after
+  launch, and the cache write followed about 0.57 s after launch. After
+  `/restart` the relaunched process sent its first request 0.65 s after the
+  command.
+- Request: only `POST /api/eval/sdk-zAZezfDKGoZuXXKe` (the authenticated
+  endpoint is not tried while `tengu_gb_eval_authed_enable` is absent), with the
+  OAuth bearer, `anthropic-beta: oauth-2025-04-20` and `User-Agent:
+  claude-code/2.1.323`. The body had `attributes` (14 keys, no email address),
+  `forcedFeatures: []`, `forcedVariations: {}` and `url: ""`.
+- Response from the server for Juraj's account: about 260 KB, with `features` as
+  its only top-level key and 1,352 entries, each with `value`, `on`, `off`,
+  `source`, `experiment`, `experimentResult` and `ruleId`. Sources: 952
+  `defaultValue`, 384 `force`, 16 `experiment`. Served values changed between
+  fetches (`tengu_quiet_badger` flipped and flipped back within a minute).
+- Disk: `cachedGrowthBookFeatures` and `cachedFeatureFlags` held 1,292 entries
+  each; the 60 served names left out all belong to the 81 names that are never
+  read from disk. The disk reader prefers `cachedGrowthBookFeatures`.
+- Startup: the tool list came from the disk cache. A served change of
+  `tengu_kairos_push_notifications` reached `PushNotification` only after
+  `/restart`, while commands changed in the running session (`/restart`, `/vim`,
+  and `/output-style` through `tengu_maple_sundial`).
+- Refresh: a served `tengu_gb_refresh_interval_minutes` of `null`, which is what
+  the server serves, put the client back on 360 minutes. A changed set of served
+  values applied in the running session without a restart.
+- Failures: after a 503 a second request followed 0.5 s later, and after a
+  connection reset 89 ms later; a request that was never answered was given up
+  after 30 s, without a second request. Each session then had no payload until
+  its periodic refresh. In the 503 run the second request came right after the
+  debug line "[STARTUP] Running showSetupScreens()", so it is the trust step's
+  `resetGrowthBook()` and `initializeGrowthBook()`, not a retry. The SDK shares
+  a request that is still in flight with a new client for the same attributes,
+  which is why the unanswered request was not repeated. The 30 s are the abort
+  signal of Claude Code's fetch wrapper.
+- cc-token proxy session (`ANTHROPIC_BASE_URL` at the proxy,
+  `ANTHROPIC_AUTH_TOKEN`): no request at startup. The first request was the
+  first periodic refresh, without credentials, with `sdkCachePartition:
+  "no-credential"` and `apiBaseUrlHost` in the attributes. The server's answer
+  to it differed from the authenticated one in 119 values, `tengu_fancy_wand`
+  false among them, and the session wrote it to the disk cache.
+- `ANTHROPIC_API_KEY` in place of `ANTHROPIC_AUTH_TOKEN` with the proxy base
+  URL: a request at startup, without credential headers. An interactive session
+  asks once in a "Detected a custom API key" dialog (default No); the answer is
+  stored in `customApiKeyResponses` and kept across `/restart`. CLIProxyAPI
+  accepts `x-api-key`.
+- `ANTHROPIC_BASE_URL` unset with `ANTHROPIC_AUTH_TOKEN` (requests reach
+  CLIProxyAPI through the intercepting proxy): Claude Code sent
+  `thread:{type:create}` with the `message-threads-2026-08-12` beta once per
+  process, six headers it sends only to a first-party base URL, a `diagnostics`
+  body field, the `SendFeedback` tool, and title requests to `claude-haiku-5-5`.
+- With telemetry on, one run ran `gh auth token` 34 times and `gh issue list` 13
+  times.
+- The `/restart` relaunch keeps the PID and runs with `--resume <id>
+  --permission-mode auto`; `--debug-file` moves into
+  `CLAUDE_CODE_RELAUNCH_RESUME_HINT_FLAGS`.
 
 ### What the server served on 2026-10-31 (2.1.314)
 
@@ -327,12 +835,15 @@ each flag that was traced.
 | flag | default | what it does |
 |---|---|---|
 | `tengu_harbor_kite` | false | Controls cross-session messaging. `YE()` returns `nt("tengu_harbor_kite",false) or CLAUDE_CODE_HARBOR_KITE`, and every messaging entry point checks `YE()`: the `ListAgents` and `SendMessage` tools' `isEnabled`, the uds/bridge send paths, and the socket startup at boot. This one flag turns the whole feature on; `CLAUDE_CODE_HARBOR_KITE=1` forces it on. In 2.1.296 the check is `xi()`: `Qh().messagingBeyondOwnAgentsDisabled` turns messaging off first, then a set `CLAUDE_CODE_HARBOR_KITE` decides on its own, then on Windows `tengu_harbor_kite_win` (default true) must hold, and last `k("tengu_harbor_kite", true)` decides, so the default is true. |
-| `tengu_rosy_wren` | false | Turns on `TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate`, which are otherwise absent on Opus 4.8+, Sonnet 5+, Fable 5+ and Mythos 5+. `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` forces it on. Details below. |
-| `tengu_fancy_wand` | false | Controls native `/restart` and its `/update` alias. In 2.1.296 it requires a fetched true value; the offline cache alone cannot enable the command. Teammates and background sessions are excluded. Details below. |
-| `tengu_fancy_wand_copy` | `{}` | Replaces the update notice's restart text when `offer` is a nonempty string. It does not enable `/restart`. |
-| `tengu_gb_eval_authed_enable` | false | Tries `/api/eval-authed/<clientKey>` before the ordinary `/api/eval/<clientKey>` endpoint. A failed authenticated request falls back to the ordinary endpoint. |
-| `tengu_gb_refresh_interval_minutes` | `null`, meaning 360 minutes | Sets the nominal periodic feature-refresh interval. A positive numeric value is clamped to 5 through 360 minutes before jitter and a final 360-minute cap. |
-| `tengu_frond_boric` | `{}` | Boolean fields `firstParty` and `datadog` stop those event pipelines. They do not disable the separate first-party metrics exporter. See the feature-fetching section above. |
+| `tengu_rosy_wren` | false | 2.1.323 does not contain this name. Turns on `TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate`, which are otherwise absent on Opus 4.8+, Sonnet 5+, Fable 5+ and Mythos 5+. `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` forces it on. Details below. |
+| `tengu_fancy_wand` | false | Controls native `/restart` and its `/update` alias. In 2.1.323 only a `true` in a payload that the running process fetched itself enables the command; a disk-cache value, an environment variable and `CLAUDE_INTERNAL_FC_OVERRIDES` do not. Teammates and background sessions are excluded. Details below. |
+| `tengu_fancy_wand_copy` | `{}` | Replaces the update notice's restart text when `offer` is a non-empty string. It does not enable `/restart`. 2.1.323: read with the ordinary reader, so a disk value works, but the notice offers restarting only while the restart conditions hold and the fetched `tengu_fancy_wand` is true. |
+| `tengu_gb_eval_authed_enable` | false | Tries `/api/eval-authed/<clientKey>` before the ordinary `/api/eval/<clientKey>` endpoint. A failed authenticated request falls back to the ordinary endpoint. 2.1.323: read at each request from the payload or the disk cache; the authenticated request resolves its auth headers again, after the OAuth refresh check, when the workspace is trusted. |
+| `tengu_gb_refresh_interval_minutes` | `null`, meaning exactly 360 minutes | 2.1.323: the wait of the periodic feature refresh. A positive number, or a string that `Number()` turns into one, is clamped to 5 through 360 minutes, multiplied by a random factor from 0.9 to 1.1 and capped at 360, so `5` gives 4.5 to 5.5 minutes; any other value gives 324 to 360. Read before each wait, from the payload or, while the process holds none, from the disk cache. While it is set, a refresh that did not complete a fetch is retried once after 0 to 5 seconds. `CLAUDE_CODE_FEATURE_FLAGS_REFRESH_INTERVAL_MS` is not read. |
+| `tengu-off-switch` | `{"activated":false}` | 2.1.323: read with `getDynamicConfig_BLOCKS_ON_INIT`, so only a fetched value counts and the read waits for the first fetch. When `activated` is true, a request to an Opus, Fable or Mythos model in a session that does not use the claude.ai OAuth login (an API key, or `ANTHROPIC_AUTH_TOKEN`) fails with "Opus is experiencing high load, please use /model to switch to Sonnet" (or the Fable text) and logs `tengu_off_switch_query`. Juraj's cache held `{"activated": false}` on 2026-11-13. |
+| `tengu_log_datadog_events` | false | 2.1.323: while true, an allowlist of events is also sent to `https://http-intake.logs.us5.datadoghq.com/api/v2/logs`, unless `tengu_frond_boric.datadog` is true. Applies only at the telemetry level `default` and with provider `firstParty`, so proxied sessions send too. Juraj's cache held `true` on 2026-11-13. |
+| `tengu_orford_ness` | false | 2.1.323: while true, errors are reported to `https://browser-intake-us5-datadoghq.com/api/v2/logs`, unless `DISABLE_ERROR_REPORTING` is set, the telemetry level is not `default`, the base URL is not first party, the auth source is `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper`, or the policy `allow_error_reporting` refuses. Juraj's cache held `true` on 2026-11-13. |
+| `tengu_frond_boric` | `{}` | 2.1.323: read with the ordinary reader, so a disk value counts until the process holds a payload. `firstParty: true` stops first-party events and GrowthBook exposure records; `datadog: true` stops Datadog logs. Neither stops the built-in plugins' event rows, Datadog error reports or the metrics reader. See [What else the telemetry level controls](#what-else-the-telemetry-level-controls-21323). Juraj's cache held `{}` on 2026-11-13. |
 | `tengu_fleetview_peers` | false | Adds other live sessions as rows in the agent-view UI (read behind `YE() && nt("tengu_fleetview_peers",false)`). Cosmetic to the fleet view; messaging works without it. Turn on only if the peer list in agent-view is wanted. |
 | `tengu_harbor_kite_mode_emit` | false | Telemetry only: emits the session's messaging mode as an event (`Hoi()`). |
 | `tengu_harbor_kite_limits` | `{}`, meaning built-in defaults | Rate-limit config for peer messaging (bucketCapacity, refillPerSecond, dedupWindowMs, maxSelfHops, maxChainLength, maxTrackedSenders, maxQueuedPeerMessages). The validator falls back to built-in defaults per field, so an absent or empty entry gives the defaults. Set it only to tighten a specific limit. |
@@ -346,7 +857,7 @@ each flag that was traced.
 | `tengu_paper_halyard` | false | 2.1.296: when true, `YZn()` and `$3r()` leave Project and Local CLAUDE.md files out of the context. Read site only, not tested. |
 | `tengu_plugin_hooks_modules` | true | 2.1.304: decides whether the hooks modules of plugins the person adds load: marketplace plugins, `--plugin-dir` and `CLAUDE_CODE_PLUGIN_DIRS` folders, and `~/.claude/skills/<name>` folders that hold `.claude-plugin/plugin.json`. Built-in plugins' modules load either way. The loader (`chunk-v7aynt7y.js`) tests `D_()`, which is `!Z() && !Sl() && gxr()`. `gxr()` reads `k("tengu_plugin_hooks_modules", true)` and returns true in place of a served false while `sL()` or `w()` holds (neither traced). `Sl()` is true inside a tool server's daemon; `Z()` returns `Lg()`, not traced. When the value changes in a running session the loader loads or unloads those modules and logs `installed plugins' hooks modules load` (or `unload`) `: the rollout flag (tengu_plugin_hooks_modules) reads on` (or `off`) `in a running session`. Juraj's cache held true on 2026-10-20; that day a `--plugin-dir` plugin's module loaded as `tier user` and its `prompt.compose` hook ran in a `claude -p` request. |
 | `tengu_sunny_locket` | `null`, meaning mode `off` | 2.1.304, idle compaction (added in 2.1.299). `m5t()` in `chunk-rncrmfyt.js` reads `k("tengu_sunny_locket", null)` and takes three fields: `mode` (`log`, `compact` or `compact_on_return`; any other value is `off`), `minTokens` (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` when set, else the field; at least 100000, default 200000) and `fireAtFraction` (clamped to 0.5 through 0.95, default 0.9). The variable sets only `minTokens`, so it cannot turn the feature on. The timer (class `y5t`, armed by `dUn()` each time the main thread's last-turn parameters are saved) runs only where `EK()` holds (an interactive session, or a non-interactive one whose entrypoint is in a set that was not traced; never a `bg`, `daemon` or `daemon-worker` session, nor one where `ab()`, not traced, returns a value) and only after a main-thread request that asked for 1-hour cache (`vY()` is 3600000). It fires at the last activity (the latest main request or the engine's own cache touch) plus `fireAtFraction` of the time from then until the cache expires, about 54 minutes. `m5o()` then does nothing, and logs the reason, when auto-compact is off (`autoCompactEnabled` false, `DISABLE_COMPACT`, `DISABLE_AUTO_COMPACT`), when the setting `idleCompaction` is false, when the saved last-turn parameters are no longer usable (`prefix_changed`), when the TTL is no longer 1 hour, when the timer fired more than 60 s late or the cache is no longer warm, when the context is below `minTokens`, when a newer main request went out, or when the rate-limit status is not `allowed`. Mode `compact` compacts the conversation; `compact_on_return` writes a summary while the session is idle and uses it when the person returns, and also needs `precomputeCompactionEnabled` and `A0()` (not traced); `log` only records `tengu_idle_compact_fired` with the outcome `would_compact`. `LSs()` adds the "Idle compaction" row to `/config` only while the mode is `compact` or `compact_on_return`, together with a second condition (`co`) that was not traced. Juraj's cache held `{"mode":"off"}` on 2026-10-20. With a mode on, a keepalive that wakes a session 59 minutes after its last request (cc-env-overrides) comes after this compaction. 2.1.314 does not contain this name, so its one-hour kind of idle compaction is gone; the 2026-10-31 payload served `{"mode":"compact"}`, which 2.1.314 ignores. |
-| `tengu_sequential_cloud` | false | 2.1.304, unchanged from 2.1.296: the settings of Claude Code's own renewal of the main thread's 1-hour cache. `Y3()` in `chunk-rncrmfyt.js` reads `k("tengu_sequential_cloud", false)`. A value that is not an object, or an object that fails the schema `Nio`, reads as off, so `false` is off. The schema: `enabled` must be `true` (`z.literal(true)`); `touchIntervalSeconds` 10 to 120, default 30; `activityWindowMinutes` 1 to 1440, default 60; `inFlightWindowMinutes` 1 to 1440, optional and new in 2.1.304, used in place of the activity window while a turn or a subagent runs when it is the larger; `resumeTouches`, default false. While the flag is on, a main-loop request whose TTL decision is the 1-hour subscriber default, and for which `RTt()` holds (at the first request of a chain, also outside usage overage and with `KD()`, not traced, false), carries the beta header `anthropic-cache-keepalive`, decided per chain of main requests in `ATt()`. The engine then posts `/v1/messages/cache_touch` every `touchIntervalSeconds` while the latest activity (a main request, prompt input, work starting or ending, waiting for the user starting or ending) lies within the window. `RTt()` has the same ten terms as 2.1.296's `jst()`, among them an unset `ANTHROPIC_UNIX_SOCKET`, `kt()` (not traced; `zbe()` gives 5 minutes when it is false, which matches a subscriber check) and the permission `allow_cache_keepalive`. `~/src/cc-env-overrides/docs/cc-cache.md`, section "Claude Code's TTL and its own renewal", gives the rules as traced in 2.1.294. Juraj's cache held `false` on 2026-10-20, so the renewal is off here. |
+| `tengu_sequential_cloud` | false | 2.1.323: the settings of Claude Code's own renewal of the main thread's 1-hour cache, read with the ordinary reader, so a disk value counts. A value that is not an object, or an object that fails the schema, reads as off. The schema: `enabled` must be `true`; `touchIntervalSeconds` 10 to 120, default 30; `activityWindowMinutes` 1 to 1440, default 60; `inFlightWindowMinutes` 1 to 1440, optional, used in place of the activity window while a turn or a subagent runs; `resumeTouches`, default false. With the flag on, main-loop requests whose TTL decision is the 1-hour subscriber default include the beta header `anthropic-cache-keepalive`, and the engine posts `/v1/messages/cache_touch` every `touchIntervalSeconds` while the latest activity (`main_request`, `user_input`, `work_start`, `work_end`, `awaiting_user_start`, `awaiting_user_end`) lies within the window. The renewal also needs an interactive session, provider `firstParty`, `ANTHROPIC_BASE_URL` unset or with host `api.anthropic.com`, a claude.ai OAuth token in use (a stored login or `CLAUDE_CODE_OAUTH_TOKEN`, and not while `ANTHROPIC_AUTH_TOKEN` is set), `ANTHROPIC_UNIX_SOCKET` and `CCR_SESSION_PROFILE` unset, the telemetry level not `essential-traffic`, the permission `allow_cache_keepalive`, and, at the first request of a chain, neither usage-based billing nor usage overage. So a cc-token proxy session never renews, with or without `ANTHROPIC_BASE_URL`. `~/src/cc-env-overrides/docs/cc-cache.md`, section "Claude Code's TTL and its own renewal", gives the rules as traced in 2.1.294. Juraj's cache held `false` on 2026-11-13, so the renewal is off here. |
 | `tengu_prompt_cache_1h_config` | `{"allowlist": ["repl_main_thread*", "sdk", "auto_mode", "memdir_relevance"]}` | 2.1.304, unchanged from 2.1.296 (`npe()` there): read in the TTL decision `zbe()` in `chunk-rncrmfyt.js`. It applies after the explicit rules (`FORCE_PROMPT_CACHING_5M`, `CLAUDE_CODE_PROMPT_CACHE_TTL` or `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, the settings key `promptCacheTtl` or `subagentPromptCacheTtl`, an agent's frontmatter TTL, of which a 1-hour one is skipped in usage overage, and `ENABLE_PROMPT_CACHING_1H`), and only while `kt()` holds (not traced; read as the subscriber check) and the account is not in usage overage: a request whose query source matches an entry (a trailing `*` matches any source that starts with the rest) gets 1-hour cache, any other 5 minutes. The engine stores the first allowlist it reads in the host's `requestLatches` (`C5o()`, `R5o()`) and uses that one from then on; what resets the store was not traced. Juraj's cache held the allowlist `repl_main_thread*`, `sdk`, `auto_mode`, `rolling_compact`, `memdir_relevance`, `agent_classifier`, `prompt_suggestion`, `away_summary`, `extract_memories` on 2026-10-20. |
 | `tengu_composed_plum` | `null`, meaning `{"mode":"full","refreshSeconds":[30],"maxInputTokens":2000,"writer":{}}` | 2.1.310: the configuration of agent summaries (the "Describe your most recent action" requests) for agents whose timer starts while the session's main-loop model is neither Fable nor Opus, which includes GPT models through a proxy. `Qn()` picks the flag by that family once per agent, when its timer starts (`tu()`, `Bd()`: fable `tengu_starry_wall`, opus `tengu_groovy_ember`, any other `tengu_composed_plum`), and rereads its value at every tick. The schema `Ud`: `mode` `full` or `short` (default `full`); `refreshSeconds`, 1 to 16 integers clamped to 30 to 240, where the wait before an agent's k-th summary is entry min(k, last) (default `[30]`); `maxInputTokens`, clamped to 1000 to 8000 (default 2000), read only in short mode; `writer`, optional `fable` and `opus` strings of 1 to 100 characters, which take effect only in short mode and only when they equal the configured small fast model (`yb()` with `v0e()`). `be()` uses short mode only when the agent's model family is Opus or Fable and the model does not need a usage-credits consent dialog (`vje()`), so for a GPT agent only `refreshSeconds` has an effect. Full mode (`ou()`, querySource `agent_summary`) forks the agent's records as filtered by `Pfo()` and appends the Describe prompt; short mode (`nu()`) sends notes on the agent's last steps without prompt caching. The timer `fi()` wakes every 30 s (`te()`) and sends once the wait has passed since the agent's previous summary request finished and `${messages.length}:${last.uuid}` of `Pfo(messages)` has changed; each content block of a streaming response is its own record, so thinking-only records change that key although the request builder drops them, and the same context goes out again. `ste()` starts the timer when `enableSummarization` is true: always for forks, forked skills, `/fork <directive>` and `/subtask`; for background Agent-tool launches in an interactive session in coordinator mode or while the fork feature `Gdn()` is on, except in-process teammates; for resumed agents when `OSe()`, coordinator mode, a fork or the fork feature holds. `CLAUDE_CODE_AGENT_PROGRESS_SUMMARIES` sets `OSe()` in non-interactive and SDK runs, which turns the timer on and makes `fi()` ignore the flag. `Gdn()` is off in coordinator mode, with `CLAUDE_CODE_FORK_SUBAGENT=false` (also `0`, `no`, `off`) and under `forkSubagentDisabled`, a host capability that only `claude mcp serve` sets; turning it off removes the Agent tool's fork type, while `/fork`, `/subtask` and resumed forks keep the timer. `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` makes launches foreground, where the timer needs `OSe()`. Whatever the flag holds, the timer keeps running. In 2.1.314 this flag and `tengu_groovy_ember` and `tengu_starry_wall` are in the set of names the client never reads from the disk cache (`if(Dr.has(e))return{value:n,source:"fallback"}` in `getFeatureValueWithSource`; 2.1.310 still read them from disk), so a value in `cachedGrowthBookFeatures` does not take effect; only a fetched payload does, and the payload served to Juraj's max account on 2026-10-31 did not include any of the three. In 2.1.310 a process read a cached value when it read the disk cache at all; see [Since 2.1.293 the disk-cache variable must be in the launch environment](#since-21293-the-disk-cache-variable-must-be-in-the-launch-environment). Juraj's cache did not hold a value on 2026-10-26, when 1,129 full-mode summaries of GPT agents read 556.7M cached tokens through CLIProxyAPI (`/tmp/cachebust-20261026/report.md`, section 4). 2.1.316 does not read this flag: its name occurs only in the never-from-disk set, and `tengu_groovy_ember` is the one agent-summary flag left. |
 | `tengu_groovy_ember` | `null`; in 2.1.316 that means `{"mode":"full"}` | 2.1.310: the agent-summary configuration of `tengu_composed_plum`, for agents whose timer starts while the session's main-loop model is Opus. 2.1.316: the one agent-summary flag left, read for every agent's timer whatever the model family, except under an SDK host that turned agent progress summaries on (`mke()`, the launch option `sdkAgentProgressSummariesEnabled`), where full mode applies. The schema keeps only `mode`, `full` or `short` (default `full`); `refreshSeconds`, `maxInputTokens` and `writer` are gone. The timer `Di()` rereads the flag at each tick and schedules the next tick `waitsMs[0]` after the current one ends, default 30 s (`hu=30000`); its only caller passes no `waitsMs`, so no setting changes the 30 s. Short mode needs a writer model from `bss()`, which returns none when `ANTHROPIC_SMALL_FAST_MODEL` or `ANTHROPIC_DEFAULT_HAIKU_MODEL` is set or the provider is not `firstParty` (its other terms were not traced). The writer gets notes on the agent's last 60 messages in a request without prompt caching, at low effort (`Ru()`), and after a failed short-mode call the timer stays in full mode. The notes' size is fixed in the code, not by the flag: `wi()` gets `maxTokens` = `Mu` (2000) minus `vu` (500) minus the size of the label lines, and `Ru()` caps the reply at `wu` (2108) output tokens. The timer's `Re()` takes the writer from `bss()` alone, and returns none under an SDK host that turned summaries on. Full mode's `xu()` sends the agent's records through `wP()` with `cacheSafeParams` and `skipCacheWrite:!0`. This moves the message cache marker back from the Describe message; it does not disable cache creation at the earlier marker. The latest user message can therefore be uncached input even when the agent's own request already cached it. Claude reports uncached input, cache reads and cache creation separately, whereas Codex includes cache reads in its total input count. See [Agent-summary token usage](#agent-summary-token-usage-21316). When the timer starts in 2.1.316 (the `enableSummarization` argument of `yoe()`): `mke()` reads the SDK launch option `sdkAgentProgressSummariesEnabled`. In startup function `Ln({interactivity:n})`, `S` is true when `n.kind` is `non-interactive` or `Zut(process.argv.slice(2))` is true. `Zut()` detects `-p`/`--print`, `--init-only`, an argument starting with `--sdk-url`, or stdout not being a TTY; its argument scanner stops at `--` and skips option values. When `S` and the parsed boolean `CLAUDE_CODE_AGENT_PROGRESS_SUMMARIES` are both true, `PLn(true)` sets that SDK option. This depends on non-interactive startup detection, not the client-type name: a print run or a run with redirected stdout can enable it without an SDK entrypoint, while an interactive TTY run does not enable it merely by setting the variable or an SDK entrypoint. This startup check only sets the option to true; setting the variable to false does not turn off the separate fork and background-agent summary conditions below. `_e()` is true when the session is not interactive; `tfe()` is the fork feature, which `ran()` turns off in coordinator mode, under `forkSubagentDisabled`, with `CLAUDE_CODE_FORK_SUBAGENT=false`, and in a non-interactive run when `tengu_federated_ullman` is true and the variable is not true. A background Agent-tool launch (`Xo()`, invocationKind `spawn`) passes `mke()||(coordinator mode||rn)&&!_e()`, where `rn` is the fork feature without a teammate context (in an interactive session `NSt()` is then true, since `CI()` needs a non-interactive run); a foreground launch passes `mke()` alone, so it gets summaries only under the SDK option; a resumed agent (`Wr()`, invocationKind `resume`) passes `mke()||(coordinator mode||the agent is a fork||tfe())&&!_e()`; forked skills (`Fzn()`) and `/fork` and `/subtask` (`Sin()`) pass true; the digest observer passes false. So in an interactive session with the fork feature on, which is its default, every background agent, resumed agent, fork and subtask runs the timer. Hooks do not see summary requests, since they are not tool calls. Juraj's CLIProxyAPI answers 2.1.305 to 2.1.316 full-mode summaries locally since 2026-11-01 with its claude-agent-summary plugin (`examples/plugin/claude-agent-summary` in ~/src/cliproxyapi). 2.1.310's limit of short mode to Opus and Fable agents is gone. Full mode (`xu()`) forks the agent's records as filtered by `Bxo()`, the same filter as 2.1.310's `Pfo()`, and appends the Describe prompt; its text is the same in 2.1.310, 2.1.314 and 2.1.316. The flag is in the never-from-disk set since 2.1.314, and the 2026-10-31 payload did not include it, so 2.1.316 defaults to full mode. An enabled timer schedules a tick 30 s after the previous one ends; unchanged activity and in-flight request holds can skip or defer a summary request. |
@@ -370,13 +881,27 @@ each flag that was traced.
 | `tengu_polished_dewdrop` | `""` | 2.1.316: the `block_binding.prefix_mismatch_behavior` value that Claude Code puts in the `thinking` parameter when it sends the thinking-binding-controls beta. `gcn()` returns nothing unless `us()` holds (see `tengu_rustling_pixel`); then `CLAUDE_CODE_POLISHED_DEWDROP`, then the cached client data, then the flag. `drop` sends `drop_block`, `block` sends `error`, and any other value sends no `block_binding`. Blocks the server reports as dropped are recorded as `thinking_drop` attachments (`Fcn()`, telemetry `tengu_thinking_drop`). Juraj's cache held `"off"` on 2026-11-03, so no `block_binding` is sent. |
 | `tengu_thinking_block_resumption` | false | 2.1.316: `S8s()` lets Claude Code resume a response that ended inside a thinking block only when this flag is true, `dQe()` holds for the model, the response is marked resumable, and the context has room for 2048 more tokens. Only this check was read; what the resumed request sends was not traced. Juraj's cache held false on 2026-11-03. |
 
-Reading a flag from a mod: 2.1.304 has a `flag.value` operation
-(`$.flag.value(name, fallback)` in the engine's interface builder), but the
-table of core nouns that `e$r()` in `chunk-0q47gehe.js` builds leaves `flag`
-out (`xE()` is false for it), and the plugin API's types (`claude-code.d.ts`)
-do not declare `$.flag`. Whether a mod's call is refused was not tested.
-cc-env-overrides reads `cachedGrowthBookFeatures` from `~/.claude.json`
-instead (`remoteFeatures()` in its `overrides.js`).
+Reading a flag from a mod (2.1.323): the engine's interface builder has a
+`flag.value(name, fallback)` operation, but the table of core nouns leaves
+`flag` out (its check always returns false in the public build), the plugin API
+types (`index.d.ts`, "Written by Claude Code 2.1.323.") do not declare `$.flag`,
+and the host refuses the call with "reads a feature flag, which this build has
+no table of". If it ran, it would return only the value, not its source.
+`setGrowthBookConfigOverride` does nothing, and no plugin event reports a
+GrowthBook refresh. A plugin can read `cachedGrowthBookFeatures` from
+`~/.claude.json`, as cc-env-overrides does (`remoteFeatures()` in its
+`overrides.js`); that file holds the last saved payload, not a session's values
+or the values kept by `getFeatureValue_SESSION_PINNED`.
+`$.env.set("DISABLE_GROWTHBOOK", "1")` would make every later read in the
+process return its default (read from the code, not tested), but no call sets a
+chosen value. A user plugin's hooks module runs in a worker thread unless
+`CLAUDE_CODE_HOOKS_SAME_THREAD` is true, which only the child of `claude plugin
+test --file` sets; in both modes it runs in a vm context without `process`, and
+`$.env.get` and `$.env.set` read and write the main process's live environment.
+Values that a plugin other than a built-in one writes with `$.env.set` reach
+Claude Code's own requests, the Bash tool and the hooks and MCP servers that do
+not come from the organization, but not tmux teammates, `/restart`, other
+relaunches, or the organization's hooks and MCP servers.
 
 ## Agent-summary token usage (2.1.316)
 
@@ -453,89 +978,65 @@ every Fable request whenever step 5 or step 6 fails: under the cc-token proxy be
 otherwise because of step 6 when the cached reason does not count as enabled, although the new account
 has Fable usage left. Starting a new Claude Code process clears the latch.
 
-## Native restart: `tengu_fancy_wand` (2.1.296)
+## Native restart: `tengu_fancy_wand` (2.1.323)
 
 The flag controls native `/restart` and its `/update` alias. Both names refer to
-one command: its `isEnabled` is `kjt()` and its `isHidden` returns `!kjt()`.
-The command is disabled when the flag is missing or is not boolean `true`.
+one command object (`name:"restart",aliases:["update"]`), whose `isEnabled` is
+one function and whose `isHidden` is that function negated. The function returns
+true only when both of these hold:
 
-The checks in `/tmp/claude-2.1.296.js:12302`, formatted for reading:
+1. The session conditions: standard input and standard output are terminals; the
+   platform is Linux or macOS; the process is a standalone Bun executable whose
+   `process.execPath` lies under the native installation's `claude/versions`
+   directory; the session is not a teammate (the host's `teammateAgentId()` is
+   undefined), not a background (`bg`) session, not a remote workspace and not
+   connected to a remote session; slash commands are not disabled.
+2. The flag condition: an override for `tengu_fancy_wand` (never present in the
+   public build, see step 1 of [How a flag read
+   resolves](#how-a-flag-read-resolves-21323)), or `isGrowthBookEnabled()` and
+   `hasFreshGrowthBookFeatures()` both true and `getAllGrowthBookFeatures()`
+   returning `true` for `tengu_fancy_wand`.
 
-```js
-var b5 = "tengu_fancy_wand";
-function Sjt() { return lct(b5) || (mg() && ya()); }
-function _To() {
-  if (!Sjt()) return false;
-  return lct(b5) ? k(b5, false) === true : C7()[b5] === true;
-}
-function kjt() { return bjt() && _To(); }
-```
+`hasFreshGrowthBookFeatures()` is
+`this.remoteEvalFeatureValues.size>0&&this.clientTakesOnlyFlags===void 0`: the
+process holds a payload that it fetched itself. While it does,
+`getAllGrowthBookFeatures()` returns that payload's values, so only a fetched
+boolean `true` enables the command. A disk-cache value never does, and neither
+does a hand edit of `cachedGrowthBookFeatures`, an environment variable or
+`CLAUDE_INTERNAL_FC_OVERRIDES`. With telemetry disabled the command is
+unavailable.
 
-`mg()` checks whether GrowthBook is enabled. `ya()` calls
-`hasFreshFeatures()`, which requires a nonempty `remoteEvalFeatureValues` map
-populated by a fetched payload. When that map is populated, `C7()` returns its
-flag values as an object.
+The interactive session rebuilds its command list on every refresh event
+(`onGrowthBookRefresh` with its `refilterCommands`), so `/restart` appears in a
+running session as soon as a payload with the flag `true` is processed, and
+disappears while the client is rebuilt after an auth change, because the rebuild
+empties the payload map until the next payload arrives.
 
-### Offline cache does not enable this command
+The update notice uses the same conditions plus `tengu_max_version_config`: it
+offers the text of `tengu_fancy_wand_copy.offer` (a non-empty string) or
+"/restart to apply" only when the process runs from the native installation, is
+not a bridge session, another version is installed, the restart conditions hold,
+the payload value is `true` and the installed version is not above the
+configured maximum; otherwise it shows "Restart to update".
+`tengu_fancy_wand_copy` is an ordinary read, so a disk value works for the text,
+but it does not enable the command.
 
-With telemetry disabled, `mg()` is false. Enabling
-`CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF` permits ordinary flag reads to use
-the disk cache, but it does not satisfy `mg() && ya()`. Setting
-`cachedGrowthBookFeatures.tengu_fancy_wand` to `true` therefore does not enable
-`/restart` in an offline session.
+The command's implementation does not check the flag again when it runs. It
+refuses on its own when the session is not saved to disk, over Remote Control
+("/restart isn't available over Remote Control."), in a background session, when
+the transcript path no longer matches the session, while background work runs,
+and when the session has restrictions that a restart cannot keep; each refusal
+is logged as `tengu_update_refused` with a reason.
 
-### Environment override
-
-The restart checks do not read a dedicated environment variable. `lct()` tests
-for a generic feature override, but the public 2.1.296 build implements
-`getEnvironmentOverrides()` as `return null` and `readConfigOverrides()` as
-`return` without a value. `CLAUDE_INTERNAL_FC_OVERRIDES` therefore does not force
-this flag on. These implementations are at `/tmp/claude-2.1.296.js:2243` and
-were also matched in the installed 2.1.296 executable.
-
-### Local feature-map injection
-
-`processRemoteEvalPayload()` populates `remoteEvalFeatureValues` from a GrowthBook
-client's payload. The internal `answerNextGrowthBookRemoteEvalWith()` function
-registers an answerer for the next fetch; it does not populate the map itself.
-Both `createClient()` and `refreshFeatures()` return before fetching when
-GrowthBook is disabled. These methods are at `/tmp/claude-2.1.296.js:2243`; the
-answerer is exported at `:25921`.
-
-Filling the map directly would make `hasFreshFeatures()` true, but it would not
-change `mg()`. The restart command would still be unavailable with telemetry
-disabled. An isolated test of the extracted client and command functions
-confirmed this after `processRemoteEvalPayload()` accepted a local payload
-containing `tengu_fancy_wand: {value: true}`.
-
-A partial map also changes ordinary flag lookups: once the map is nonempty,
-`getFeatureValueWithSource()` returns the default for a name missing from that
-map instead of consulting its disk-cache value. In the isolated test, inserting
-only `tengu_fancy_wand` made `tengu_amber_sentinel` read its `false` default despite
-its disk-cache value being `true`. The map-writing, disabled-fetch, and lookup
-checks were also matched in the installed 2.1.296 executable.
-
-### Session requirements
-
-`bjt()` requires these conditions independently of the flag:
-
-- standard input and standard output are terminals;
-- the platform is Linux or macOS;
-- the executable is a native installation recognized by `s5()`;
-- `teammateAgentId()` is undefined;
-- the entrypoint is not `bg`;
-- the workspace is not remote and the process does not have an active remote
-  connection;
-- slash commands are not disabled.
-
-A teammate therefore cannot use `/restart` even when the fetched flag is true.
-The command's flag checks and teammate exclusion were also matched in the
-installed 2.1.296 executable.
-
-The separate `tengu_fancy_wand_copy` config, read at
-`/tmp/claude-2.1.296.js:24856` with default `{}`, can replace the update notice's
-restart text through a nonempty string in `offer`. It does not enable the
-command.
+The ways a running process gets a payload, and when, are in [Initialization,
+timing and refresh](#initialization-timing-and-refresh-21323). In a session
+whose GrowthBook client has no auth (the cc-token proxy session with
+`ANTHROPIC_BASE_URL` pointing at the proxy), the client skips the first fetch,
+so `/restart` becomes available only after the first periodic refresh, 360
+minutes after start unless the disk cache holds
+`tengu_gb_refresh_interval_minutes`. In the live check the server's answer to
+that unauthenticated request had `tengu_fancy_wand` false, so with the real
+server the command does not appear in such a session at all.
 
 ## Tools behind default-false flags (2.1.296)
 
@@ -545,7 +1046,7 @@ Each of these tools is absent whenever its flag reads the default.
 |---|---|---|
 | `SendFeedback` | `tengu_juniper_relay` | listed below |
 | `EndConversation` | `tengu_umber_kestrel` | entrypoint and model, listed below |
-| `Monitor` | `tengu_amber_sentinel` | on Windows, Git Bash or PowerShell must be available |
+| `Monitor` | `tengu_amber_sentinel` (2.1.296). 2.1.323 does not contain the name; its `isEnabled` holds on Linux and macOS without a flag | on Windows, Git Bash or PowerShell must be available |
 | `PushNotification` | `tengu_kairos_push_notifications` | none |
 
 `SendFeedback` (`isEnabled` is `zG()`) needs all of these:
@@ -821,6 +1322,8 @@ or using the miss to establish a retention limit.
 
 ## Task tools: `tengu_rosy_wren`
 
+2.1.323 does not contain `tengu_rosy_wren`; this section describes the releases named in it.
+
 Traced in 2.1.234. Both the flag and its env override are new in that build:
 the two strings do not occur in 2.1.232. The flag reader is
 `tt("name", default)` in 2.1.234, the same function this file calls `nt` at
@@ -979,7 +1482,7 @@ To shorten the timer, add the flag to the disk cache as
 `"tengu_splendid_horizon": {"timeoutMs": 15000}`. The other fields can be left
 out, because each one that is missing gets its default. The entry only takes
 effect in processes that read the disk cache (see
-[How a flag read resolves](#how-a-flag-read-resolves-21296)), and like any
+[How a flag read resolves](#how-a-flag-read-resolves-21323)), and like any
 cache edit it is lost when a process with GrowthBook enabled fetches a payload.
 
 Checked live on 2026-10-10 with 2.1.296 in bypass mode. Each session had its
