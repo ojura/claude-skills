@@ -58,8 +58,13 @@ class Menu(unittest.TestCase):
         daemon.subprocess.Popen = FakePopen
         daemon.GLib.child_watch_add = lambda *a: None
         FakePopen.started.clear()
+        self.store = store
+        self.saved_snapshot = tr.snapshot
+        self.scan = receipt(400, ['55555555-5555-4555-8555-555555555555'])
+        tr.snapshot = lambda watch, swarms: self.scan
 
     def tearDown(self):
+        tr.snapshot = self.saved_snapshot
         self.dir.cleanup()
 
     def labels(self, menu):
@@ -102,6 +107,47 @@ class Menu(unittest.TestCase):
         self.indicator.restore_done(0, 0)
         labels = [label for label, _ in self.labels(self.indicator.indicator.get_menu())]
         self.assertIn('Last restore: 1 windows with 3 tabs opened. Open the log.', labels)
+
+    def items(self):
+        return dict(self.labels(self.indicator.indicator.get_menu()))
+
+    def notifications(self):
+        return [argv[2:] for argv in FakePopen.started if argv[0] == 'notify-send']
+
+    def test_save_keeps_a_slot_and_lists_it(self):
+        self.items()['Save a snapshot now'].activate()
+        [(path, slot)] = self.store.saves()
+        self.assertEqual(slot['taken_epoch'], 400)
+        self.assertEqual(self.notifications(), [['Snapshot saved', '1 windows, 2 tabs, 1 Claude sessions, 0 teammates']])
+        items = self.items()
+        self.assertIn('Saved snapshots', items)
+        self.assertIn(f'Saved {slot["saved_at"]}: 1 windows, 2 tabs, 1 Claude sessions, 0 teammates', items)
+        items['Resume lead 0 (55555555)'].activate()
+        argv = FakePopen.started[-1]
+        self.assertEqual(argv[3:7], [str(SCRIPTS / 'restore-receipt.py'), str(path), '--session',
+                                     '55555555-5555-4555-8555-555555555555'])
+
+    def test_delete_removes_the_slot_from_the_menu(self):
+        self.items()['Save a snapshot now'].activate()
+        self.items()['Delete this snapshot'].activate()
+        self.assertEqual(self.store.saves(), [])
+        self.assertNotIn('Saved snapshots', self.items())
+
+    def test_save_falls_back_to_the_newest_receipt(self):
+        self.scan = None
+        self.items()['Save a snapshot now'].activate()
+        [(_, slot)] = self.store.saves()
+        self.assertEqual(slot['taken_epoch'], 300)
+        [[title, body]] = self.notifications()
+        self.assertEqual(title, 'Snapshot saved')
+        self.assertIn(f'this is the receipt taken {tr.local_time(300)[11:]}', body)
+
+    def test_save_with_nothing_open_saves_nothing(self):
+        self.scan = receipt(400, [])
+        self.scan['windows'] = []
+        self.items()['Save a snapshot now'].activate()
+        self.assertEqual(self.store.saves(), [])
+        self.assertEqual(self.notifications(), [['Snapshot not saved', 'No terminal tab or tmux teammate is open.']])
 
 
 if __name__ == '__main__':

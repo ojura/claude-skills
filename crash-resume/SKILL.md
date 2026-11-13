@@ -52,6 +52,13 @@ from before it. The top-bar icon's menu shows when the current receipt was taken
 the newest archived receipt: everything, one window, or one session. Older ones are in a
 submenu.
 
+"Save a snapshot now" in the menu scans the terminals and keeps the result in
+`receipts/saves/` as a save slot, and a notification says what it holds. Save slots are
+not rotated: each stays until it is deleted from its entry in the "Saved snapshots"
+submenu, which offers the same resume items as an archived receipt. A restore from a slot
+leaves the sessions that still run alone, as every restore does, but opens the slot's
+shell tabs and other tabs again.
+
 How it ties tabs to windows and processes: gnome-terminal-server puts
 `GNOME_TERMINAL_SCREEN=/org/gnome/Terminal/screen/<uuid>` into the environment of the
 process it starts in each tab, so every process in a tab belongs to its tab exactly. The
@@ -73,7 +80,9 @@ To restore from the receipt:
    "the terminal server ended", "the daemon started and its terminal server no longer
    ran", or that every tab or every Claude Code session ended while the server ran. When
    the daemon was not running before the crash (its journal shows when it ran), the
-   receipt is older than the crash; go to step 1 below.
+   receipt is older than the crash; go to step 1 below. It also takes a save slot from
+   `receipts/saves/`, which has `saved_at`, the time it was saved, instead of the
+   archive fields.
 2. `~/.claude/skills/crash-resume/scripts/restore-receipt.py <receipt> --dry-run` prints the
    tabs it would open and the agent-resume commands it would run. Agree with the user on
    what comes back, as in step 1.4 below.

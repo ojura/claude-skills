@@ -16,6 +16,10 @@ reboot, a logout and new login, or a GNOME Shell crash), the receipt moves to
 receipts/archive/ before anything is written over it, and the indicator's menu offers to
 resume it: everything, a window, or one Claude Code session. restore-receipt.py does the restore.
 
+"Save a snapshot now" in the menu scans the terminals and keeps the result in
+receipts/saves/ as a save slot, which stays until the user deletes it from the menu. The
+"Saved snapshots" submenu offers each slot's resume items as for an archived receipt.
+
 A scan that finds tabs, sessions or swarm panes gone is written only when the next scan
 finds the same terminal server still running: a crash in progress takes tabs away before
 the server ends, and waiting one scan keeps the receipt from before it. The daemon stops
@@ -117,6 +121,17 @@ class Recorder:
         for callback in self.changed:
             callback()
 
+    def save_now(self):
+        """Save what is open now as a save slot. Return (path, receipt, fresh), where fresh
+        is False when the scan did not read consistently and the newest receipt, at most one
+        scan old, was saved instead; return None when no tab or teammate is open."""
+        receipt, fresh = tr.snapshot(self.watch, self.swarms), True
+        if receipt is None:
+            receipt, fresh = self.last, False
+        if not tr.has_work(receipt):
+            return None
+        return self.store.save(receipt), receipt, fresh
+
 
 class Indicator:
     """The top-bar icon and its menu, through the AppIndicator extension."""
@@ -135,7 +150,7 @@ class Indicator:
         self.indicator.set_title('Crash resume')
         self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
         self.header = None
-        self.archive_count = None
+        self.counts = None  # (archived receipts, save slots) in the menu
         recorder.changed.append(self.refresh)
         self.build()
 
@@ -158,20 +173,55 @@ class Indicator:
             text += ' (window grouping not determinable yet)'
         return text
 
+    def counts_now(self):
+        store = self.recorder.store
+        return len(list(store.archive_dir.glob('*.json'))), len(list(store.saves_dir.glob('*.json')))
+
     def refresh(self):
-        archives = len(list(self.recorder.store.archive_dir.glob('*.json')))
-        if archives != self.archive_count:
+        if self.counts_now() != self.counts:
             self.build()
         elif self.header is not None:
             self.header.set_label(self.header_text())
 
+    @staticmethod
+    def counts_text(receipt):
+        s = tr.summary(receipt)
+        return f'{s["windows"]} windows, {s["tabs"]} tabs, {s["claude"]} Claude sessions, {s["teammates"]} teammates'
+
+    @staticmethod
+    def notify(title, body):
+        subprocess.Popen(['notify-send', '--app-name=Crash resume', title, body], stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+
+    def save_snapshot(self):
+        try:
+            saved = self.recorder.save_now()
+        except Exception:  # noqa: BLE001 - a failed save is reported, and the daemon keeps running
+            log('saving a snapshot failed:\n' + traceback.format_exc())
+            self.notify('Snapshot not saved', 'Reading the terminals failed; the daemon log has the error.')
+            return
+        if saved is None:
+            self.notify('Snapshot not saved', 'No terminal tab or tmux teammate is open.')
+            return
+        path, receipt, fresh = saved
+        log(f'snapshot saved to {path}')
+        body = self.counts_text(receipt)
+        if not fresh:
+            body += f'\nThe terminals did not answer consistently, so this is the receipt taken {receipt["taken_at"][11:]}.'
+        self.notify('Snapshot saved', body)
+        self.build()
+
+    def delete_snapshot(self, path):
+        self.recorder.store.delete_save(path)
+        log(f'snapshot {path} deleted')
+        self.build()
+
     def receipt_menu(self, menu, path, receipt):
-        """Add the resume items of an archived receipt to menu."""
+        """Add the resume items of a kept receipt or a save slot to menu."""
         Gtk = self.Gtk
         busy = self.restore is not None
-        s = tr.summary(receipt)
-        self.item(menu, f'Resume everything: {s["windows"]} windows, {s["tabs"]} tabs, {s["claude"]} Claude '
-                        f'sessions, {s["teammates"]} teammates', lambda: self.start_restore(path, []), not busy)
+        self.item(menu, f'Resume everything: {self.counts_text(receipt)}', lambda: self.start_restore(path, []),
+                  not busy)
         if receipt.get('terminal', {}).get('grouping') == 'not determinable':
             self.item(menu, 'Window grouping was not determinable: tabs keep their order', sensitive=False)
         for number, window in enumerate(receipt.get('windows', ()), 1):
@@ -195,9 +245,10 @@ class Indicator:
         Gtk = self.Gtk
         menu = Gtk.Menu()
         self.header = self.item(menu, self.header_text(), sensitive=False)
+        self.item(menu, 'Save a snapshot now', self.save_snapshot)
         menu.append(Gtk.SeparatorMenuItem())
-        archives = self.recorder.store.archives()
-        self.archive_count = len(archives)
+        archives, saves = self.recorder.store.archives(), self.recorder.store.saves()
+        self.counts = (len(archives), len(saves))
         if archives:
             path, receipt = archives[0]
             self.item(menu, f'From {receipt["taken_at"]}, kept when {receipt.get("archive_reason")}',
@@ -215,6 +266,20 @@ class Indicator:
                 older.append(entry)
             entry = Gtk.MenuItem(label='Older receipts')
             entry.set_submenu(older)
+            menu.append(entry)
+        if saves:
+            slots = Gtk.Menu()
+            for path, receipt in saves:
+                when = receipt.get('saved_at') or receipt.get('taken_at')  # a receipt copied in by hand
+                entry = Gtk.MenuItem(label=f'Saved {when}: {self.counts_text(receipt)}')
+                sub = Gtk.Menu()
+                self.receipt_menu(sub, path, receipt)
+                sub.append(Gtk.SeparatorMenuItem())
+                self.item(sub, 'Delete this snapshot', lambda p=path: self.delete_snapshot(p))
+                entry.set_submenu(sub)
+                slots.append(entry)
+            entry = Gtk.MenuItem(label='Saved snapshots')
+            entry.set_submenu(slots)
             menu.append(entry)
         menu.append(Gtk.SeparatorMenuItem())
         if self.restore:

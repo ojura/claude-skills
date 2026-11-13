@@ -738,7 +738,9 @@ class ReceiptStore:
     the daemon starts and finds a receipt of a server that no longer runs (after a reboot, a
     new login, or a crash that took the daemon down too), that receipt moves to archive/ as
     a resumable entry before anything is written over it. The newest KEEP archived
-    receipts are kept, which covers weeks at a few crashes a week."""
+    receipts are kept, which covers weeks at a few crashes a week. saves/ holds the
+    snapshots the user saves from the menu, like save slots; they stay until the user
+    deletes them."""
 
     KEEP = 30
 
@@ -746,6 +748,7 @@ class ReceiptStore:
         self.root = Path(root) if root else state_dir() / 'receipts'
         self.current = self.root / 'current.json'
         self.archive_dir = self.root / 'archive'
+        self.saves_dir = self.root / 'saves'
 
     def read(self, path=None):
         try:
@@ -778,3 +781,31 @@ class ReceiptStore:
                 found.append((path, receipt))
         found.sort(key=lambda item: item[1].get('taken_epoch', 0), reverse=True)
         return found
+
+    def save(self, receipt, at=None):
+        """Keep receipt in saves/ as a save slot; return its path."""
+        at = at or time.time()
+        entry = dict(receipt, saved_epoch=at, saved_at=local_time(at))
+        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(at))
+        path, n = self.saves_dir / f'{stamp}-saved.json', 1
+        while path.exists():  # two saves within one second
+            n += 1
+            path = self.saves_dir / f'{stamp}-saved-{n}.json'
+        write_synced(path, entry)
+        return path
+
+    def saves(self):
+        """[(path, receipt)] of the save slots, newest first."""
+        found = []
+        for path in self.saves_dir.glob('*.json'):
+            receipt = self.read(path)
+            if receipt:
+                found.append((path, receipt))
+        found.sort(key=lambda item: item[1].get('saved_epoch', 0), reverse=True)
+        return found
+
+    def delete_save(self, path):
+        path = Path(path)
+        if path.parent != self.saves_dir:
+            raise ValueError(f'{path} is not a save slot')
+        path.unlink(missing_ok=True)

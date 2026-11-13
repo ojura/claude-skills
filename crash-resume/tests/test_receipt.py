@@ -254,6 +254,27 @@ class Store(unittest.TestCase):
         self.assertEqual(len(kept), tr.ReceiptStore.KEEP)
         self.assertEqual(kept[0][1]['taken_epoch'], 100 + tr.ReceiptStore.KEEP + 2)
 
+    def test_save_slots_stay_newest_first(self):
+        first = self.store.save(receipt(1, ['a'], taken=10), at=1000)
+        same_second = self.store.save(receipt(1, ['b'], taken=11), at=1000.5)
+        newest = self.store.save(receipt(1, ['c'], taken=5), at=2000)
+        self.assertNotEqual(first, same_second)
+        for i in range(tr.ReceiptStore.KEEP + 3):
+            self.store.archive(receipt(1, ['a'], taken=100 + i), 'x')
+        saves = self.store.saves()
+        self.assertEqual([p for p, _ in saves], [newest, same_second, first])
+        self.assertEqual(saves[0][1]['saved_at'], tr.local_time(2000))
+        self.assertEqual(saves[0][1]['windows'][0]['tabs'][0]['screen'], 'c')
+
+    def test_delete_takes_only_a_save_slot(self):
+        slot = self.store.save(receipt(1, ['a']), at=1000)
+        kept = self.store.archive(receipt(1, ['a']), 'x')
+        with self.assertRaises(ValueError):
+            self.store.delete_save(kept)
+        self.assertTrue(kept.exists())
+        self.store.delete_save(slot)
+        self.assertEqual(self.store.saves(), [])
+
 
 class Recorder(unittest.TestCase):
     def setUp(self):
@@ -354,6 +375,28 @@ class Recorder(unittest.TestCase):
         written = self.store.current.stat().st_mtime_ns
         r.scan()
         self.assertEqual(self.store.current.stat().st_mtime_ns, written)
+
+    def test_save_now_saves_a_fresh_scan(self):
+        r = self.recorder()
+        r.last = receipt(1, ['a'], ['u1'], taken=5)
+        self.script = [receipt(1, ['a', 'b'], ['u1', 'u2'], taken=9)]
+        path, saved, fresh = r.save_now()
+        self.assertTrue(fresh)
+        self.assertEqual(self.store.read(path)['taken_epoch'], 9)
+
+    def test_save_now_falls_back_to_the_newest_receipt(self):
+        r = self.recorder()
+        r.last = receipt(1, ['a'], ['u1'], taken=5)
+        self.script = [None]
+        path, saved, fresh = r.save_now()
+        self.assertFalse(fresh)
+        self.assertEqual(self.store.read(path)['taken_epoch'], 5)
+
+    def test_save_now_skips_an_empty_desktop(self):
+        r = self.recorder()
+        self.script = [receipt(1, [])]
+        self.assertIsNone(r.save_now())
+        self.assertEqual(self.store.saves(), [])
 
     def test_stopping_writes_nothing(self):
         r = self.recorder()
