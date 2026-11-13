@@ -1,34 +1,35 @@
 #!/usr/bin/env python3
 """Pseudocompaction: a transcript's conversation replaced by a rendering of it, or by a notice.
 
-Two ways in, one summary. The summary's first line starts with "[pseudocompact] " and says what
-it holds; the second is its head record, whose `holds` lists the start of every interval in it.
-extract.py recognizes a summary by those two lines when it renders a later interval, and carries
-the summary's records along instead of rendering those intervals again.
+The /pseudocompact command and the --write option make the same summary. Its first line
+starts with "[pseudocompact] " and says what it contains; the second is its head record, whose
+`holds` lists the start of every interval in it. extract.py recognizes a summary by those two
+lines when it renders a later interval, and copies the summary's records instead of rendering
+those intervals again.
 
 For a running session, the pseudocompact plugin's /pseudocompact runs this with the session's
 id. It prints one JSON line, the report, and after it, when the report says ok and the run is
-not a dry run, the summary: the text the compaction's instructions carry and the
+not a dry run, the summary: the text that goes into the compaction's instructions, which the
 pseudocompact-compaction plugin hands the engine as the whole conversation.
 
 With --write, this writes the pseudocompaction into a transcript that is not running: a main
 session's, or with --agent a worker's sidechain, which its parent then resumes with SendMessage
 under the same agent id. The records appended are the ones the engine reads on a resume:
-- a main session gets a compact_boundary whose logicalParentUuid names the leaf, the summary as
-  a user message under it, and a last-prompt naming the summary, from which a resume takes its
-  leaf;
+- a main session gets a compact_boundary whose logicalParentUuid names its newest message, the
+  summary as a user message under it, and a last-prompt naming the summary, since a resume
+  starts from the message the file's last last-prompt names;
 - a worker gets the same boundary and summary, with its isSidechain and agentId;
 - a fork gets the summary as a user message with a null parentUuid and a logicalParentUuid
-  naming the leaf, and no boundary: on a resume the engine cuts a worker's request at its last
+  naming its newest message, and no boundary: on a resume the engine cuts a worker's request at its last
   compact_boundary, which would cut off the parent's prefix that the fork-context-ref puts in
-  front. Unless --keep-fork-point, a new fork-context-ref also points the fork at its parent's
-  current tip, whose prefix the parent's own requests keep in the prompt cache; the last
-  fork-context-ref of the file is the one a resume uses.
+  front. Unless --keep-fork-point, a new fork-context-ref also moves the fork's start to its
+  parent's newest message, whose conversation the parent's own requests keep in the prompt
+  cache; a resume uses the file's last fork-context-ref.
 Nothing earlier in the file changes, so the report's `truncate -s` line undoes the write.
 
 Without --truncate the summary is a rendering of the transcript under --topics. Its intervals
 default to `missing,live`: the live interval, which the compaction takes out of the context,
-and every interval that no carried pseudocompaction summary holds. The default keeps the newest
+and every interval that no copied pseudocompaction contains. The default keeps the newest
 of those intervals that fit in half of the room, measured as they render under the chosen
 topics, so the conversation has the other half to go on in; the live interval stays whatever
 its size. The room is --budget, which the plugin computes from the session's context; a --write
@@ -66,16 +67,17 @@ DEFAULT_SHARE = 0.5
 # A foreground tool call runs at most ten minutes, so a worker whose last call has no result
 # and whose file is older than that is not waiting on it.
 TOOL_CALL_LIMIT_S = 600
-# The fields a written record takes from the leaf it follows, as the engine's records carry them.
+# The fields a written record copies from the record before it, as the engine's records have them.
 CONTEXT_FIELDS = ("userType", "entrypoint", "cwd", "sessionId", "version", "gitBranch", "slug",
                   "teamName", "agentName")
 LEGEND = ("Each line after this one is one JSON record, and r says what it is: user (typed by the "
-          "user), team (a message from another agent), task (a task notification), meta (a "
-          "harness injection, stubbed), sys (other harness text), asst (your text), think (your "
-          "thinking), calls (tool calls: n the tool, d its description or its arguments cut to "
-          "80 characters, in its input, out its result), summary (a compaction's summary), "
-          "interval (where an interval starts), carried (records an earlier pseudocompaction "
-          "rendered), break (where the walk left the recorded chain).")
+          "user), team (a message from another agent), task (a task notification), meta (text the "
+          "harness added, shortened to its first line), sys (other text the harness added), asst "
+          "(your text), think (your thinking), calls (tool calls: n the tool, d its description or "
+          "its arguments cut to 80 characters, in its input, out its result), summary (a "
+          "compaction's summary), interval (where an interval starts), copied (where the records "
+          "copied from an earlier pseudocompaction start), break (where a message's recorded "
+          "parent link could not be followed).")
 
 
 class Refusal(Exception):
@@ -156,8 +158,8 @@ def running_sessions(session_id):
 
 
 def unanswered_calls(path):
-    """The tool_use ids of the newest assistant message on the walked chain that no tool_result
-    on the chain answers."""
+    """The tool_use ids of the newest assistant message in `path` that no tool_result in `path`
+    answers."""
     answered = {b.get("tool_use_id") for o in path
                 for b in ((o.get("message") or {}).get("content") or [])
                 if isinstance(b, dict) and b.get("type") == "tool_result"} if path else set()
@@ -172,10 +174,10 @@ def unanswered_calls(path):
 
 
 def parent_tip(path):
-    """The record of a parent's walked chain that a fork's inherited prefix can end at: the newest
-    user or assistant record, or, while the parent's newest response waits on a tool call (as
-    when the parent runs this), the newest one before that response, which is also the prefix
-    its running request sends."""
+    """The message of a parent's conversation where a fork's inherited conversation can end: the
+    newest user or assistant record, or, while the parent's newest response waits on a tool call
+    (as when the parent runs this), the newest one before that response, which is also where the
+    conversation its running request sends ends."""
     convo = [o for o in path if o.get("type") in ("user", "assistant")]
     if not convo:
         return None
@@ -233,8 +235,10 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
     def holds_phrase(selected, held):
         phrase = "%s of %d (%s)" % (counted("interval", selected), n, ", ".join(topics))
         if held:
-            phrase += (", and %s through the pseudocompaction summaries it carries"
-                       % counted("interval", held))
+            sources = len(set(held.values()))
+            phrase += (", and %s copied from %s"
+                       % (counted("interval", held), "the earlier pseudocompaction" if sources == 1
+                          else "%d earlier pseudocompactions" % sources))
         return phrase
 
     def summary_of(selected, held, kept):
@@ -264,11 +268,10 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
     tokens = nbytes // 4
     table = extract.interval_table(intervals, renderer, rendered, carried_by, False, limited=limited)
     notes = ["note: line %d of the transcript is not JSON and was skipped" % k for k in skipped]
-    # The COVERAGE lines say what the rendering lacks. REPAIRED lines, compaction cycles the walk
-    # mended with a recorded or proven join, need nothing from the person and stay out.
-    coverage = extract.coverage_lines(objs, path, breaks, belongs)
-    notes += coverage[:next((i for i, t in enumerate(coverage) if t.startswith("REPAIRED")),
-                            len(coverage))]
+    # The problems say what the rendering lacks. The repairs, compactions whose kept messages
+    # were put back in order, need nothing from the person.
+    problems, _ = extract.coverage_lines(objs, path, breaks, belongs)
+    notes += problems
     report = {"ok": True, "dry_run": a.dry_run, "tokens": tokens, "budget": budget, "src": source,
               "intervals": [
                   {"k": iv["k"], "opened": iv["opened"], "from": iv["from"], "to": iv["to"],
@@ -350,7 +353,7 @@ def write(a, topics, words, ranges, target):
             "%d seconds ago, so it may still be running. Wait for it to stop, or stop it first."
             % (agent, pending[0], age))}
 
-    # A fork resumes on its parent's prefix; by default on the parent's current tip.
+    # A fork resumes on its parent's conversation; by default up to the parent's newest message.
     retarget, line_tail = None, ""
     if ref is not None and not a.keep_fork_point:
         parent_file = extract.resolve_transcript(ref.get("parentSessionId") or "")
@@ -436,12 +439,12 @@ def by_uuid_get(ref, objs):
 
 
 def check_written(target, sidechain, agent, summary_uuid):
-    """What is wrong with the written file, or None: the summary must be the record a resume
-    starts from, and the walk must read it as a pseudocompaction."""
+    """What is wrong with the written file, or None: a resume must start from the summary, and
+    extract.py must read the summary as a pseudocompaction."""
     objs, _ = extract.load(target)
     if sidechain:
-        # The engine's resume leaf: the newest record of the agent that no record of it names as
-        # parent, a compact_boundary excepted.
+        # Where the engine's resume starts: the agent's newest record that no other record of it
+        # names as its parent, compact_boundary records aside.
         mine = [o for o in objs if o.get("isSidechain") and o.get("agentId") == agent and "uuid" in o]
         parents = {o.get("parentUuid") for o in mine}
         leaves = [o for o in mine if o["uuid"] not in parents and not extract.is_boundary(o)]
@@ -454,7 +457,7 @@ def check_written(target, sidechain, agent, summary_uuid):
     if leaf is None or leaf.get("uuid") != summary_uuid:
         return "a resume would start from %s, not from the summary" % (leaf or {}).get("uuid")
     intervals = extract.split_intervals(path, {o["uuid"]: o for o in objs if "uuid" in o})
-    if not intervals or intervals[-1]["carrier"] is None:
+    if not intervals or intervals[-1]["pseudocompact"] is None:
         return "the walk does not read the summary as a pseudocompaction"
     return None
 
