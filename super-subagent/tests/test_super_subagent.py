@@ -1378,8 +1378,8 @@ class SuperSubagentTest(unittest.TestCase):
                          [new[-1]["uuid"]])
         for before, after in zip(new, new[1:]):
             self.assertEqual(after["parentUuid"], before["uuid"])
-        self.assertEqual(new[-1]["message"]["content"][0]["text"],
-                         super_subagent.WORKER_CHILD_BOOTSTRAP)
+        self.assertTrue(new[-1]["message"]["content"][0]["text"].endswith(
+            super_subagent.WORKER_CHILD_BOOTSTRAP))
 
     def test_prepare_from_worker_keeps_the_helper_call_after_completed_calls(self):
         # The response ran a Read, wrote its result, then called the helper: the layout
@@ -1551,6 +1551,139 @@ class SuperSubagentTest(unittest.TestCase):
         with self.caller_environment(), self.assertRaisesRegex(
                 super_subagent.UsageError, "must not be repeated"):
             super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=None))
+
+    IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+    SHAPE_TOOLS = [
+        {"name": "Agent", "description": "Launch an agent", "eager_input_streaming": True,
+         "input_schema": {"type": "object", "properties": {"prompt": {"type": "string"}}}},
+        {"name": "Bash", "description": "Run a command", "eager_input_streaming": True,
+         "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+        {"name": "DeferredToolPlaceholder", "description": "Reserved placeholder",
+         "input_schema": {"type": "object", "properties": {}}, "defer_loading": True},
+        {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5", "defer_loading": True},
+    ]
+
+    def snapshot_worker_records(self, source_id, snapshot=None, shape_tools=None, request_id="request-1",
+                                invocation_id=TEST_CALLER_INVOCATION_ID):
+        """A general-purpose worker as Claude Code 2.1.323 writes it when its first response runs
+        a command and then calls the helper: the first prompt snapshot holds the system prompt
+        only, and the request records hold the identity line and the tools that were sent."""
+        snapshot = snapshot or {"type": "prompt_snapshot", "systemPrompt": ["The agent prompt."],
+                                "reminderFold": False, "echoWireToolInputs": True,
+                                "contextRendering": "announced"}
+        common = {"isSidechain": True, "agentId": source_id, "sessionId": self.session_id,
+                  "cwd": "/tmp/worker-cwd", "version": "2.1.323", "gitBranch": "HEAD",
+                  "userType": "external", "entrypoint": "cli"}
+        response = {"model": "claude-haiku-5-5", "id": "response-active", "role": "assistant",
+                    "stop_reason": "tool_use"}
+        return [
+            {**common, "type": "user", "uuid": "brief", "parentUuid": None,
+             "message": {"role": "user", "content": "Run echo, then the helper."}},
+            {**common, "type": "attachment", "uuid": "first-snapshot", "parentUuid": "brief",
+             "timestamp": "2026-11-14T00:00:00.000Z", "attachment": snapshot},
+            {"type": "api-request-shape", "sessionId": self.session_id, "agentId": source_id,
+             "shapeHash": "shape-1", "shape": {
+                 "system": [{"type": "text", "text": self.IDENTITY},
+                            {"type": "text", "text": "The agent prompt."}],
+                 "tools": shape_tools if shape_tools is not None else self.SHAPE_TOOLS}},
+            {"type": "api-request", "sessionId": self.session_id, "agentId": source_id,
+             "id": "request-1", "shapeHash": "shape-1", "params": {"model": "claude-haiku-5-5"}},
+            {**common, "type": "assistant", "uuid": "echo-call", "parentUuid": "first-snapshot",
+             "requestRef": request_id, "message": {**response, "content": [
+                 {"type": "tool_use", "id": "call_echo", "name": "Bash", "input": {"command": "echo hi"}}]}},
+            {**common, "type": "user", "uuid": "echo-result", "parentUuid": "echo-call",
+             "sourceToolAssistantUUID": "echo-call", "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "call_echo", "content": "hi"}]}},
+            {**common, "type": "assistant", "uuid": "helper-call", "parentUuid": "echo-result",
+             "timestamp": time.time(), "requestRef": request_id, "message": {**response, "content": [
+                 {"type": "tool_use", "id": "call_active", "name": "Bash", "input": {
+                     "command": invocation_command("python3 super_subagent.py prepare 'Continue the source fork'",
+                                                   invocation_id)}}]}},
+        ]
+
+    def prepare_snapshot_child(self, records):
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        source_id = records[0]["agentId"]
+        self.write_source_agent(source_id, records, metadata={"agentType": "general-purpose"})
+        with self.caller_environment():
+            result = super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=None))
+        return result, [json.loads(line) for line in Path(result["jsonl"]).read_text().splitlines()]
+
+    def test_child_copy_gets_the_prompt_snapshot_the_worker_writes_after_the_helper_call(self):
+        source_id = "asnapshot-worker-0123456789abcdef"
+        result, copied = self.prepare_snapshot_child(self.snapshot_worker_records(source_id))
+        call_result, snapshot, bootstrap = copied[-3:]
+        self.assertEqual(call_result["message"]["content"][0]["tool_use_id"], "call_active")
+        self.assertEqual(snapshot["attachment"], {
+            "type": "prompt_snapshot", "systemPrompt": ["The agent prompt."], "reminderFold": False,
+            "echoWireToolInputs": True, "contextRendering": "announced",
+            "tools": [{"name": tool["name"], "description": tool["description"], "schema": tool}
+                      for tool in self.SHAPE_TOOLS[:2]],
+            "cliPrefix": self.IDENTITY,
+        })
+        self.assertEqual(
+            {key: snapshot[key] for key in ("type", "isSidechain", "agentId", "parentUuid", "cwd",
+                                             "version", "sessionId", "gitBranch", "entrypoint")},
+            {"type": "attachment", "isSidechain": True, "agentId": result["agent_id"],
+             "parentUuid": call_result["uuid"], "cwd": "/tmp/worker-cwd", "version": "2.1.323",
+             "sessionId": self.session_id, "gitBranch": "HEAD", "entrypoint": "cli"},
+        )
+        self.assertNotIn(snapshot["uuid"], {record.get("uuid") for record in copied[:-3]})
+        self.assertEqual(bootstrap["parentUuid"], snapshot["uuid"])
+        self.assert_one_new_leaf(copied, 3)
+        self.assertEqual(result["snapshot_boundary_records"], 3)
+        # The first snapshot stays in the copy as the worker wrote it.
+        self.assertEqual(copied[1]["attachment"], self.snapshot_worker_records(source_id)[1]["attachment"])
+
+    def test_child_copy_extends_a_snapshot_with_tools_declared_since(self):
+        source_id = "asnapshot-worker-0123456789abcdef"
+        recorded = [{"name": "Agent", "description": "Recorded agent text", "schema": {"name": "Agent"}}]
+        later = {"name": "SendMessage", "description": "Send a message",
+                 "input_schema": {"type": "object", "properties": {}}}
+        records = self.snapshot_worker_records(source_id, snapshot={
+            "type": "prompt_snapshot", "systemPrompt": ["The agent prompt."], "tools": recorded,
+            "cliPrefix": self.IDENTITY, "systemTurns": True,
+        }, shape_tools=[*self.SHAPE_TOOLS, later])
+        _, copied = self.prepare_snapshot_child(records)
+        self.assertEqual(copied[-2]["attachment"], {
+            "type": "prompt_snapshot", "systemPrompt": ["The agent prompt."], "systemTurns": True,
+            "tools": [*recorded,
+                      {"name": "Bash", "description": "Run a command", "schema": self.SHAPE_TOOLS[1]},
+                      {"name": "SendMessage", "description": "Send a message", "schema": later}],
+            "cliPrefix": self.IDENTITY,
+        })
+
+    def test_child_copy_adds_no_snapshot_when_the_copy_holds_it_or_the_records_are_missing(self):
+        source_id = "asnapshot-worker-0123456789abcdef"
+        complete = {"type": "prompt_snapshot", "systemPrompt": ["The agent prompt."],
+                    "cliPrefix": self.IDENTITY,
+                    "tools": [{"name": tool["name"], "description": tool["description"], "schema": tool}
+                              for tool in self.SHAPE_TOOLS[:2]]}
+        # Each case runs its own helper call, so each has its own invocation id.
+        ids = [f"{number:032x}" for number in range(1, 4)]
+        cases = {
+            "complete snapshot": self.snapshot_worker_records(
+                source_id, snapshot=complete, invocation_id=ids[0]),
+            "unknown request": self.snapshot_worker_records(
+                source_id, request_id="request-2", invocation_id=ids[1]),
+            "no snapshot": [record for record in self.snapshot_worker_records(
+                source_id, invocation_id=ids[2]) if record.get("uuid") != "first-snapshot"],
+        }
+        cases["no snapshot"][3]["parentUuid"] = "brief"
+        for number, (label, records) in enumerate(cases.items()):
+            with self.subTest(label):
+                self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+                self.write_source_agent(source_id, records, metadata={"agentType": "general-purpose"})
+                with self.caller_environment(invocation_id=ids[number]):
+                    result = super_subagent.prepare_agent(self.worker_prepare_args(
+                        from_agent_id=None, agent_id=f"achild-{number:016x}"))
+                copied = [json.loads(line) for line in Path(result["jsonl"]).read_text().splitlines()]
+                self.assertEqual(result["snapshot_boundary_records"], 2)
+                self.assertEqual([record["type"] for record in copied[-2:]], ["user", "user"])
+                self.assertEqual(
+                    sum(record.get("type") == "attachment" for record in copied),
+                    sum(record.get("type") == "attachment" for record in records),
+                )
 
     def test_prepare_from_worker_rejects_main_uuid_boundary(self):
         self.write_parent(

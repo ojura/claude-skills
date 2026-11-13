@@ -90,6 +90,9 @@ class WorkerSnapshot(NamedTuple):
     template_record: dict[str, Any]
     dropped_records: int
     unanswered_calls: list[UnansweredCall]
+    # The prompt_snapshot attachment that the source writes after the copied response, when
+    # the copy lacks it, and the copied snapshot record it extends.
+    next_prompt_snapshot: tuple[dict[str, Any], dict[str, Any]] | None = None
 
 
 class PrepareInvocation(NamedTuple):
@@ -438,9 +441,8 @@ def spawn_depth(
 
 
 # Metadata keys that Claude Code reads when it resumes an agent that is not a fork: whether the
-# agent type is built in, the model and effort, and the request shape. A resumed agent's requests
-# count as non-interactive when requestNonInteractive is true, and that picks the identity line
-# at the head of its system prompt when the copied prompt snapshot does not record one.
+# agent type is built in, the model and effort, the request shape, and whether the requests count
+# as non-interactive, which picks the identity line when the prompt snapshot does not record one.
 RESUME_SETTINGS = (
     "isBuiltIn", "model", "pickedEffortModel", "effort", "requestShape", "requestNonInteractive",
 )
@@ -456,13 +458,12 @@ def worker_child_settings(
     """The agent type and resume settings of a child copied from a worker.
 
     The child's first request reads the source's prefix from the prompt cache only when its
-    tools, system prompt and model equal those of the source's requests. A resumed fork takes
-    its tools, its model and whether its requests count as non-interactive, which picks the
-    identity line, from whoever resumes it; these match the source's only when the source is a
-    fork too, or when the source itself resumes the child. A child of a worker of another type
-    therefore takes the source's type and settings, so that Claude Code resolves its tools from
-    the same agent definition and its identity line from the same requestNonInteractive value,
-    whoever starts it.
+    system prompt, tools and model equal those of the source's request. The prompt snapshot in
+    the copy gives the child the system prompt, the identity line and the declared tools; the
+    model comes from the metadata. A resumed fork runs on the model of whoever resumes it, the
+    source's model only when the source is a fork too or resumes the child itself. A child of a
+    worker of another type therefore takes the source's type and settings, so that it runs on the
+    source's model and effort whoever starts it.
     """
     agent_type = (source_metadata or {}).get("agentType")
     if source_metadata is None or is_fork_metadata(source_metadata) or not (
@@ -521,6 +522,31 @@ def make_call_result(
         "content": [{"type": "text", "text": text}],
     }])
     record["sourceToolAssistantUUID"] = call.assistant_uuid
+    return record
+
+
+def make_prompt_snapshot(
+    agent_id: str,
+    parent_uuid: str | None,
+    copied_snapshot: dict[str, Any],
+    attachment: dict[str, Any],
+) -> dict[str, Any]:
+    """A prompt_snapshot record with the fields of the copied one it extends."""
+    record = {
+        key: value for key, value in copied_snapshot.items()
+        if key not in {"uuid", "parentUuid", "timestamp", "attachment"}
+    }
+    record.update({
+        "parentUuid": parent_uuid,
+        "isSidechain": True,
+        "agentId": agent_id,
+        "type": "attachment",
+        "attachment": attachment,
+        "uuid": str(uuid.uuid4()),
+        "timestamp": datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z"),
+    })
     return record
 
 
@@ -982,6 +1008,71 @@ def helper_response_copy(
     ]
 
 
+def next_prompt_snapshot(
+    records: list[dict[str, Any]], helper: dict[str, Any], source_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The prompt_snapshot attachment that the source writes after the response that called the
+    helper, with the copied snapshot record it extends; None when the copy already holds it.
+
+    Claude Code takes the system prompt, the identity line at its head and the declared tools of
+    an agent's requests from the latest prompt_snapshot attachment in the agent's history. An
+    agent's first snapshot holds the system prompt only. Once the tool calls of a response have
+    finished, Claude Code writes the snapshot again with the identity line its request sent
+    (`cliPrefix`) and the tools it declared, so the helper, which runs inside such a call, never
+    finds the snapshot of its own response. The request records of that response hold both
+    values: the request's `api-request-shape` lists the identity line as its first system block
+    and the tools as sent. The snapshot records the tools that have an input schema and are not
+    deferred, in the order sent, each with its description and its definition as the schema.
+    Claude Code checks the identity line against the ones it knows when it reads the snapshot.
+    """
+    snapshot = next(
+        (record for record in reversed(records)
+         if record.get("type") == "attachment" and record.get("agentId") == source_id
+         and isinstance(record.get("attachment"), dict)
+         and record["attachment"].get("type") == "prompt_snapshot"),
+        None,
+    )
+    request_id = helper.get("requestRef")
+    request = next(
+        (record for record in reversed(records)
+         if record.get("type") == "api-request" and record.get("id") == request_id),
+        None,
+    ) if isinstance(request_id, str) else None
+    shape_hash = request.get("shapeHash") if request is not None else None
+    shape_record = next(
+        (record for record in reversed(records)
+         if record.get("type") == "api-request-shape" and record.get("shapeHash") == shape_hash),
+        None,
+    ) if isinstance(shape_hash, str) else None
+    shape = shape_record.get("shape") if shape_record is not None else None
+    if snapshot is None or not isinstance(shape, dict):
+        return None
+    system = shape.get("system")
+    tools = shape.get("tools")
+    if not isinstance(system, list) or not isinstance(tools, list):
+        return None
+    attachment = copy.deepcopy(snapshot["attachment"])
+    recorded = attachment.get("tools")
+    recorded = recorded if isinstance(recorded, list) else []
+    known = {entry.get("name") for entry in recorded if isinstance(entry, dict)}
+    declared = [
+        {"name": tool["name"], "description": tool.get("description") or "", "schema": tool}
+        for tool in tools
+        if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+        and "input_schema" in tool and tool.get("defer_loading") is not True
+        and tool["name"] not in known
+    ]
+    head = system[0] if system and isinstance(system[0], dict) else {}
+    cli_prefix = head.get("text") if "cliPrefix" not in attachment else None
+    if not declared and not isinstance(cli_prefix, str):
+        return None
+    if declared:
+        attachment["tools"] = recorded + copy.deepcopy(declared)
+    if isinstance(cli_prefix, str):
+        attachment["cliPrefix"] = cli_prefix
+    return attachment, snapshot
+
+
 def resolved_invocation(invocation: PrepareInvocation) -> CallerSelection:
     snapshot = None
     if invocation.source_id is not None:
@@ -993,12 +1084,14 @@ def resolved_invocation(invocation: PrepareInvocation) -> CallerSelection:
         kept, unanswered = helper_response_copy(tail, invocation)
         chained = [record for record in kept if isinstance(record.get("uuid"), str)]
         boundary_uuid = chained[-1]["uuid"] if chained else invocation.boundary_uuid
-        template = next(
-            (record for record in kept if record.get("uuid") == invocation.assistant_uuid),
-            invocation.template_record or {},
+        helper = next(
+            (record for record in kept if record.get("uuid") == invocation.assistant_uuid), None,
         )
+        template = helper if helper is not None else invocation.template_record or {}
         snapshot = WorkerSnapshot(
             prefix + kept, boundary_uuid, template, len(tail) - len(kept), unanswered,
+            next_prompt_snapshot(prefix + kept, helper, invocation.source_id)
+            if helper is not None else None,
         )
     return CallerSelection(invocation.source_id, invocation.transcript, invocation, snapshot)
 
@@ -1318,13 +1411,20 @@ def prepare_worker_agent(
         None,
     )
     # Resuming drops an assistant record whose calls lack results, so every call of the copied
-    # response gets one before the bootstrap. The new records chain one after another, which
-    # leaves the bootstrap as the only one that is not the parent of another record.
+    # response gets one before the bootstrap, and the prompt snapshot that the source writes
+    # after those results follows them. The new records chain one after another, which leaves
+    # the bootstrap as the only one that is not the parent of another record.
     boundary_records: list[dict[str, Any]] = []
     parent_uuid = snapshot.boundary_uuid
     for call in snapshot.unanswered_calls:
         boundary_records.append(make_call_result(
             agent_id, session_id, parent_uuid, snapshot.template_record, call,
+        ))
+        parent_uuid = boundary_records[-1]["uuid"]
+    if snapshot.next_prompt_snapshot is not None:
+        attachment, copied_snapshot = snapshot.next_prompt_snapshot
+        boundary_records.append(make_prompt_snapshot(
+            agent_id, parent_uuid, copied_snapshot, attachment,
         ))
         parent_uuid = boundary_records[-1]["uuid"]
     boundary_records.append(make_worker_child_seed(
