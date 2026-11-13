@@ -684,6 +684,19 @@ def lost(old, new):
     return any(a - b for a, b in zip(contents(old), contents(new)))
 
 
+def everything_ended(old, new):
+    """Why every tab, or every Claude Code session, of old is gone from new, or None. Closing
+    the last terminal window does this while the terminal server may keep running, and so
+    can a logout or a shutdown that ends the tabs before the server."""
+    old_screens, old_sessions, _ = contents(old)
+    new_screens, new_sessions, _ = contents(new)
+    if old_screens and not old_screens & new_screens:
+        return 'every tab closed while the terminal server ran'
+    if old_sessions and not old_sessions & new_sessions:
+        return 'every Claude Code session ended while the terminal server ran'
+    return None
+
+
 def summary(receipt):
     tabs = [t for w in receipt.get('windows', ()) for t in w['tabs']]
     claude = sum(1 for t in tabs if t['kind'] == 'claude')
@@ -720,10 +733,11 @@ def write_synced(path, data):
 
 
 class ReceiptStore:
-    """current.json holds the live receipt. When the terminal server it describes ends, or
-    the daemon starts and finds a receipt of a server that no longer runs (after a reboot,
-    a new login, or a crash that took the daemon down too), that receipt moves to archive/
-    as a resumable entry before anything is written over it. The newest KEEP archived
+    """current.json holds the live receipt. When the terminal server it describes ends, when
+    every tab or every Claude Code session in it ends while the server still runs, or when
+    the daemon starts and finds a receipt of a server that no longer runs (after a reboot, a
+    new login, or a crash that took the daemon down too), that receipt moves to archive/ as
+    a resumable entry before anything is written over it. The newest KEEP archived
     receipts are kept, which covers weeks at a few crashes a week."""
 
     KEEP = 30

@@ -275,7 +275,7 @@ class Recorder(unittest.TestCase):
 
     def test_a_loss_is_written_only_when_the_next_scan_confirms_it(self):
         r = self.recorder()
-        self.script = [receipt(1, ['a', 'b'], ['u1', 'u2']), receipt(1, ['a']), receipt(1, ['a'])]
+        self.script = [receipt(1, ['a', 'b'], ['u1', 'u2']), receipt(1, ['a'], ['u1']), receipt(1, ['a'], ['u1'])]
         r.scan()
         r.scan()
         self.assertEqual(len(self.store.read()['windows'][0]['tabs']), 2)
@@ -294,6 +294,34 @@ class Recorder(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(len(kept[0][1]['windows'][0]['tabs']), 3)
         self.assertEqual(self.store.read()['windows'], [])
+
+    def test_closing_every_tab_keeps_the_receipt_while_the_server_runs(self):
+        r = self.recorder()
+        self.script = [receipt(1, ['a', 'b'], ['u1', 'u2']), receipt(1, []), receipt(1, [])]
+        r.scan()
+        r.scan()
+        r.scan()
+        kept = self.store.archives()
+        self.assertEqual([k['archive_reason'] for _, k in kept], ['every tab closed while the terminal server ran'])
+        self.assertEqual(len(kept[0][1]['windows'][0]['tabs']), 2)
+        self.assertEqual(self.store.read()['windows'], [])
+
+    def test_ending_every_claude_session_keeps_the_receipt(self):
+        r = self.recorder()
+        self.script = [receipt(1, ['a', 'b'], ['u1']), receipt(1, ['a', 'b']), receipt(1, ['a', 'b'])]
+        r.scan()
+        r.scan()
+        r.scan()
+        self.assertEqual([k['archive_reason'] for _, k in self.store.archives()],
+                         ['every Claude Code session ended while the terminal server ran'])
+
+    def test_closing_one_of_several_tabs_is_not_kept(self):
+        r = self.recorder()
+        self.script = [receipt(1, ['a', 'b'], ['u1', 'u2']), receipt(1, ['a'], ['u1']), receipt(1, ['a'], ['u1'])]
+        r.scan()
+        r.scan()
+        r.scan()
+        self.assertEqual(self.store.archives(), [])
 
     def test_start_keeps_a_receipt_of_a_server_that_no_longer_runs(self):
         self.store.write_current(receipt(1, ['a'], ['u1']))

@@ -9,10 +9,11 @@ usage: crash-resume-indicator.py [--interval SECONDS] [--no-indicator] [--bus-na
 The receipt is ~/.local/state/crash-resume/receipts/current.json. It is written whenever
 the state a restore uses changes, atomically and synced to disk, so a power loss leaves the
 last state before it. A receipt describes one run of gnome-terminal-server. When that
-server ends while the daemon runs (every tab vanishes at once when it crashes), or when the
-daemon starts and finds a receipt of a server that no longer runs (after a reboot, a new
-login or a GNOME Shell crash), the receipt moves to receipts/archive/ before anything is
-written over it, and the indicator's menu offers to resume it: everything, a window, or one
+server ends while the daemon runs (every tab vanishes at once when it crashes), when every
+tab or every Claude Code session ends while the server still runs (the last window closed),
+or when the daemon starts and finds a receipt of a server that no longer runs (after a
+reboot, a logout and new login, or a GNOME Shell crash), the receipt moves to
+receipts/archive/ before anything is written over it, and the indicator's menu offers to resume it: everything, a window, or one
 Claude Code session. restore-receipt.py does the restore.
 
 A scan that finds tabs, sessions or swarm panes gone is written only when the next scan
@@ -102,6 +103,10 @@ class Recorder:
             self.loss_seen = True  # written by the next scan if the server still runs then
             return
         self.loss_seen = False
+        reason = last and tr.everything_ended(last, receipt)
+        if reason:
+            path = self.store.archive(last, reason)
+            log(f'{reason}; the receipt from before went to {path}')
         if (last is None or tr.signature(last) != tr.signature(receipt)
                 or (titles(last) != titles(receipt) and time.time() - self.last_write > TITLE_REFRESH)):
             self.write(receipt)

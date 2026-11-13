@@ -38,9 +38,14 @@ receipt, synced to disk, whenever something a restore uses changes, so a power l
 the receipt from the last change before it. Tab titles alone refresh it every five minutes.
 
 A receipt describes one run of gnome-terminal-server. When that server ends while the
-daemon runs (a crash ends every tab at once), or when the daemon starts after a reboot, a
-new login or a GNOME Shell crash and finds a receipt of a server that no longer runs, it
-moves that receipt to `receipts/archive/` before writing anything new; the newest 30 stay.
+daemon runs (a crash ends every tab at once), when every tab or every Claude Code session
+in the receipt ends while the server still runs (the last window was closed), or when the
+daemon starts after a reboot, a logout and new login, or a GNOME Shell crash and finds a
+receipt of a server that no longer runs, it moves that receipt to `receipts/archive/`
+before writing anything new; the newest 30 stay. A logout stops the daemon together with
+the graphical session, before GNOME Shell's display goes away and takes the terminal
+server with it; the daemon writes nothing once it is told to stop, so the receipt from
+before the logout is the one archived at the next login.
 A scan that finds tabs or sessions gone is written only when the next scan, three seconds
 later, still finds the same server, so a crash in progress does not replace the receipt
 from before it. The top-bar icon's menu shows when the current receipt was taken and offers
@@ -65,8 +70,8 @@ To restore from the receipt:
 1. Check that the receipt covers the crash. `restore-receipt.py` takes an archived receipt
    from `ls -t ~/.local/state/crash-resume/receipts/archive/`. Its `taken_at` is the last
    change before the crash, `archived_at` when the daemon kept it, and `archive_reason`
-   either "the terminal server ended" or "the daemon started and its terminal server no
-   longer ran". When the daemon was not running before the crash (its journal shows when it
+   "the terminal server ended", "the daemon started and its terminal server no longer
+   ran", or that every tab or every Claude Code session ended while the server ran. When the daemon was not running before the crash (its journal shows when it
    ran), the receipt is older than the crash; go to step 1 below.
 2. `~/.claude/skills/crash-resume/scripts/restore-receipt.py <receipt> --dry-run` prints the
    tabs it would open and the agent-resume commands it would run. Agree with the user on
