@@ -1,5 +1,5 @@
 {
-  "description": "Registers /pseudocompact, hands its words to pseudocompact.py and starts the compaction it asks for, draws the command's answers, and shows a pseudocompact summary as its first line",
+  "description": "Registers /pseudocompact, passes its words to pseudocompact.py and starts the compaction that pseudocompact.py asks for, draws the command's answers, and shows a pseudocompact summary in the transcript as its first line and the number of records after it",
   "modules": [
     "./register.tsx"
   ]

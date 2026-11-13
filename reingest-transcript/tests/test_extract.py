@@ -13,7 +13,9 @@ SPEC = importlib.util.spec_from_file_location("reingest_extract", SCRIPT)
 extract = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(extract)
 
-# super-subagent, the skill beside this one, owns the seed texts its children start with.
+# super-subagent, the skill in the folder beside this one, writes the first message of each agent
+# it prepares. FramingTests takes those texts, FORK_BOILERPLATE and WORKER_CHILD_BOOTSTRAP, from
+# super_subagent.py, so the tests follow any change to them.
 SUPER_SUBAGENT = Path(__file__).resolve().parents[2] / "super-subagent" / "scripts" / "super_subagent.py"
 SS_SPEC = importlib.util.spec_from_file_location("super_subagent", SUPER_SUBAGENT)
 super_subagent = importlib.util.module_from_spec(SS_SPEC)
@@ -34,8 +36,26 @@ def turn(uuid, parent, role, text, *, sidechain=False, agent=None, **extra):
     return record
 
 
-class ActivePathTests(unittest.TestCase):
-    def test_main_path_excludes_sidechain(self):
+def worker_compaction():
+    """A fork's transcript with a compaction, as Claude Code writes a worker's compaction: a
+    compact_boundary whose logicalParentUuid names the last message before it, then the summary
+    under the boundary."""
+    return [
+        {"type": "fork-context-ref", "agentId": "a1", "parentSessionId": "session-1",
+         "parentLastUuid": "main-tail"},
+        turn("before-1", None, "user", "before worker compaction", sidechain=True, agent="a1"),
+        turn("before-2", "before-1", "assistant", "old worker answer", sidechain=True, agent="a1"),
+        {"uuid": "B1", "parentUuid": None, "logicalParentUuid": "before-2", "type": "system",
+         "subtype": "compact_boundary", "isSidechain": True, "agentId": "a1",
+         "compactMetadata": {"trigger": "auto"}},
+        turn("S1", "B1", "user", "worker compaction summary", sidechain=True, agent="a1",
+             isCompactSummary=True),
+        turn("after-1", "S1", "assistant", "new worker answer", sidechain=True, agent="a1"),
+    ]
+
+
+class PathTests(unittest.TestCase):
+    def test_the_main_conversation_leaves_out_the_workers_records(self):
         objects = [
             turn("main-1", None, "user", "main root"),
             turn("worker-1", None, "user", "worker root", sidechain=True, agent="a1"),
@@ -46,7 +66,7 @@ class ActivePathTests(unittest.TestCase):
         self.assertEqual([record["uuid"] for record in path], ["main-1", "main-2"])
         self.assertEqual(breaks, [])
 
-    def test_sidechain_reports_reference_and_omits_main(self):
+    def test_a_forks_path_leaves_out_the_main_conversation_and_returns_its_fork_context_ref(self):
         objects = [
             turn("main-1", None, "user", "inherited main text"),
             {
@@ -66,7 +86,7 @@ class ActivePathTests(unittest.TestCase):
         self.assertEqual(reference["parentLastUuid"], "main-1")
         self.assertEqual(reference_count, 1)
 
-    def test_a_general_purpose_worker_starts_at_its_first_record_without_a_reference(self):
+    def test_a_worker_without_a_fork_context_ref_starts_at_its_first_record(self):
         objects = [
             turn("worker-1", None, "user", "brief", sidechain=True, agent="a1"),
             turn("worker-2", "worker-1", "assistant", "answer", sidechain=True, agent="a1"),
@@ -78,36 +98,13 @@ class ActivePathTests(unittest.TestCase):
         self.assertIsNone(reference)
         self.assertEqual(reference_count, 0)
 
-    def test_sidechain_crosses_worker_compaction(self):
-        objects = [
-            {
-                "type": "fork-context-ref",
-                "agentId": "a1",
-                "parentSessionId": "session-1",
-                "parentLastUuid": "main-tail",
-            },
-            turn("before-1", None, "user", "before compaction", sidechain=True, agent="a1"),
-            turn("before-2", "before-1", "assistant", "old answer", sidechain=True, agent="a1"),
-            turn(
-                "compact-1",
-                None,
-                "user",
-                "worker summary",
-                sidechain=True,
-                agent="a1",
-                isCompactSummary=True,
-                logicalParentUuid="before-2",
-            ),
-            turn("after-1", "compact-1", "assistant", "after compaction", sidechain=True, agent="a1"),
-        ]
-        path, breaks, _, _, _ = extract.sidechain_path(objects)
-        self.assertEqual(
-            [record["uuid"] for record in path],
-            ["before-1", "before-2", "compact-1", "after-1"],
-        )
+    def test_a_workers_path_goes_on_past_its_compaction(self):
+        path, breaks, _, _, _ = extract.sidechain_path(worker_compaction())
+        self.assertEqual([record["uuid"] for record in path],
+                         ["before-1", "before-2", "B1", "S1", "after-1"])
         self.assertEqual(breaks, [])
 
-    def test_several_workers_in_one_file_need_agent_id(self):
+    def test_a_file_with_several_workers_needs_an_agent_id(self):
         objects = [
             turn("a1-1", None, "user", "one", sidechain=True, agent="a1"),
             turn("a2-1", None, "user", "two", sidechain=True, agent="a2"),
@@ -120,7 +117,7 @@ class ActivePathTests(unittest.TestCase):
 
 
 class SidechainCliTests(unittest.TestCase):
-    def test_cli_renders_the_workers_own_records_and_its_fork_point(self):
+    def test_cli_renders_the_workers_own_records_and_reports_its_fork_point(self):
         objects = [
             turn("main-1", None, "user", "must not be emitted"),
             {
@@ -157,37 +154,16 @@ class SidechainCliTests(unittest.TestCase):
         self.assertEqual(rendered[0]["fork"]["parentLastUuid"], "main-1")
         self.assertEqual(texts(rendered), ["local brief", "local answer"])
         self.assertNotIn("must not be emitted", rendered_text)
-        self.assertIn("fork point: the parent session session-1, up to message main-1, which is "
-                      "not in a transcript under", completed.stdout)
+        self.assertIn("fork point: message main-1 of the parent session session-1, which this "
+                      "script could not find under", completed.stdout)
         self.assertIn("1  session start", completed.stdout)
         self.assertIn("rendered: lines 2-4", completed.stdout)
 
-    def test_cli_reads_both_sides_of_worker_compaction(self):
-        objects = [
-            {
-                "type": "fork-context-ref",
-                "agentId": "a1",
-                "parentSessionId": "session-1",
-                "parentLastUuid": "main-tail",
-            },
-            turn("before-1", None, "user", "before worker compaction", sidechain=True, agent="a1"),
-            turn("before-2", "before-1", "assistant", "old worker answer", sidechain=True, agent="a1"),
-            turn(
-                "compact-1",
-                None,
-                "user",
-                "worker compaction summary",
-                sidechain=True,
-                agent="a1",
-                isCompactSummary=True,
-                logicalParentUuid="before-2",
-            ),
-            turn("after-1", "compact-1", "assistant", "new worker answer", sidechain=True, agent="a1"),
-        ]
+    def test_cli_renders_a_workers_records_before_and_after_its_compaction(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "agent-a1.jsonl"
             output = Path(directory) / "sidechain.jsonl"
-            source.write_text("".join(json.dumps(record) + "\n" for record in objects))
+            source.write_text("".join(json.dumps(record) + "\n" for record in worker_compaction()))
             completed = subprocess.run(
                 [
                     sys.executable,
@@ -213,12 +189,13 @@ class SidechainCliTests(unittest.TestCase):
             ],
         )
         self.assertEqual([r["k"] for r in rendered if r["r"] == "interval"], [1, 2])
-        self.assertIn("2  compaction", completed.stdout)
+        self.assertIn("2  compaction (auto)", completed.stdout)
 
 
 def boundary(uuid, lpu, uuids, anchor):
-    """A compaction boundary whose metadata lists the messages it kept, as the harness writes it:
-    a null parentUuid and the last kept message as its logicalParentUuid."""
+    """A compaction boundary whose metadata lists the messages it kept, with a null parentUuid
+    and lpu as its logicalParentUuid. Claude Code sets logicalParentUuid to the last kept message,
+    and the tests pass that."""
     return {
         "uuid": uuid,
         "parentUuid": None,
@@ -238,7 +215,8 @@ def attachment(uuid, parent):
 
 
 def run_main(objects):
-    """Run the CLI on a main-scope transcript; returns (rendered records, stdout)."""
+    """Run the CLI on a main session's transcript with --topics user,assistant and --intervals
+    all; returns (the rendered records, stdout)."""
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "session.jsonl"
         output = Path(directory) / "turns.jsonl"
@@ -252,7 +230,8 @@ def run_main(objects):
 
 
 def turns(rendered):
-    """The records of turns: every record except the head, interval, copied and break records."""
+    """Every rendered record except the head, interval, copied and break records: the turns and
+    the compactions' summaries."""
     return [record for record in rendered
             if record["r"] not in ("head", "interval", "copied", "break")]
 
@@ -265,19 +244,24 @@ def breaks(rendered):
     return [record["t"] for record in rendered if record["r"] == "break"]
 
 
-class PreservedTailCycleTests(unittest.TestCase):
-    """A compaction can name the last message it kept as its boundary's logicalParentUuid while
-    that message is written under the new summary, so the parent links loop back to the
-    boundary. The rendering repairs that the way step P in ~/claude-patches does."""
+class ParentLinkTests(unittest.TestCase):
+    """What the rendering does where the recorded parent links cannot be followed. A compaction
+    can name the last message it kept as its boundary's logicalParentUuid while that message is
+    written under the new summary, so the parent links loop back to the boundary. The rendering
+    repairs that loop as step P in ~/claude-patches/src/d1e.js does: it puts the summary and the
+    kept messages, in the order the compaction listed them, after the last record written before
+    the boundary that is not a kept message. A parent that was never written, a loop that leaves
+    earlier messages out, and a compaction whose links do not lead to the rendered conversation
+    are listed as gaps."""
 
     def marker(self, objects):
         path, _ = extract.active_path([dict(o) for o in objects])
         return next(o for o in path if str(o.get("uuid")).startswith("pfgk-"))
 
-    def test_the_first_kept_message_names_the_record_before_the_compaction(self):
+    def first_kept_names_its_parent(self):
         # The first kept message keeps its link to the record before the compaction, and only
         # the last one, an attachment written after the boundary, is under the summary.
-        objects = [
+        return [
             turn("u1", None, "user", "first prompt"),
             turn("a1", "u1", "assistant", "first answer"),
             turn("u2", "a1", "user", "second prompt"),
@@ -290,24 +274,32 @@ class PreservedTailCycleTests(unittest.TestCase):
             turn("u3", "t", "user", "after compaction"),
             turn("a3", "u3", "assistant", "latest answer"),
         ]
+
+    def test_kept_messages_follow_the_parent_named_by_the_first_kept_message(self):
+        objects = self.first_kept_names_its_parent()
         rendered, stdout = run_main(objects)
         self.assertEqual(texts(rendered), [
             "first prompt", "first answer", "second prompt", "the compaction summary",
             "preserved head", "preserved middle", "after compaction", "latest answer"])
         [note] = breaks(rendered)
         self.assertIn("its parent links loop back to it", note)
-        self.assertIn("placed after u2, which the first of them names as its parent", note)
+        self.assertIn("the first kept message also names that record as its parent", note)
         self.assertIn("Repaired 1 compaction whose parent links loop back to it:", stdout)
-        self.assertIn("3 kept messages, placed after u2, which the first of them names as its "
-                      "parent", stdout)
+        self.assertIn("its summary and 3 kept messages follow u2, the last other record before the "
+                      "boundary; the first kept message also names u2 as its parent", stdout)
         self.assertNotIn("Gaps in the rendering", stdout)
         self.assertEqual(self.marker(objects)["uuid"], "pfgk-seamClean-B0000001")
         [summary] = [r for r in rendered if r["r"] == "summary"]
         self.assertEqual(summary["t"], "the compaction summary")
         self.assertEqual([r["opened"] for r in rendered if r["r"] == "interval"],
                          ["session start", "compaction"])
+        # With a second message that starts a conversation, proven is false, and the marker's
+        # uuid stays pfgk-seamClean because the first kept message names its parent. Patch K
+        # would name this marker pfgk-seam.
+        another = [turn("u0", None, "user", "another start")] + objects
+        self.assertEqual(self.marker(another)["uuid"], "pfgk-seamClean-B0000001")
 
-    def test_kept_messages_under_the_summary_follow_the_last_record_before_it(self):
+    def test_kept_messages_under_the_summary_follow_the_last_record_before_the_boundary(self):
         # Every kept message is under the summary, the first one directly.
         objects = [
             turn("u1", None, "user", "first prompt"),
@@ -323,17 +315,19 @@ class PreservedTailCycleTests(unittest.TestCase):
             "first prompt", "pre-compaction reply", "summary two", "preserved head",
             "preserved tail", "latest"])
         [note] = breaks(rendered)
-        self.assertIn("placed after a1, the last record written before the compaction apart from "
-                      "the kept messages", note)
-        self.assertIn("2 kept messages, placed after a1, chosen by its position in the file",
-                      stdout)
+        self.assertIn("then the kept messages in the order the compaction listed them, after the "
+                      "last other record written before the boundary.", note)
+        self.assertIn("its summary and 2 kept messages follow a1, the last other record before the "
+                      "boundary\n", stdout)
         self.assertNotIn("Gaps in the rendering", stdout)
-        # The links from a1 lead to the file's only first message, so the repair is proven.
+        # The links from a1 lead to u1, the only message in the file that starts a conversation,
+        # so proven is true and the marker's uuid starts with pfgk-seamClean.
         self.assertEqual(self.marker(objects)["uuid"], "pfgk-seamClean-B0000002")
 
-    def test_a_join_by_position_is_a_repair_not_a_gap(self):
-        # Two first messages: the links from a1 cannot lead to the only one, so the repair is not
-        # proven, and its marker keeps the name that pseudocompaction summaries know it by.
+    def test_a_repair_is_not_a_gap_when_two_messages_have_no_parent(self):
+        # u0 and u1 both start a conversation, so proven is false and the marker's uuid is
+        # pfgk-seam-B0000003. Pseudocompaction summaries list that uuid in holds as the start of
+        # the interval the compaction opens, so every rendering must give the marker that uuid.
         objects = [
             turn("u0", None, "user", "another root"),
             turn("u1", None, "user", "first prompt"),
@@ -345,15 +339,13 @@ class PreservedTailCycleTests(unittest.TestCase):
             turn("lf", "tl", "assistant", "latest"),
         ]
         rendered, stdout = run_main(objects)
-        self.assertIn("placed after a1, the last record written before the compaction",
+        self.assertIn("after the last other record written before the boundary.",
                       breaks(rendered)[0])
-        self.assertIn("2 kept messages, placed after a1, chosen by its position in the file",
-                      stdout)
-        self.assertIn("Repaired 1 compaction", stdout)
+        self.assertIn("its summary and 2 kept messages follow a1", stdout)
         self.assertNotIn("Gaps in the rendering", stdout)
         self.assertEqual(self.marker(objects)["uuid"], "pfgk-seam-B0000003")
 
-    def test_a_worker_record_before_the_boundary_is_not_chosen(self):
+    def test_kept_messages_do_not_follow_a_workers_record_written_before_the_boundary(self):
         objects = [
             turn("u1", None, "user", "first prompt"),
             turn("a1", "u1", "assistant", "pre-compaction reply"),
@@ -364,7 +356,7 @@ class PreservedTailCycleTests(unittest.TestCase):
             turn("tl", "hd", "user", "preserved tail"),
             turn("lf", "tl", "assistant", "latest"),
         ]
-        path, found = extract.active_path([dict(o) for o in objects])
+        path, _ = extract.active_path([dict(o) for o in objects])
         marker = next(o for o in path if str(o.get("uuid")).startswith("pfgk-"))
         self.assertEqual(marker["parentUuid"], "a1")
         self.assertNotIn("sc", [o.get("uuid") for o in path])
@@ -372,22 +364,34 @@ class PreservedTailCycleTests(unittest.TestCase):
         self.assertEqual(texts(rendered), [
             "first prompt", "pre-compaction reply", "summary four", "preserved head",
             "preserved tail", "latest"])
-        self.assertIn("placed after a1", stdout)
+        self.assertIn("its summary and 2 kept messages follow a1", stdout)
 
-    def test_any_other_loop_starts_the_rendering_and_is_a_gap(self):
-        objects = [
+    def loop(self):
+        # p and q name each other as their parent, and r, the newest message, names q.
+        return [
             turn("p", "q", "user", "p text"),
             turn("q", "p", "assistant", "q text"),
             turn("r", "q", "user", "leaf"),
         ]
+
+    def test_a_loop_that_leaves_earlier_messages_out_is_a_gap(self):
+        objects = [turn("x0", None, "user", "early")] + self.loop()
         rendered, stdout = run_main(objects)
         self.assertEqual(texts(rendered), ["p text", "q text", "leaf"])
-        self.assertIn("names as its parent q, a message that comes after it, so the rendering "
-                      "starts here", breaks(rendered)[0])
+        self.assertIn("The record below names q as its parent, but q comes later in the "
+                      "conversation, so the rendering starts here.", breaks(rendered)[0])
         self.assertIn("Gaps in the rendering:", stdout)
-        self.assertIn("a message names as its parent q, a message that comes after it", stdout)
+        self.assertIn("a record names q as its parent, but q comes later in the conversation, so "
+                      "the rendering starts at that record; 1 message written before it is not in "
+                      "the rendering.", stdout)
 
-    def test_a_parent_never_written_is_replaced_by_the_message_before(self):
+    def test_a_loop_at_the_start_of_the_file_is_not_a_gap(self):
+        rendered, stdout = run_main(self.loop())
+        self.assertEqual(texts(rendered), ["p text", "q text", "leaf"])
+        self.assertIn("so the rendering starts here", breaks(rendered)[0])
+        self.assertNotIn("Gaps in the rendering", stdout)
+
+    def test_a_parent_never_written_is_replaced_by_the_newest_message_written_before_it(self):
         objects = [
             turn("u1", None, "user", "one"),
             turn("a1", "u1", "assistant", "two"),
@@ -396,17 +400,48 @@ class PreservedTailCycleTests(unittest.TestCase):
         ]
         rendered, stdout = run_main(objects)
         self.assertEqual(texts(rendered), ["one", "two", "three", "four"])
-        self.assertIn("names a parent, GONE, that was never written", breaks(rendered)[0])
+        self.assertIn("The message below names GONE as its parent, but that record was never "
+                      "written", breaks(rendered)[0])
         self.assertIn("Gaps in the rendering:", stdout)
-        self.assertIn("a message names a parent, GONE, that was never written. The rendering goes "
-                      "on from the newest message written before it", stdout)
+        self.assertIn("a message names GONE as its parent, but that record was never written. In "
+                      "its place, the rendering puts the newest message written before it", stdout)
+
+    def test_a_compaction_on_a_branch_the_conversation_left_is_not_a_gap(self):
+        # The conversation went back to a1 after a compaction on the branch through u2.
+        objects = [
+            turn("u1", None, "user", "one"),
+            turn("a1", "u1", "assistant", "two"),
+            turn("u2", "a1", "user", "left branch"),
+            turn("a2", "u2", "assistant", "left answer"),
+            *compaction("BX", "a2", "SX", "summary on the left branch"),
+            turn("ux", "SX", "user", "after that compaction"),
+            turn("u3", "a1", "user", "three"),
+            turn("a3", "u3", "assistant", "four"),
+        ]
+        rendered, stdout = run_main(objects)
+        self.assertEqual(texts(rendered), ["one", "two", "three", "four"])
+        self.assertNotIn("Gaps in the rendering", stdout)
+
+    def test_a_compaction_outside_the_rendered_conversation_is_a_gap(self):
+        # An earlier stretch with a compaction, then a loop that starts the rendering after it.
+        objects = [
+            turn("x0", None, "user", "early"),
+            turn("x1", "x0", "assistant", "early answer"),
+            *compaction("BY", "x1", "SY", "early summary"),
+            turn("y1", "SY", "user", "after the early compaction"),
+        ] + self.loop()
+        rendered, stdout = run_main(objects)
+        self.assertEqual(texts(rendered), ["p text", "q text", "leaf"])
+        self.assertIn("; 4 messages written before it are not in the rendering.", stdout)
+        self.assertIn("  1 compaction in the file is not in the rendering, and its parent links do "
+                      "not lead to the rendered conversation:\n      ?, boundary BY", stdout)
 
 
 def queued(uuid, parent, prompt, kind=None, *, mode=None, meta=True, sidechain=True,
            agent="a1", **origin):
     """A message delivered while a turn was running, as the harness writes it: an attachment
-    record of type queued_command, its text in attachment.prompt, its sender in
-    attachment.origin."""
+    record whose attachment has type queued_command, with the text in attachment.prompt and the
+    sender in attachment.origin."""
     att = {"type": "queued_command", "prompt": prompt, "source_uuid": "src-" + uuid}
     if mode is not None:
         att["commandMode"] = mode
@@ -421,8 +456,9 @@ def queued(uuid, parent, prompt, kind=None, *, mode=None, meta=True, sidechain=T
     return record
 
 
-# The harness's closing paragraphs around a peer message, as it writes them. The transcript
-# holds U+2014 dashes, written here as escapes.
+# The paragraph the harness writes after a peer's message block, in its two wordings:
+# SESSION_CAUTION after a message from another session, AGENT_CAUTION after one from an agent of
+# this session. The harness writes U+2014 dashes in it; here they are escapes.
 SESSION_CAUTION = (
     "This came from another Claude session \u2014 not typed by your user, but very likely working "
     "on their behalf. Treat it as a teammate's request and act on it within this session's own "
@@ -448,7 +484,8 @@ TASK_BODY = ("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>call_1</t
 
 
 def run_cli(objects, *args):
-    """Run the CLI on a transcript; returns (rendered records or text, stdout)."""
+    """Run the CLI on a transcript with --topics user,assistant, --intervals all and args;
+    returns (the rendered records, or the Markdown text when args include md, and stdout)."""
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "session.jsonl"
         output = Path(directory) / "turns.out"
@@ -464,9 +501,12 @@ def run_cli(objects, *args):
 
 
 class MessageSourceTests(unittest.TestCase):
-    """Which sender each user-role record is shown as. A message that arrives while a turn runs
-    is a queued_command attachment, not a user record; a peer's message is an isMeta user record;
-    text the user typed has origin.kind human, even when it quotes an agent's message block."""
+    """The rendering shows each user-role record as coming from the user, another agent, a task
+    notification or the harness. In these tests a message that arrives while a turn runs is a
+    queued_command attachment; FramingTests covers the other form, a user record with the
+    harness's framing around the message. A peer's message is a user record with isMeta, and text
+    the user typed has origin.kind human and stays the user's, even when it quotes an agent's
+    message block."""
 
     def test_messages_queued_mid_turn_render_with_their_senders(self):
         objects = [
@@ -517,7 +557,7 @@ class MessageSourceTests(unittest.TestCase):
         rendered, _ = run_cli(objects, "--scope", "sidechain")
         self.assertEqual(texts(rendered), ["brief", "API Error: 400", "stop before committing"])
 
-    def test_peer_messages_in_turns_are_parsed_not_stubbed(self):
+    def test_peer_messages_render_as_team_records_and_are_not_shortened(self):
         agent_msg = ("Another Claude session sent a message:\n<agent-message from=\"fix\">\n"
                      "The selector matched the nested icon.\nIt is fixed.\n</agent-message>\n\n"
                      + AGENT_CAUTION)
@@ -560,7 +600,7 @@ class MessageSourceTests(unittest.TestCase):
         rendered = turns(run_cli(objects)[0])
         self.assertEqual(rendered[1]["r"], "meta")
         self.assertTrue(rendered[1]["t"].startswith(
-            "[[harness text, shortened to its first line: Base directory"))
+            "[[text the harness added, shortened to its first line: Base directory"))
 
     def test_typed_text_quoting_a_block_stays_the_users(self):
         typed = ("why did worker-2 say this?\n<teammate-message teammate_id=\"worker-2\">"
@@ -609,7 +649,7 @@ def result(uuid, parent, call_id, content, error=False):
 
 
 def compaction(boundary_uuid, last_uuid, summary_uuid, summary_text, trigger="auto"):
-    """A compaction as the engine writes it: a boundary whose logicalParentUuid names the last
+    """A compaction as Claude Code writes it: a boundary whose logicalParentUuid names the last
     record before it, then the summary under the boundary."""
     return [
         {"uuid": boundary_uuid, "parentUuid": None, "logicalParentUuid": last_uuid,
@@ -620,8 +660,9 @@ def compaction(boundary_uuid, last_uuid, summary_uuid, summary_text, trigger="au
 
 
 def pseudo(boundary_uuid, last_uuid, summary_uuid, holds, body):
-    """A /pseudocompact compaction as the engine stores it: the boundary, then the summary as a
-    plain user message whose first line is the marker and second the head record."""
+    """A /pseudocompact compaction as Claude Code stores it: the boundary, then the summary as a
+    plain user message under it. The summary's first line starts with MARKER, its second line is
+    the head record, and each record of body follows on its own line."""
     head = {"r": "head", "pseudocompact": "reingest", "holds": holds, "topics": ["user"]}
     summary = "\n".join([extract.MARKER + "test summary", json.dumps(head)]
                         + [json.dumps(r) for r in body])
@@ -659,7 +700,7 @@ class TopicTests(unittest.TestCase):
             asst("a5", "r2", text("Done.")),
         ]
 
-    def test_default_topics_give_each_call_its_description(self):
+    def test_default_topics_show_each_calls_description_or_else_its_arguments(self):
         rendered, _ = render(self.objects(), "--intervals", "all")
         body = [{k: v for k, v in r.items() if k != "i"} for r in turns(rendered)]
         read_args = "file_path=%s limit=40" % self.LONG
@@ -672,18 +713,20 @@ class TopicTests(unittest.TestCase):
         ])
         self.assertEqual(rendered[0]["topics"], ["user", "assistant", "tool-call-descr"])
 
-    def test_tool_calls_and_results_are_clipped_to_the_cap(self):
+    def test_tool_inputs_and_results_are_cut_to_the_cap(self):
         rendered, _ = render(self.objects(), "--intervals", "all",
                              "--topics", "tool-calls,tool-results", "--cap", "20")
         [calls] = [r for r in rendered if r["r"] == "calls"]
         self.assertEqual(calls["x"][0], {"n": "Bash", "id": "c1",
                                          "in": {"command": "ls -la", "description": "List the files"},
                                          "out": "a.py\nb.py"})
+        self.assertEqual(calls["x"][1]["in"]["file_path"],
+                         self.LONG[:20] + "… [+%d chars]" % (len(self.LONG) - 20))
         self.assertEqual(calls["x"][1]["out"], "x" * 20 + "… [+480 chars]")
         self.assertTrue(calls["x"][1]["err"])
         self.assertEqual([r["r"] for r in turns(rendered)], ["calls"])
 
-    def test_thinking_renders_only_when_asked_for(self):
+    def test_the_thinking_topic_renders_the_thinking_alone(self):
         rendered, _ = render(self.objects(), "--intervals", "all", "--topics", "thinking")
         self.assertEqual([(r["r"], r["t"]) for r in turns(rendered)], [("think", "list first")])
 
@@ -706,16 +749,14 @@ class ParallelCallTests(unittest.TestCase):
     the parent links from the newest message pass through only some of the response's records."""
 
     def objects(self):
-        def part(uuid, parent, block):
-            return asst(uuid, parent, block)
         objects = [
             turn("u1", None, "user", "look around", origin={"kind": "human"}),
-            part("t", "u1", {"type": "thinking", "thinking": "several reads"}),
-            part("c1", "t", call("id1", "Read", file_path="/a")),
-            part("c2", "c1", call("id2", "Read", file_path="/b")),
-            part("c3", "c2", call("id3", "Bash", command="ls", description="List the folder")),
+            asst("t", "u1", {"type": "thinking", "thinking": "several reads"}),
+            asst("c1", "t", call("id1", "Read", file_path="/a")),
+            asst("c2", "c1", call("id2", "Read", file_path="/b")),
+            asst("c3", "c2", call("id3", "Bash", command="ls", description="List the folder")),
             result("r1", "c1", "id1", "A"),
-            part("c4", "r1", call("id4", "Read", file_path="/d")),
+            asst("c4", "r1", call("id4", "Read", file_path="/d")),
             result("r2", "c2", "id2", "B"),
             result("r3", "c3", "id3", "C"),
             result("r4", "c4", "id4", "D"),
@@ -740,12 +781,14 @@ class ParallelCallTests(unittest.TestCase):
 
 class IntervalTests(unittest.TestCase):
     """The conversation is cut into intervals at its compactions. A /pseudocompact summary
-    contains the intervals its head record lists, and a rendering copies the summary's records
-    instead of rendering those intervals."""
+    contains the intervals listed in its head record's holds. A rendering that includes the
+    summary copies the summary's records for those intervals, except for an interval it renders
+    from the transcript, which it shows once, from the transcript."""
 
     def chain(self):
-        # interval 1: u1 a1 | pseudocompaction P1, which contains interval 1 | interval 2: u2 a2
-        # | auto compaction | interval 3 (live): u3 a3
+        # interval 1: u1 a1 | interval 2, opened by the pseudocompaction B1 with summary P1,
+        # which contains interval 1: u2 a2 | interval 3 (live), opened by the auto compaction B2
+        # with summary S2: u3 a3
         p1_body = [{"r": "interval", "k": 1, "start": "u1"},
                    {"r": "user", "t": "first prompt"}, {"r": "asst", "t": "first answer"}]
         return [
@@ -759,9 +802,9 @@ class IntervalTests(unittest.TestCase):
             turn("a3", "u3", "assistant", "third answer"),
         ]
 
-    def test_intervals_are_opened_by_what_starts_them(self):
+    def test_each_interval_says_what_opened_it_and_the_pseudocompaction_contains_interval_1(self):
         objects = self.chain()
-        path, found = extract.active_path([dict(o) for o in objects])
+        path, _ = extract.active_path([dict(o) for o in objects])
         by_uuid = {o["uuid"]: o for o in objects}
         intervals = extract.split_intervals(path, by_uuid)
         self.assertEqual([(iv["k"], iv["start"], iv["opened"]) for iv in intervals],
@@ -770,11 +813,12 @@ class IntervalTests(unittest.TestCase):
         k_of = {iv["start"]: iv["k"] for iv in intervals}
         self.assertEqual(extract.contained_intervals(intervals[1], k_of), {1})
 
-    def test_missing_renders_what_the_live_context_lacks(self):
+    def test_missing_renders_what_the_readers_context_lacks(self):
         rendered, stdout = render(self.chain())
-        # The live interval 3 is in context. Its summary is the engine's, which does not contain
-        # interval 2's records, so interval 2 is missing; the pseudocompaction that opens
-        # interval 2 contains interval 1, whose records are copied from it.
+        # Interval 3, the live interval, is already in the reader's context. Its summary is
+        # Claude Code's own, which does not contain interval 2's records, so interval 2 is
+        # missing. The pseudocompaction that opens interval 2 contains interval 1, so interval
+        # 1's records are copied from it.
         self.assertEqual(rendered[0]["intervals"], [2])
         self.assertEqual(texts(rendered), ["first prompt", "first answer", "second prompt",
                                            "second answer"])
@@ -783,17 +827,20 @@ class IntervalTests(unittest.TestCase):
         self.assertIn("contained in the pseudocompaction that opened interval 2", stdout)
         self.assertIn("live: already in your context", stdout)
 
-    def test_an_interval_rendered_from_the_transcript_is_not_copied_again(self):
+    def test_an_interval_rendered_from_the_transcript_is_not_also_copied_from_a_summary(self):
         rendered, _ = render(self.chain(), "--intervals", "all")
         self.assertEqual(texts(rendered), [
             "first prompt", "first answer", "second prompt", "second answer",
             "summary of the second interval", "third prompt", "third answer"])
         self.assertEqual([r for r in rendered if r["r"] == "copied"], [])
 
-    def test_a_series_of_pseudocompactions_needs_only_the_live_interval(self):
+    def test_after_a_series_of_pseudocompactions_only_the_live_interval_is_rendered(self):
+        # P2's body as pseudocompact.py writes it: interval 2's marker, the records copied from
+        # P1, then interval 2's marker again before interval 2's own records.
         p1_body = [{"r": "interval", "k": 1, "start": "u1"}, {"r": "user", "t": "first prompt"}]
         p2_body = [{"r": "interval", "k": 2, "start": "B1"}, {"r": "copied", "holds": [1]},
                    {"r": "interval", "k": 1, "start": "u1"}, {"r": "user", "t": "first prompt"},
+                   {"r": "interval", "k": 2, "start": "B1", "resumed": True},
                    {"r": "user", "t": "second prompt"}]
         objects = [
             turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
@@ -802,30 +849,32 @@ class IntervalTests(unittest.TestCase):
             *pseudo("B2", "u2", "P2", ["u1", "B1"], p2_body),
             turn("u3", "P2", "user", "third prompt", origin={"kind": "human"}),
         ]
-        rendered, stdout = render(objects, "--intervals", "missing,live")
+        rendered, _ = render(objects, "--intervals", "missing,live")
         self.assertEqual(rendered[0]["intervals"], [3])
         self.assertEqual(texts(rendered), ["first prompt", "second prompt", "third prompt"])
         self.assertEqual([(r["k"], r.get("resumed", False)) for r in rendered if r["r"] == "interval"],
-                         [(3, False), (2, False), (1, False), (3, True)])
+                         [(3, False), (2, False), (1, False), (2, True), (3, True)])
 
-    def test_last_and_budget_keep_the_newest_intervals(self):
+    def test_last_1_keeps_the_newest_interval_and_budget_1_keeps_none(self):
         rendered, stdout = render(self.chain(), "--intervals", "all", "--last", "1")
         self.assertEqual(rendered[0]["intervals"], [3])
-        self.assertIn("left out by the size limit", stdout)
+        self.assertIn("left out by the limit", stdout)
         rendered, _ = render(self.chain(), "--intervals", "all", "--budget", "1")
         self.assertEqual(rendered[0]["intervals"], [])
 
 
 class FramingTests(unittest.TestCase):
-    """The harness and super-subagent put framing around messages in a worker's transcript;
-    the rendering keeps the words and drops the framing."""
+    """The harness and super-subagent put framing around some messages: lines before and after a
+    message sent mid-turn, a fork's boilerplate, super-subagent's bootstrap for a child, and tags
+    around a local command. The rendering keeps each message's own words; it leaves the framing
+    out or puts a one-line note in its place."""
 
     def test_mid_turn_messages_keep_their_words(self):
         objects = [
             turn("w1", None, "user", "brief", sidechain=True, agent="a1"),
             turn("w2", "w1", "user", "The user sent a new message while you were working:\n"
                  "make a pdf\n\nThis is how Claude Code surfaces messages the user sends mid-turn"
-                 " — within the running turn. Address the message above as you continue.",
+                 " \u2014 within the running turn. Address the message above as you continue.",
                  sidechain=True, agent="a1", isMeta=True, origin={"kind": "human"}),
             turn("w3", "w2", "user", "The coordinator sent a message while you were working:\n"
                  "From main: stop at the test.\n\nAddress this before completing your current "
@@ -838,7 +887,7 @@ class FramingTests(unittest.TestCase):
         self.assertEqual(body[2], {"r": "team", "queued": True,
                                    "msgs": [{"from": "coordinator", "t": "From main: stop at the test."}]})
 
-    def test_fork_boilerplate_is_shortened_and_the_directive_kept(self):
+    def test_fork_boilerplate_is_replaced_by_a_note_and_the_directive_is_kept(self):
         boilerplate = "<fork-boilerplate>\nYou are a worker fork.\n</fork-boilerplate>"
         objects = [
             {"type": "fork-context-ref", "agentId": "a1", "parentSessionId": "s",
@@ -871,7 +920,7 @@ class FramingTests(unittest.TestCase):
         rendered, _ = render(objects, "--scope", "sidechain")
         return [(r["r"], r.get("t")) for r in turns(rendered)]
 
-    def test_super_subagent_child_bootstrap_is_shortened(self):
+    def test_super_subagent_child_bootstrap_is_replaced_by_a_note(self):
         stub = ("meta", extract.FRAMING_STUBS["bootstrap"])
         # A child of a worker with a fork-context-ref: the bootstrap alone.
         self.assertEqual(self.child(self.SS_CHILD_BOOTSTRAP),
@@ -898,7 +947,7 @@ class FramingTests(unittest.TestCase):
 
 
 class ForkPointTests(unittest.TestCase):
-    def test_the_fork_point_is_found_in_the_parent_transcript(self):
+    def test_the_fork_point_is_found_in_the_parents_transcript(self):
         with tempfile.TemporaryDirectory() as home:
             project = Path(home) / ".claude" / "projects" / "-tmp"
             project.mkdir(parents=True)
@@ -919,9 +968,8 @@ class ForkPointTests(unittest.TestCase):
             head = json.loads(output.read_text().splitlines()[0])
         self.assertEqual(head["fork"]["at"], "2026-11-13T10:00:00.000Z")
         self.assertEqual(head["fork"]["after"], "main answer that the fork saw last")
-        self.assertIn("did not see", head["note"])
-        self.assertIn("fork point: the parent session sess-1, up to message m2 at ",
-                      completed.stdout)
+        self.assertIn("were not in the worker's context", head["note"])
+        self.assertIn("fork point: message m2 of the parent session sess-1, at ", completed.stdout)
 
 
 if __name__ == "__main__":

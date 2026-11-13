@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-const SUMMARY = '[pseudocompact] /pseudocompact replaced the context: interval 1 of 1.\n{"r":"head","pseudocompact":"reingest","holds":["u1"]}\n{"r":"user","t":"hello"}'
+const SUMMARY = '[pseudocompact] At 2026-11-13 22:35 the context was replaced with interval 1 of 1, rendered from the transcript.\n{"r":"head","pseudocompact":"reingest","holds":["u1"]}\n{"r":"user","t":"hello"}'
 
 test('a compaction whose instructions are a summary takes the summary as the conversation', async ($, on) => {
   let coreRan = 0

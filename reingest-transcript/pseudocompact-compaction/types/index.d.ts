@@ -1,6 +1,6 @@
 /**
- * What the pseudocompact-compaction plugin adds to `$`: the sign that it is loaded, which the
- * pseudocompact plugin's /pseudocompact checks before it starts a compaction.
+ * What the pseudocompact-compaction plugin adds to `$`. The pseudocompact plugin's /pseudocompact
+ * calls `marker()` before each run to check that this plugin is loaded.
  */
 export type PseudocompactCompaction = {
   /**

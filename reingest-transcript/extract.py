@@ -2,10 +2,11 @@
 """Render the conversation in a Claude Code transcript, for reading it back.
 
 The script follows each message's parent link from the newest message back to the first, so it
-renders the conversation as it went on, without abandoned retries. `--scope main` renders the
-main session without its workers' records. `--scope sidechain` renders one worker's own records;
-for a fork, it leaves out the conversation the fork inherited from its parent and reports where
-that inherited part ends (the fork's `fork-context-ref` record).
+renders the conversation as it went on, without the branches it left, such as an edited prompt
+or a retried response. `--scope main` renders the main session without its workers' records.
+`--scope sidechain` renders one worker's own records. The transcript of a fork of the main
+session does not contain the conversation the fork inherited: its `fork-context-ref` record names
+the parent's last message in that conversation, and the report shows that message.
 
 The conversation is cut into intervals at its compactions. Interval 1 runs from the first message
 to the first compaction; the live interval runs from the last compaction to the newest message.
@@ -13,14 +14,18 @@ to the first compaction; the live interval runs from the last compaction to the 
 
 A summary that /pseudocompact wrote contains the intervals it rendered, and its head record lists
 them. A rendering that includes such a summary copies the summary's records, with their interval
-markers, and does not render those intervals again. The default, `missing`, renders the intervals
-that are neither the live interval nor contained in such a summary; the live interval is already
-in the reader's context.
+markers, instead of rendering those intervals from the transcript. An interval that is also
+selected on its own is rendered from the transcript, and its copy is left out. The default,
+`missing`, renders the intervals that are neither the live interval nor contained in such a
+summary; the live interval is already in the reader's context.
 
-When a message names a parent that was never written, as after a process was killed, the script
-goes on from the newest message written before it, and the report and the rendering both say so.
-Messages that Claude Code delivers while a turn is running are `attachment` records of type
-`queued_command`, not user messages, and render as turns. `<system-reminder>` blocks are removed.
+When a message names a parent that was never written, which happens when a process is killed, the
+script goes on from the newest message written before it, and says so in the report and in the
+rendering. Claude Code writes most messages delivered while a turn is running as `attachment`
+records of type `queued_command`, not as user messages. In a worker's transcript, a message from
+the user or the coordinator can also be a user message that starts with "The user sent a new
+message while you were working:" or "The coordinator sent a message while you were working:".
+Both render like other messages, marked `queued: true`. `<system-reminder>` blocks are removed.
 
 Output is JSONL by default, one record per line:
     {"r": "head", "scope": "main", "topics": [...], "intervals": [3, 4], ...}
@@ -31,13 +36,14 @@ Output is JSONL by default, one record per line:
     {"i": 15, "r": "calls", "x": [{"n": "Bash", "d": "List the skills repo"}]}
 `r` says what a record is: user (typed by the user), team (a message from another agent: a
 teammate, a peer session or subagent, or a fork's coordinator), task (a task notification), meta
-(text the harness adds, by default shortened to its first line), sys (interrupt markers and other
-text the harness adds), asst (the model's text), think (its thinking), calls (a run of tool calls,
-with their results when asked for), summary (a compaction's summary), interval (where an interval
-starts), copied (where the records copied from a /pseudocompact summary start), break (where a
-message's recorded parent link could not be followed, and what the rendering did instead).
-`queued: true` marks a message that arrived while a turn was running. `--format md` writes the
-same records as prose under banners.
+(text the harness adds, by default shortened to its first line), sys (other user-role text, such
+as interrupt markers, slash commands and their output, and a worker's brief), asst (the model's
+text), think (its thinking), calls (a run of tool calls, with their results when asked for),
+summary (a compaction's summary), interval (where an interval starts), copied (where the records
+copied from a /pseudocompact summary start), break (where a record's parent link could not be
+followed as recorded, and what the rendering did instead). `queued: true` marks a message that
+arrived while a turn was running. `--format md` writes the records as plain text, each under a
+banner line.
 
 Topics, `--topics` (comma-separated, or `all`; default user,assistant,tool-call-descr):
     user             the user role's text: typed prompts, other agents' messages, task
@@ -46,17 +52,18 @@ Topics, `--topics` (comma-separated, or `all`; default user,assistant,tool-call-
     assistant        the model's text
     thinking         the model's thinking, where the transcript kept its text
     tool-calls       each call's name, id and input, string values cut to --cap characters
-    tool-call-descr  each call's name and its `description` input; for a tool without one, its
+    tool-call-descr  each call's name and its `description` input; for a call without one, its
                      arguments on one line, cut to 80 characters
     tool-results     each call's result, cut to --cap characters
 When both tool-calls and tool-call-descr are given, tool-calls applies: the full input includes
 the description.
 
-Text the harness adds as a user message, an `isMeta: true` user record without a sender (a
-skill's contents, a local-command caveat, a session-name reminder), is shortened to its first
-line by default (`--meta stub`); a single skill load can be thousands of lines. A peer's message
-is `isMeta: true` too, but it has a sender and renders in full as a team record. `--meta drop`
-leaves such text out, and `--meta keep` keeps it whole.
+Text the harness adds as a user message is an `isMeta: true` user record without a sender, such
+as a skill's contents. By default (`--meta stub`) it is shortened to its first line, since a
+single skill load can be over a thousand lines; a single line of up to 120 characters stays
+whole. `--meta drop` leaves such text out, and `--meta keep` keeps it whole. A peer's message is
+`isMeta: true` too, but it has a sender and renders in full as a team record. A local command's
+caveat is left out in every mode.
 
 Usage:
     python3 extract.py <SESSION.jsonl | session id> <OUT> [--scope main|sidechain]
@@ -64,17 +71,20 @@ Usage:
         [--format jsonl|md] [--cap 300] [--meta stub|drop|keep]
 
 `--intervals` takes a comma-separated list of `missing`, `live`, `all`, and interval numbers or
-ranges (`3`, `2-4`; 1 is the oldest). The default is `missing` for --scope main, and
-`missing,live` for --scope sidechain, whose reader is a successor that has none of the worker's
-intervals in its context. `--last N` and `--budget TOKENS` keep only the newest of the selected
-intervals.
+ranges (`3`, `2-4`; 1 is the oldest). The default is `missing` for --scope main and
+`missing,live` for --scope sidechain, because a worker's records are read by a successor, whose
+context does not include them. `--last N` and `--budget TOKENS` keep only the newest of the
+selected intervals.
 
-The report on stdout lists the gaps in the rendering first, if there are any: a message whose
-parent was never written, a parent link that leads to a later message, a compaction that the
-parent links do not reach. Then it lists the compactions whose parent links loop back to them,
-with where the rendering placed their kept messages. The INTERVALS table at the end says what each
-interval is, how large its rendering is, and which lines of the output it takes. The Read tool
-reads at most about 25k tokens per call, so read a large interval in pages with offset and limit.
+After a summary line, the report on stdout lists the gaps in the rendering, if there are any: a
+message whose parent was never written, a loop in the parent links that leaves earlier messages
+out, and a compaction whose parent links do not lead to the rendered conversation. Then it lists
+the compactions whose parent links loop back to them, and where the rendering placed the messages
+each of them kept. The INTERVALS table at the end gives what opened each interval, when it ran,
+its own size and whether it is rendered. The own size counts the interval's own records as JSONL,
+without records copied from a pseudocompaction; a rendered interval's status also gives its lines
+in the output and their size, copied records included. The Read tool reads at most about 25k
+tokens per call, so read a large interval in pages with offset and limit.
 """
 import argparse
 import collections
@@ -110,8 +120,9 @@ def parse_topics(text):
         return TOPICS
     unknown = [t for t in names if t not in TOPICS]
     if unknown:
-        raise ValueError("unknown topic %s; the topics are %s, or all"
-                         % (", ".join(unknown), ", ".join(TOPICS)))
+        raise ValueError("unknown topic%s %s; the topics are %s, or all"
+                         % ("" if len(unknown) == 1 else "s", ", ".join(unknown),
+                            ", ".join(TOPICS)))
     return tuple(t for t in TOPICS if t in names)
 
 
@@ -130,8 +141,10 @@ def parse_intervals(text):
             raise ValueError("--intervals takes missing, live, all, a number or a range such as "
                              "2-4, not %r" % item)
         first, last = int(m.group(1)), int(m.group(2) or m.group(1))
-        if first < 1 or last < first:
-            raise ValueError("--intervals range %r is empty; intervals count from 1" % item)
+        if first < 1:
+            raise ValueError("--intervals: %r is not an interval; intervals count from 1" % item)
+        if last < first:
+            raise ValueError("--intervals range %r is empty: it ends before it starts" % item)
         ranges.append((first, last))
     if not words and not ranges:
         raise ValueError("--intervals is empty")
@@ -155,11 +168,11 @@ DECODER = json.JSONDecoder()
 
 
 def records(line):
-    """The JSON records on one line, in order; normally there is one. When the harness starts a
-    teammate, it writes the teammate's first user record (the brief) and a metadata record
-    (agent-name, cost-state) without a newline between them, so json.loads refuses the line, and
-    the rendering would lose the worker's first message. Raises ValueError when the rest of the
-    line is not a record."""
+    """The JSON records on one line, in order; normally there is one. The harness sometimes
+    writes two records on one line without a newline between them, such as a teammate's first
+    user record (the brief) followed by an agent-name record, or a message followed by a
+    cost-state record. json.loads refuses such a line whole, so this function decodes the records
+    one after the other. Raises ValueError when the rest of the line is not valid JSON."""
     out, pos = [], 0
     while pos < len(line):
         obj, end = DECODER.raw_decode(line, pos)
@@ -171,8 +184,8 @@ def records(line):
 
 
 def load(path):
-    """The transcript's records, and the numbers of the lines that are not JSON, which are
-    skipped: a line cut off when the process writing it was killed."""
+    """The transcript's records, and the numbers of the lines that were skipped because they are
+    not valid JSON, such as a line cut off when the process writing it was killed."""
     objs, skipped = [], []
     with open(path, encoding="utf-8") as fh:
         for n, line in enumerate(fh, 1):
@@ -248,7 +261,8 @@ def starts_conversation(rec, belongs):
 def walk_to_root(start, index, belongs):
     """Follows the parent links from `start`, and returns the records it passed and why it
     stopped: "origin" at a record that starts a conversation, "preamble" when that record is a
-    continuation summary, "fork" when it is a forkedFrom copy, "none" at another record without a
+    continuation summary, "fork" when it is a record copied from another session (it has
+    forkedFrom.sessionId), "none" at another record without a
     parent link, "cycle" at a record it passed already, and "dangling" at a parent that is not in
     `index`. A port of walkToRoot in ~/claude-patches/src/pfg-core.js, with the same reasons."""
     cur, seen, path = index.get(start), set(), []
@@ -274,9 +288,9 @@ def walk_to_root(start, index, belongs):
 
 
 def repair_preserved_tail_cycles(objs, belongs):
-    """Repairs the compactions whose parent links loop back to them, as step P of Patch K does
-    (~/claude-patches/src/d1e.js; the rule is the paragraph "An in-file LPU target is not
-    automatically a valid ancestor" in docs/invariant.md there).
+    """Repairs the compactions whose parent links loop back to them, as the preserved-tail repair
+    (step P of Patch K) in ~/claude-patches/src/d1e.js does; the rule is the paragraph "An in-file
+    LPU target is not automatically a valid ancestor" in ~/claude-patches/docs/invariant.md.
 
     A compaction keeps the last few messages before it verbatim
     (compactMetadata.preservedMessages). It can write them under its new summary while its
@@ -290,22 +304,24 @@ def repair_preserved_tail_cycles(objs, belongs):
     to the nearest record written before the boundary that is neither a kept message nor a marker.
     It repairs this layout only; walk_path reports any other loop.
 
-    Each repair records whether the first kept message's own record already names that record as
-    its parent (`recorded`: the compaction relinked only the last kept message); otherwise the
-    record was chosen by its position in the file. It also records whether the links from that
-    record lead back to the file's only first message that is not a fork copy (`proven`). The
-    report and the rendering do not show `proven`, but the marker's uuid depends on it, as in
-    Patch K: pfgk-seamClean-<boundary> when the repair is recorded or proven, pfgk-seam-<boundary>
-    otherwise, <boundary> being the boundary uuid's first 8 characters. The marker starts the
-    interval that the compaction opens, and a pseudocompaction summary lists the uuid of each
-    interval's start in its `holds`, so a marker with a different uuid would not match the
-    summaries already written.
+    The record is chosen by its position in the file. Each repair records whether the first kept
+    message's own record also names that record as its parent (`recorded`), and `proven`: the
+    file has exactly one message that starts a conversation and is not a fork copy, and the links
+    from that record lead back to it without passing a fork copy or a pfgk-seam- marker. The
+    report and the rendering do not show `proven`, but the marker's uuid depends on it:
+    pfgk-seamClean-<boundary> when the repair is recorded or proven, pfgk-seam-<boundary>
+    otherwise, <boundary> being the boundary uuid's first 8 characters. d1e.js uses the same
+    names but chooses seamClean only when the repair is proven. The marker starts the interval
+    that the compaction opens, and a pseudocompaction summary lists the uuid of each interval's
+    start in its `holds`, so a marker with a different uuid would not match the summaries already
+    written.
 
     Changes `objs`: inserts each marker before its boundary and rewrites the kept messages'
-    parent links on every copy of each record. The search for the record before the boundary and
-    the following of links see only `index`, the records `belongs` selects, so a record of another
-    conversation written just before the boundary (a worker's record in an older main file) is
-    never chosen."""
+    parent links on every copy of each record. The function looks for the record before the
+    boundary, and follows links, only among the records `belongs` selects (`index`), so it never
+    chooses a record of another conversation written just before the boundary, such as a worker's
+    record in an older main file. A compaction at the start of the file, with no record before
+    its boundary, is not repaired; walk_path reports its loop."""
     repairs = []
     index = {o["uuid"]: o for o in objs if "uuid" in o and belongs(o)}
     i = 0
@@ -376,17 +392,16 @@ def walk_path(objs, belongs):
 
     `belongs` selects every record that can be part of the conversation, tool results and
     attachments included. The newest message, and the message that stands in for a missing
-    parent, are chosen among the records of turns: user and assistant records and queued
-    messages, so a message that arrived after the last answer (the user's last word to a worker
-    that then died) is still the newest. edge() follows logicalParentUuid where a record has one,
-    so the links lead on past each compaction.
+    parent, are chosen among the user and assistant records and the queued messages, so a
+    message that arrived after the last answer, such as one the user sent to a worker just before
+    it stopped, still counts as the newest. edge() follows logicalParentUuid where a record has
+    one, so the links lead on past each compaction.
 
     First, repair_preserved_tail_cycles repairs the compactions whose parent links loop back to
     them; each repair on the path is returned among the breaks, as kind "preserved-tail", at its
-    marker. A parent that was never written is replaced by the newest message written before, a
-    link the function infers. Any other link back to a record already on the path is a loop: the
-    function reports it and stops there, since placing the rest by the order the file was written
-    in would be a guess.
+    marker. When a message's parent was never written, the function goes on from the newest
+    message written before it and records the place among the breaks. Any other link back to a
+    record already on the path is a loop: the function reports it and stops there.
     """
     repairs = repair_preserved_tail_cycles(objs, belongs)
     by = {o["uuid"]: o for o in objs if "uuid" in o and belongs(o)}
@@ -409,12 +424,13 @@ def walk_path(objs, belongs):
         if nxt in by and nxt not in seen:
             cur = by[nxt]
             continue
-        # The recorded links end here. Only now is the list of earlier messages needed, so
-        # following a conversation without a break takes time linear in the file's length.
+        # The recorded links end here. The list of earlier messages is built only at a break,
+        # so following a conversation without breaks takes time linear in the file's length.
         here = pos.get(cur.get("uuid"), len(objs))
         earlier = [o for i, o in convo if i < here and o.get("uuid") not in seen]
         brk = {"at": cur.get("uuid"), "ts": cur.get("timestamp") or "", "missing": nxt,
-               "orphaned": len(earlier), "bridged": False, "to": None, "to_ts": ""}
+               "earlier": len(earlier), "boundary": is_boundary(cur), "bridged": False,
+               "to": None, "to_ts": ""}
         if nxt in seen:
             brk["why"] = "cycle"
             breaks.append(brk)
@@ -433,34 +449,41 @@ def walk_path(objs, belongs):
     for rep in repairs:
         if rep["marker"] in on_path:
             breaks.append({"at": rep["marker"], "ts": rep["ts"], "why": "preserved-tail",
-                           "missing": rep["tail"], "orphaned": 0, "bridged": True,
-                           "to": rep["predecessor"], "to_ts": "", "repair": rep})
+                           "missing": rep["tail"], "earlier": 0, "boundary": False,
+                           "bridged": True, "to": rep["predecessor"], "to_ts": "",
+                           "repair": rep})
     path.reverse()
     breaks.reverse()
     return path, breaks
 
 
 def break_note(brk):
-    """The note the rendering puts where a message's recorded parent link could not be
-    followed."""
+    """The note the rendering puts where a record's parent link could not be followed as
+    recorded."""
     if brk["why"] == "preserved-tail":
         rep = brk["repair"]
-        where = ("which the first of them names as its parent" if rep["recorded"] else
-                 "the last record written before the compaction apart from the kept messages")
-        return ("The compaction at boundary %s kept the last %d messages before it, but its parent "
-                "links loop back to it. Its summary follows, then those messages in the order the "
-                "compaction recorded, placed after %s, %s."
-                % (rep["boundary"], rep["count"], rep["predecessor"], where))
+        note = ("The compaction at boundary %s kept the last %s before it, and its parent links "
+                "loop back to it. Its summary comes next, then the kept messages in the order the "
+                "compaction listed them, after the last other record written before the boundary"
+                % (rep["boundary"][:8], plural(rep["count"], "message")))
+        if rep["recorded"]:
+            note += "; the first kept message also names that record as its parent"
+        return note + "."
+    missing = brk["missing"][:8]
+    if brk["why"] == "cycle" and brk["boundary"]:
+        return ("The compaction at boundary %s names %s as the last message before it, but %s "
+                "comes later in the conversation, so the rendering starts at this compaction."
+                % (brk["at"][:8], missing, missing))
     if brk["why"] == "cycle":
-        return ("The message below names as its parent %s, a message that comes after it, so the "
-                "rendering starts here." % brk["missing"])
+        return ("The record below names %s as its parent, but %s comes later in the conversation, "
+                "so the rendering starts here." % (missing, missing))
     if brk["bridged"]:
-        return ("The message below names a parent, %s, that was never written, as happens when a "
-                "process is killed. The messages above are the newest ones written before it, not "
-                "its recorded parent, so the two parts may not have followed each other."
-                % brk["missing"])
-    return ("The message below names a parent, %s, that was never written, and the file does not "
-            "have an earlier message to go on from, so the rendering starts here." % brk["missing"])
+        return ("The message below names %s as its parent, but that record was never written, as "
+                "happens when a process is killed. The message above it is the newest one written "
+                "before it, so the two may not have followed each other." % missing)
+    return ("The message below names %s as its parent, but that record was never written, and the "
+            "file does not have a message written before this one, so the rendering starts here."
+            % missing)
 
 
 def active_path(objs):
@@ -473,10 +496,11 @@ def sidechain_path(objs, requested_agent_id=None):
     """One worker's own records, without the conversation it inherited, as (path, breaks, agent
     id, its last fork-context-ref or None, the number of its fork-context-refs).
 
-    A fork's transcript starts with a `fork-context-ref` record, followed by the fork's own
-    records, whose `isSidechain` field is true. The reference has no UUID and no parent link, so
-    it is returned separately. A general-purpose worker may not have a reference; its first
-    message is then its first record without a parent.
+    The transcript of a fork of the main session starts with a `fork-context-ref` record,
+    followed by the fork's own records, whose `isSidechain` field is true. The reference does not
+    have a UUID or a parent link, so it is returned separately. Other workers, including most
+    forks of workers, do not have a reference; their first message is their first record without
+    a parent.
     """
     ids = []
     for o in objs:
@@ -509,9 +533,9 @@ def meta_stub(txt, node):
     if len(first) > 100:
         first = first[:100] + "…"
     src = node.get("sourceToolUseID")
-    via = " | from tool call %s" % src if src else ""
+    via = ", from tool call %s" % src if src else ""
     count = txt.count("\n") + 1
-    return ("[[harness text, shortened to its first line: %s (%d line%s%s)]]"
+    return ("[[text the harness added, shortened to its first line: %s (%d line%s%s)]]"
             % (first, count, "" if count == 1 else "s", via))
 
 
@@ -580,8 +604,8 @@ def parse_messages(text):
 
 def parse_task(text):
     """A <task-notification>'s fields as a record, or None when `text` does not contain any of
-    them. The <note> element is left out: it is the same sentence in every notification, and a
-    notification comes each time the agent stops."""
+    them. The <note> element is left out: it is one of a few fixed sentences the harness repeats,
+    and the summary already says what happened."""
     d = {k: v.strip() for k, v in TASK_RE.findall(text)}
     if not d:
         return None
@@ -615,8 +639,8 @@ LOCAL_OUTPUT_RE = re.compile(r"\A\s*<local-command-(stdout|stderr)>(.*?)</local-
 LOCAL_CAVEAT_RE = re.compile(r"\A\s*<local-command-caveat>.*?</local-command-caveat>\s*\Z", re.S)
 FRAMING_STUBS = {
     "fork": "[[fork boilerplate left out]]",
-    "bootstrap": ("[[super-subagent's bootstrap left out: the records above are the history "
-                  "this child was copied from]]"),
+    "bootstrap": ("[[super-subagent's bootstrap message left out; the records above are a copy "
+                  "of the parent worker's history]]"),
 }
 
 
@@ -624,10 +648,10 @@ def unwrap(text):
     """A message's own words and the framing around them, as (words, framing). framing is
     "mid-turn" (the user's or the coordinator's message delivered while the worker ran), "fork"
     (a fork's boilerplate, with the parent's directive after it when the directive came in the
-    same message), "bootstrap" (super-subagent's bootstrap of a child copied from a worker; the
-    whole text is framing), "command" (a slash command the user ran, as `/name args`, or its
-    output), "caveat" (the harness's note before a command's records; the whole text is framing)
-    or None."""
+    same message), "bootstrap" (super-subagent's bootstrap message for a child copied from a
+    worker, with the parent's directive after it when the directive came in the same message),
+    "command" (a slash command the user ran, as `/name args`, or its output), "caveat" (the
+    harness's note before a command's records; the whole text is framing) or None."""
     for prefix in (USER_MID_TURN, COORDINATOR_MID_TURN):
         if text.startswith(prefix):
             words = text[len(prefix):]
@@ -673,14 +697,16 @@ def source_of(node, text, origin, is_meta, command_mode):
     message block. A task notification has `origin.kind == "task-notification"`; an older
     queued one has only `commandMode: "task-notification"`. A peer's message has
     `origin.kind == "peer"` and `isMeta: true` (so shortening every isMeta record would hide it),
-    with its words in an `<agent-message>` or `<cross-session-message>` block. A fork's
-    coordinator has `origin.kind == "coordinator"` and no block. A teammate's message has neither
+    with its words in an `<agent-message>` or `<cross-session-message>` block. A message from a
+    fork's coordinator has `origin.kind == "coordinator"` and no block. A teammate's message has
+    neither
     `origin` nor `isMeta` and is otherwise identical to typed text, so only its parsed
     `<teammate-message>` blocks identify it. Blocks are not parsed in a compaction summary or in
     text the harness added without a sender (such as a skill's contents), since those quote them.
     Any other user-role text is `meta` when it has `isMeta` (text the harness added) and `sys`
-    otherwise (interrupt markers and other text the harness inserts), so it is not shown as the
-    user's.
+    otherwise, so it is not shown as the user's: interrupt markers, a worker's brief, a message
+    whose `origin.kind` is another kind (such as "plugin"), and every typed prompt of a Claude
+    Code version that did not record `origin` yet.
     """
     kind = origin.get("kind") if isinstance(origin, dict) else None
     if kind == "human":
@@ -720,8 +746,8 @@ def clip(v, cap):
 
 
 def describe_call(inp):
-    """A tool call in one line: its `description` input, or else its arguments as key=value
-    pairs on one line, cut to DESCR_WIDTH characters."""
+    """A tool call in one line: its `description` input whole, or else its arguments as
+    key=value pairs, cut to DESCR_WIDTH characters."""
     if isinstance(inp, dict):
         d = inp.get("description")
         if isinstance(d, str) and d.strip():
@@ -863,21 +889,23 @@ def contained_intervals(iv, k_of):
 
 
 def select_intervals(intervals, words, ranges, live_in_context):
-    """Returns (rendered, contained_in): the numbers of the intervals to render, and, for each
-    interval that is not rendered but is contained in the pseudocompaction that opens a rendered
-    interval or the reader's context, the number of the interval that pseudocompaction opened.
+    """Returns (rendered, contained_in). rendered is the set of the numbers of the intervals to
+    render. contained_in maps each interval that is not rendered, but is contained in the
+    pseudocompaction that opens a rendered interval or the live interval in the reader's
+    context, to the number of the interval that pseudocompaction opens.
 
     `missing` adds, newest first, each interval that is not covered yet. The intervals that are
     rendered or in the reader's context are covered, and so are the intervals contained in the
     pseudocompaction at the start of a covered interval. A summary's `holds` also lists what it
-    copied from earlier summaries, so one pseudocompaction covers the whole series of
-    pseudocompactions before it. The reader's context is the live interval when
+    copied from earlier summaries, so the newest pseudocompaction of a series contains the
+    intervals of all the pseudocompactions before it. The reader's context is the live interval
+    when
     `live_in_context` (a conversation reading itself back), and empty otherwise."""
     n = len(intervals)
     k_of = {iv["start"]: iv["k"] for iv in intervals}
     for first, last in ranges:
         if last > n:
-            raise ValueError("interval %d does not exist; the conversation has %d interval%s"
+            raise ValueError("--intervals names interval %d, but the conversation has %d interval%s"
                              % (last, n, "" if n == 1 else "s"))
     rendered = set()
     for first, last in ranges:
@@ -905,12 +933,16 @@ def select_intervals(intervals, words, ranges, live_in_context):
 
 
 def limit_intervals(intervals, renderer, rendered, contained_in, last=None, budget=None, keep=()):
-    """The newest of the intervals that are rendered or contained in a pseudocompaction, within
-    `last` intervals and `budget` tokens: (rendered, contained_in, kept). Each interval is
+    """The newest of the intervals that the output will include, within `last` intervals and
+    `budget` tokens: (rendered, contained_in, kept). The output includes the rendered intervals
+    and the intervals contained in the pseudocompaction of a rendered interval; an interval
+    contained in the pseudocompaction of the live interval in the reader's context is not part of
+    the output, so the limits do not count it, and it stays in contained_in. Each interval is
     measured as it renders under the renderer's topics, so narrower topics fit more of them. The
     intervals kept are consecutive: counting stops at the first interval past a limit. An
-    interval in `keep` stays whatever its size."""
-    included = sorted(set(rendered) | set(contained_in), reverse=True)
+    interval in `keep` is kept even past a limit."""
+    copied = {k for k, c in contained_in.items() if c in rendered}
+    included = sorted(set(rendered) | copied, reverse=True)
     total, kept = 0, set()
     for k in included:
         iv = intervals[k - 1]
@@ -922,8 +954,8 @@ def limit_intervals(intervals, renderer, rendered, contained_in, last=None, budg
             break
         kept.add(k)
         total += size
-    return ({k for k in rendered if k in kept}, {k: c for k, c in contained_in.items() if k in kept},
-            kept)
+    return ({k for k in rendered if k in kept},
+            {k: c for k, c in contained_in.items() if k in kept or k not in copied}, kept)
 
 
 def interval_marker(iv):
@@ -933,8 +965,8 @@ def interval_marker(iv):
 
 # ---- rendering ------------------------------------------------------------------------------
 
-# Stands in, among an interval's own records, for the records copied from its /pseudocompact
-# summary, which assemble() puts in its place.
+# A placeholder among an interval's own records; assemble() replaces it with the records copied
+# from the interval's /pseudocompact summary.
 SUMMARY_RECORDS = object()
 
 
@@ -962,8 +994,8 @@ class Renderer:
 
     def response_of(self, o):
         """The records of `o`'s response, in file order: those on the path, and those whose
-        parent is on the path or is another record of the response. Only the first call for a
-        response returns them, and later calls return []. A record without a message id is a
+        parent is on the path or is another record of the response. It returns them the first
+        time it is called for a response, and [] after that. A record without a message id is a
         response of its own."""
         mid = (o.get("message") or {}).get("id")
         if not isinstance(mid, str) or not mid:
@@ -997,7 +1029,9 @@ class Renderer:
         ("call", entry) for the caller to gather into a calls record."""
         found = turn_of(o)
         if found is None:
-            return []  # ai-title / file-history-snapshot / mode / other attachments / etc.
+            # Records that are not turns: ai-title, file-history-snapshot, mode, and attachments
+            # other than queued messages.
+            return []
         role, content, origin, is_meta, command_mode = found
         if role == "assistant":
             out, blocks = [], []
@@ -1135,13 +1169,14 @@ class Renderer:
                 rec = self.under_topics(rec)
                 if rec is not None:
                     out.append(rec)
-        # When this rendering renders every interval the summary contains from the transcript,
-        # or leaves them out, only the copied record is left, and it goes too.
+        # When every interval the summary contains is either rendered from the transcript or
+        # left out, only the `copied` record remains, and it is dropped too.
         return out if len(out) > 1 else []
 
     def under_topics(self, rec):
-        """A copied record as the current topics have it, or None when they leave it out. A
-        copied record has only what its own rendering had, so topics can only take parts away."""
+        """A record copied from a summary, reduced to the current topics, or None when the
+        topics leave it out. Such a record has only the parts its original rendering had, so the
+        topics can only remove parts."""
         kind = rec.get("r")
         rec = {k: v for k, v in rec.items() if k != "i"}
         if kind in KIND_TOPIC:
@@ -1224,19 +1259,20 @@ def jsonl(rec):
 
 
 def md(rec):
-    """One record as banner-delimited prose."""
+    """One record as text for --format md, under a banner line."""
     r = rec.get("r")
     if r == "head":
-        return ("# transcript (%s)\n# Source: %s\n# Topics: %s\n\n"
+        return ("# Transcript\n# %s\n# Source: %s\n# Topics: %s\n\n"
                 % (rec.get("note", ""), rec.get("src", ""), ", ".join(rec.get("topics", []))))
     if r == "interval" and rec.get("resumed"):
-        return "== interval %s resumes\n\n" % rec.get("k")
+        return "== interval %s, continued\n\n" % rec.get("k")
     if r == "interval":
         return ("=" * 70 + "\n== interval %s, opened by %s, %s to %s\n" % (
             rec.get("k"), rec.get("opened"), rec.get("from"), rec.get("to")) + "=" * 70 + "\n\n")
     if r == "copied":
-        return ("~~~ copied from the pseudocompaction of %s: intervals %s\n\n"
-                % (rec.get("at"), ", ".join(str(k) for k in rec.get("holds", [])) or "(none left)"))
+        holds = ", ".join(str(k) for k in rec.get("holds", []))
+        return ("~~~ copied from the pseudocompaction of %s%s\n\n"
+                % (rec.get("at"), ": intervals " + holds if holds else ""))
     if r == "break":
         return "!" * 70 + "\n[[" + rec.get("t", "") + "]]\n" + "!" * 70 + "\n\n"
     lines = []
@@ -1318,42 +1354,58 @@ def walk(objs, scope="main", agent_id=None):
 
 
 def coverage_lines(objs, path, breaks, belongs):
-    """The report's lines as (gaps, repairs), each empty when there is nothing to report. The
-    gaps say where the rendering lacks part of the conversation: a message whose parent was never
-    written, a parent link that leads to a later message, a compaction that the parent links do
-    not reach. Without them, the INTERVALS table would describe less than the whole file without
-    saying so. The repairs list the compactions whose parent links loop back to them, and where
-    the rendering placed their kept messages."""
+    """The report's lines as (gaps, repairs), each empty when there is nothing to report.
+
+    The gaps say where the rendering lacks part of the conversation: a message whose parent was
+    never written, a loop in the parent links that leaves earlier messages out, and a compaction
+    whose parent links do not lead to the rendered conversation. Without them, the INTERVALS
+    table would describe less than the conversation without saying so. A compaction whose links
+    do lead to the rendered conversation is on a branch the conversation left, and a loop that
+    leaves out nothing only changes where the rendering starts, so neither is a gap. The repairs
+    list the compactions whose parent links loop back to them, and where the rendering placed
+    their kept messages."""
     on_path = {o.get("uuid") for o in path}
-    real = [s for s in breaks if s["why"] in ("missing", "cycle")]
+    index = {o["uuid"]: o for o in objs if "uuid" in o and belongs(o)}
     repaired = [s["repair"] for s in breaks if s["why"] == "preserved-tail"]
     repaired_bounds = {r["boundary"] for r in repaired}
+
+    def apart(o):
+        walked, _ = walk_to_root(o.get("uuid"), index, belongs)
+        return not any(r.get("uuid") in on_path for r in walked)
+
     unreached = [o for o in objs if belongs(o) and starts_interval(o)
                  and not str(o.get("uuid", "")).startswith(GHOST_PREFIX)
-                 and o.get("uuid") not in on_path and o.get("uuid") not in repaired_bounds]
+                 and o.get("uuid") not in on_path and o.get("uuid") not in repaired_bounds
+                 and apart(o)]
     gaps = []
-    for s in real:
-        if s["why"] == "cycle":
-            line = ("  At %s, a message names as its parent %s, a message that comes after it, so "
-                    "the rendering starts there" % (localtime(s["ts"]), s["missing"][:8]))
-            if s["orphaned"]:
-                line += ("; %s written before it %s not in the rendering"
-                         % (plural(s["orphaned"], "message"),
-                            "is" if s["orphaned"] == 1 else "are"))
-            gaps.append(line + ".")
-        elif s["bridged"]:
-            gaps.append("  At %s, a message names a parent, %s, that was never written. The "
-                        "rendering goes on from the newest message written before it, at %s; the "
-                        "two may not have followed each other."
-                        % (localtime(s["ts"]), s["missing"][:8], localtime(s["to_ts"])))
-        else:
-            gaps.append("  At %s, the rendering starts with a message whose parent, %s, was never "
-                        "written." % (localtime(s["ts"]), s["missing"][:8]))
+    for s in breaks:
+        missing = s["missing"][:8]
+        if s["why"] == "cycle" and s["earlier"]:
+            if s["boundary"]:
+                line = ("  At %s, the compaction at boundary %s names %s as the last message before "
+                        "it, but %s comes later in the conversation, so the rendering starts at "
+                        "that compaction" % (localtime(s["ts"]), s["at"][:8], missing, missing))
+            else:
+                line = ("  At %s, a record names %s as its parent, but %s comes later in the "
+                        "conversation, so the rendering starts at that record"
+                        % (localtime(s["ts"]), missing, missing))
+            gaps.append("%s; %s written before it %s not in the rendering."
+                        % (line, plural(s["earlier"], "message"),
+                           "is" if s["earlier"] == 1 else "are"))
+        elif s["why"] == "missing" and s["bridged"]:
+            gaps.append("  At %s, a message names %s as its parent, but that record was never "
+                        "written. In its place, the rendering puts the newest message written "
+                        "before it, from %s; the two may not have followed each other."
+                        % (localtime(s["ts"]), missing, localtime(s["to_ts"])))
+        elif s["why"] == "missing":
+            gaps.append("  At %s, the rendering starts with a message that names %s as its parent, "
+                        "but that record was never written." % (localtime(s["ts"]), missing))
     if unreached:
         one = len(unreached) == 1
-        gaps.append("  %s not in the rendering, and neither is the conversation before %s:"
-                    % (plural(len(unreached), "compaction") + (" is" if one else " are"),
-                       "it" if one else "them"))
+        gaps.append("  %s in the file %s not in the rendering, and %s parent links do not lead to "
+                    "the rendered conversation:"
+                    % (plural(len(unreached), "compaction"), "is" if one else "are",
+                       "its" if one else "their"))
         for o in unreached:
             gaps.append("      %s, %s %s" % (localtime(o.get("timestamp") or ""),
                                              "boundary" if is_boundary(o) else "summary",
@@ -1366,11 +1418,14 @@ def coverage_lines(objs, path, breaks, belongs):
                        % (plural(len(repaired), "compaction"),
                           "it" if len(repaired) == 1 else "them"))
         for r in repaired:
-            repairs.append("  %s, boundary %s: %s, placed after %s, %s"
-                           % (localtime(r["ts"]), r["boundary"][:8],
-                              plural(r["count"], "kept message"), r["predecessor"][:8],
-                              "which the first of them names as its parent" if r["recorded"]
-                              else "chosen by its position in the file"))
+            line = ("  %s, boundary %s: its summary and %s follow %s, the last other record "
+                    "before the boundary" % (localtime(r["ts"]), r["boundary"][:8],
+                                             plural(r["count"], "kept message"),
+                                             r["predecessor"][:8]))
+            if r["recorded"]:
+                line += ("; the first kept message also names %s as its parent"
+                         % r["predecessor"][:8])
+            repairs.append(line)
     return gaps, repairs
 
 
@@ -1387,16 +1442,17 @@ def status_of(k, n, rendered, contained_in, live_in_context, limited=()):
     if live_in_context and k == n:
         return "live: already in your context"
     if k in limited:
-        return "left out by the size limit"
+        return "left out by the limit"
     return "left out"
 
 
 def interval_table(intervals, renderer, rendered, contained_in, live_in_context, where=None,
                    limited=()):
     """The INTERVALS table, one line per interval; `where` maps a rendered interval to the
-    place in the output it occupies, and `limited` names the intervals a size limit left out."""
+    place in the output it occupies, and `limited` names the intervals that --last, --budget or
+    another limit left out."""
     n = len(intervals)
-    rows = ["  %2s  %-28s  %-11s  %-11s  %9s  %s" % ("k", "opened by", "from", "to", "size",
+    rows = ["  %2s  %-28s  %-11s  %-11s  %9s  %s" % ("k", "opened by", "from", "to", "own size",
                                                     "status")]
     for iv in intervals:
         k = iv["k"]
@@ -1404,8 +1460,7 @@ def interval_table(intervals, renderer, rendered, contained_in, live_in_context,
         if where and k in where:
             status += ": " + where[k]
         rows.append("  %2d  %-28s  %-11s  %-11s  %9s  %s"
-                    % (k, iv["opened"], localtime(iv["from"]),
-                       "now" if k == n else localtime(iv["to"]),
+                    % (k, iv["opened"], localtime(iv["from"]), localtime(iv["to"]),
                        ktok(renderer.size(iv)) + " tok", status))
     return rows
 
@@ -1429,10 +1484,10 @@ def main():
                     help="keep only the newest N of the selected intervals")
     ap.add_argument("--budget", type=int, metavar="TOKENS",
                     help="keep only the newest of the selected intervals that fit in TOKENS")
-    ap.add_argument("--cap", type=int, default=300,
+    ap.add_argument("--cap", type=int, default=300, metavar="N",
                     help="cut tool inputs and results to N characters; 0 keeps them whole")
     ap.add_argument("--meta", choices=("stub", "drop", "keep"), default="stub",
-                    help="text the harness adds as a user message (a skill's contents, caveats): "
+                    help="text the harness adds as a user message, such as a skill's contents: "
                          "shorten it to its first line (default), drop it, or keep it whole")
     ap.add_argument("--format", choices=("jsonl", "md"), default="jsonl",
                     help="jsonl (default): one record per line; md: the same records as prose "
@@ -1443,7 +1498,8 @@ def main():
     try:
         topics = parse_topics(a.topics)
         # The main conversation is read back by itself, and the live interval is in its
-        # context; a worker's records are read by a successor, which has none of them.
+        # context; a worker's records are read by a successor, whose context does not include
+        # them.
         words, ranges = parse_intervals(a.intervals or ("missing" if a.scope == "main"
                                                         else "missing,live"))
         source = resolve_transcript(a.jsonl)
@@ -1452,8 +1508,8 @@ def main():
 
     objs, skipped = load(source)
     for n in skipped:
-        print("note: line %d is not JSON and was skipped, as when a killed process left it "
-              "unfinished" % n)
+        print("note: skipped line %d, which is not valid JSON; a process killed while writing "
+              "leaves such a line" % n)
     try:
         path, breaks, belongs, agent, reference, reference_count = walk(objs, a.scope, a.agent_id)
     except ValueError as error:
@@ -1461,9 +1517,12 @@ def main():
     by_uuid = {o["uuid"]: o for o in objs if "uuid" in o}
     intervals = split_intervals(path, by_uuid)
     if not intervals:
-        ap.error("%s does not contain a user or assistant message to render" % source)
+        ap.error("%s does not contain a user or assistant message of the main conversation; for a "
+                 "worker's transcript, add --scope sidechain" % source if a.scope == "main" else
+                 "%s does not contain a user or assistant message to render" % source)
+    live_in_context = a.scope == "main"
     try:
-        rendered, contained_in = select_intervals(intervals, words, ranges, live_in_context=True)
+        rendered, contained_in = select_intervals(intervals, words, ranges, live_in_context)
     except ValueError as error:
         ap.error(str(error))
     renderer = Renderer(path, breaks, by_uuid, topics, a.cap, a.meta)
@@ -1471,7 +1530,7 @@ def main():
         ap.error("--last takes a number of intervals from 1 up")
     kept, limited = None, set()
     if a.last is not None or a.budget is not None:
-        before = rendered | set(contained_in)
+        before = rendered | {k for k, c in contained_in.items() if c in rendered}
         rendered, contained_in, kept = limit_intervals(intervals, renderer, rendered, contained_in,
                                                      a.last, a.budget)
         limited = before - kept
@@ -1479,8 +1538,9 @@ def main():
 
     head = {"r": "head", "scope": a.scope, "src": source, "topics": list(topics),
             "intervals": sorted(rendered), "of": len(intervals),
-            "note": ("the main conversation" if a.scope == "main"
-                     else "the worker's own records; the conversation it inherited is left out")}
+            "note": ("the main conversation" if a.scope == "main" else
+                     "the worker's own records, without the conversation it inherited from its "
+                     "parent session" if reference else "the worker's own records")}
     if agent:
         head["agent"] = agent
     point = fork_point(reference) if reference else None
@@ -1497,14 +1557,22 @@ def main():
                 gist = "tool call%s %s" % ("" if len(names) == 1 else "s", ", ".join(names)) if names else ""
             if gist:
                 head["fork"]["after"] = gist[:100] + ("…" if len(gist) > 100 else "")
-            head["note"] = ("The worker's own records. It inherited the parent session's "
-                            "conversation up to %s, which is left out here; a fork of the parent "
-                            "made later has that conversation and the parent's turns after it, "
-                            "which this worker did not see." % point.get("timestamp"))
+            head["note"] = ("The worker's own records. The worker also inherited its parent "
+                            "session's conversation, up to the parent's message of %s; that "
+                            "conversation is in the parent's transcript, not in this one. The "
+                            "parent's turns after that time were not in the worker's context."
+                            % point.get("timestamp"))
     if "tool-calls" in topics or "tool-results" in topics:
-        head["tools"] = ("tool inputs and results are cut to %d characters; search src for the "
-                         "call's id to read them whole" % a.cap if a.cap > 0 else
-                         "tool inputs and results are whole")
+        what = "tool " + " and ".join(word for word, topic in (("inputs", "tool-calls"),
+                                                               ("results", "tool-results"))
+                                      if topic in topics)
+        if a.cap <= 0:
+            head["tools"] = "%s are whole" % what
+        elif "tool-calls" in topics:
+            head["tools"] = ("%s are cut to %d characters; to read one whole, search the transcript "
+                             "in src for the call's id" % (what, a.cap))
+        else:
+            head["tools"] = "%s are cut to %d characters" % (what, a.cap)
     write = jsonl if a.format == "jsonl" else md
     line_of, nbytes, line = [], 0, 1
     with open(a.out, "w", encoding="utf-8") as f:
@@ -1524,21 +1592,21 @@ def main():
     if a.scope == "sidechain":
         print("sidechain agent=%s" % agent)
         if reference:
-            print("fork point: the parent session %s, up to message %s%s"
-                  % (reference.get("parentSessionId") or "?", reference.get("parentLastUuid") or "?",
-                     " at %s" % localtime(point.get("timestamp") or "") if point else
-                     ", which is not in a transcript under %s" % PROJECTS_DIR))
+            print("fork point: message %s of the parent session %s%s"
+                  % (reference.get("parentLastUuid") or "?", reference.get("parentSessionId") or "?",
+                     ", at %s" % localtime(point.get("timestamp") or "") if point else
+                     ", which this script could not find under %s" % PROJECTS_DIR))
             if reference_count > 1:
-                print("%d fork-context-ref records name this agent; the last one applies, as "
-                      "on a resume" % reference_count)
+                print("%d fork-context-ref records name this agent; the rendering uses the last "
+                      "one, as Claude Code does when it resumes the agent" % reference_count)
         else:
-            print("fork point: none; a general-purpose worker starts with its own brief")
+            print("fork point: none; the transcript does not have a fork-context-ref record")
     gaps, repairs = coverage_lines(objs, path, breaks, belongs)
     for text in gaps + repairs:
         print(text)
 
     # Each rendered interval's place in the output: its lines (the head record is line 1),
-    # and its size, which says what reading it costs.
+    # and its size in tokens.
     where = {}
     for k, (first, last) in spans.items():
         lo = line_of[first + 1]
@@ -1546,9 +1614,9 @@ def main():
         size = sum(len(write(r).encode("utf-8")) for r in records[first:last + 1])
         where[k] = "lines %d-%d, %s tok" % (lo, hi, ktok(size))
     print()
-    print("INTERVALS (%d; size excludes the records copied from a pseudocompaction):"
-          % len(intervals))
-    for text in interval_table(intervals, renderer, rendered, contained_in, True, where, limited):
+    print("INTERVALS (%d in the conversation):" % len(intervals))
+    for text in interval_table(intervals, renderer, rendered, contained_in, live_in_context, where,
+                               limited):
         print(text)
     print("  output: %d lines, %s tok" % (last_line, ktok(nbytes)))
 

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,8 @@ def boundary(uuid, last, trigger="manual"):
 
 
 def run(objects, *args):
-    """Run pseudocompact.py on a transcript: (report, summary text or None)."""
+    """Run pseudocompact.py on a transcript; returns the report and the summary's text, or None
+    when it printed only the report."""
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "session.jsonl"
         source.write_text("".join(json.dumps(record) + "\n" for record in objects))
@@ -37,8 +39,9 @@ def run(objects, *args):
 
 
 def compacted(objects, summary, boundary_uuid, summary_uuid):
-    """The transcript after the engine installed `summary` the way the plugin's hook hands it
-    over: a boundary on the last record, then the summary as a plain user message."""
+    """`objects` followed by what Claude Code writes when the pseudocompact-compaction plugin
+    hands it `summary`: a compact_boundary whose logicalParentUuid names the last record, then
+    the summary as a plain user message under the boundary."""
     last = objects[-1]["uuid"]
     return objects + [boundary(boundary_uuid, last),
                       turn(summary_uuid, boundary_uuid, "user", summary.rstrip("\n"))]
@@ -51,35 +54,36 @@ class SummaryTests(unittest.TestCase):
             turn("a1", "u1", "assistant", "first answer"),
         ]
 
-    def test_the_summary_is_a_marker_line_a_head_and_the_records(self):
+    def test_the_summary_is_a_marker_line_a_head_record_and_the_records(self):
         report, summary = run(self.session())
         self.assertTrue(report["ok"])
         lines = summary.splitlines()
         self.assertTrue(lines[0].startswith(extract.MARKER))
-        self.assertIn("interval 1 of 1 (user, assistant, tool-call-descr)", lines[0])
+        self.assertIn("the context was replaced with interval 1 of 1, rendered from the transcript. "
+                      "Topics: user, assistant, tool-call-descr.", lines[0])
         head = json.loads(lines[1])
         self.assertEqual((head["r"], head["pseudocompact"], head["holds"]), ("head", "reingest", ["u1"]))
         self.assertIn("r says what it is", head["legend"])
         records = [json.loads(line) for line in lines[2:]]
         self.assertEqual([(r["r"], r.get("t")) for r in records],
                          [("interval", None), ("user", "first prompt"), ("asst", "first answer")])
-        self.assertIn("now holds interval 1 of 1", report["message"])
+        self.assertIn("the summary holds interval 1 of 1", report["message"])
 
     def test_a_dry_run_prints_the_report_alone(self):
         report, summary = run(self.session(), "--dry-run", "--budget", "100000")
         self.assertTrue(report["ok"] and report["dry_run"])
         self.assertIsNone(summary)
-        self.assertIn("would hold", report["message"])
+        self.assertIn("the summary would hold", report["message"])
         self.assertIn("opened by", report["message"])
 
-    def test_truncate_writes_only_a_notice(self):
+    def test_truncate_prints_only_a_notice_and_its_head_record(self):
         report, summary = run(self.session(), "--truncate")
         lines = summary.splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertIn("--truncate cleared the context", lines[0])
+        self.assertIn("the context was cleared and replaced with this notice", lines[0])
         self.assertEqual(json.loads(lines[1])["pseudocompact"], "truncate")
 
-    def test_bad_options_come_back_as_a_report(self):
+    def test_a_bad_option_is_refused_in_the_json_report(self):
         report, summary = run(self.session(), "--topics", "everything")
         self.assertFalse(report["ok"])
         self.assertIn("unknown topic everything", report["message"])
@@ -87,26 +91,28 @@ class SummaryTests(unittest.TestCase):
 
     def test_a_second_pseudocompaction_copies_the_first(self):
         first = self.session()
-        report, summary = run(first)
+        _, summary = run(first)
         after = compacted(first, summary, "B1", "P1") + [
             turn("u2", "P1", "user", "second prompt", origin={"kind": "human"}),
             turn("a2", "u2", "assistant", "second answer"),
         ]
         report, summary = run(after)
         self.assertIn("intervals 1-2 of 2", report["message"])
-        self.assertIn("  copied      interval 1, from the earlier /pseudocompact summaries",
-                      report["message"])
+        self.assertIn("  copied      interval 1, from the summary of the pseudocompaction that "
+                      "opened interval 2", report["message"])
         lines = summary.splitlines()
         self.assertEqual(json.loads(lines[1])["holds"], ["u1", "B1"])
         texts = [r.get("t") for r in map(json.loads, lines[2:]) if "t" in r]
         self.assertEqual(texts, ["first prompt", "first answer", "second prompt", "second answer"])
-        # Copied as records, not escaped inside one: each of the first summary's records is a
-        # line of its own.
+        # The first summary's records are copied one per line, not as escaped text inside a
+        # single record, so the summary does not contain an escaped quote.
         self.assertNotIn('\\"', summary)
 
 
 class CommandTests(unittest.TestCase):
-    """The /pseudocompact command's words, which pseudocompact.py parses and answers alone."""
+    """The plugin's /pseudocompact passes the command's words to pseudocompact.py with --command,
+    and pseudocompact.py parses them and gives the whole answer: the help, a refusal, a dry run's
+    report or the summary to compact with."""
 
     def session(self):
         return [turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
@@ -125,42 +131,48 @@ class CommandTests(unittest.TestCase):
             for flag, _, _ in module.COMMAND_OPTIONS:
                 self.assertIn(flag, report["message"])
 
-    def test_wrong_words_are_refused_with_the_pointer_to_the_help(self):
+    def test_invalid_options_and_values_are_refused_with_a_pointer_to_the_help(self):
         cases = {
             "--everything": "--everything is not an option of /pseudocompact.",
-            "--truncate --topics user": "--truncate renders nothing",
+            "--truncate --topics user": "--truncate writes only a notice",
             "--keep-fork-point": "--keep-fork-point goes with --agent.",
             "--last two": "--last takes a whole number, not two.",
             "--meta some": "--meta takes stub, drop or keep, not some.",
-            "--topics tools": "unknown topic tools",
+            "--topics tools": "Unknown topic tools",
+            "--last": "--last needs a value.",
+            "--dry-run=x": "--dry-run does not take a value.",
         }
         for words, start in cases.items():
             report, summary = self.command(words)
             self.assertEqual((report["ok"], report["kind"], summary), (False, "refused", None), words)
-            self.assertIn(start, report["message"])
+            self.assertTrue(report["message"].startswith(start), words)
             self.assertTrue(report["message"].endswith("/pseudocompact --help lists the options."), words)
 
-    def test_without_the_companion_only_a_dry_run_goes_ahead(self):
+    def test_without_the_pseudocompact_compaction_plugin_only_a_dry_run_goes_ahead(self):
         report, summary = self.command("", answerer="no")
         self.assertEqual((report["ok"], report["kind"], summary), (False, "refused", None))
-        self.assertIn("pseudocompact-compaction plugin is not loaded", report["message"])
+        self.assertIn("the pseudocompact-compaction plugin, which hands the rendering to Claude "
+                      "Code, is not loaded", report["message"])
+        self.assertTrue(report["message"].endswith("and run /reload-plugins."))
         report, summary = self.command("--dry-run", answerer="no")
         self.assertEqual((report["ok"], report["kind"], summary), (True, "dry-run", None))
 
-    def test_a_compact_answer_comes_with_the_summary_and_the_text_for_afterwards(self):
+    def test_the_answer_of_kind_compact_comes_with_the_summary_and_a_message_for_after_it(self):
         report, summary = self.command("")
         self.assertEqual((report["ok"], report["kind"]), (True, "compact"))
         self.assertTrue(summary.startswith(extract.MARKER))
         self.assertTrue(report["done"].startswith("Pseudocompacted"))
         report, summary = self.command("--truncate")
         self.assertEqual(report["kind"], "compact")
-        self.assertIn("--truncate cleared the context", summary)
+        self.assertIn("the context was cleared and replaced with this notice", summary)
+        self.assertTrue(report["message"].startswith("The notice is ready."))
 
 
-class ChainTests(unittest.TestCase):
-    """Three pseudocompactions in a row, each summary installed the way the engine stores it."""
+class SeriesTests(unittest.TestCase):
+    """A conversation pseudocompacted twice, each summary added as compacted() adds it, so that it
+    has three intervals."""
 
-    def chain(self):
+    def series(self):
         objects = [turn("u1", None, "user", "one", origin={"kind": "human"}),
                    turn("a1", "u1", "assistant", "answer one")]
         for k, words in ((2, "two"), (3, "three")):
@@ -170,19 +182,19 @@ class ChainTests(unittest.TestCase):
                 turn("a%d" % k, "u%d" % k, "assistant", "answer " + words)]
         return objects
 
-    def test_each_interval_keeps_its_own_records_after_the_copied_ones(self):
-        _, summary = run(self.chain())
-        owner, owned = None, {}
+    def test_each_record_of_the_next_summary_is_under_its_own_intervals_marker(self):
+        _, summary = run(self.series())
+        owner, owned = None, []
         for rec in map(json.loads, summary.splitlines()[2:]):
             if rec["r"] == "interval":
                 owner = rec["k"]
             elif "t" in rec:
-                owned.setdefault(owner, []).append(rec["t"])
-        self.assertEqual(owned, {1: ["one", "answer one"], 2: ["two", "answer two"],
-                                 3: ["three", "answer three"]})
+                owned.append((owner, rec["t"]))
+        self.assertEqual(owned, [(1, "one"), (1, "answer one"), (2, "two"), (2, "answer two"),
+                                 (3, "three"), (3, "answer three")])
 
     def test_rendering_every_interval_shows_each_record_once(self):
-        objects = self.chain()
+        objects = self.series()
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "session.jsonl"
             output = Path(directory) / "out.jsonl"
@@ -210,14 +222,15 @@ class LimitTests(unittest.TestCase):
         return objects
 
     def test_the_default_keeps_the_newest_intervals_within_half_the_budget(self):
-        # Each interval renders to a little over 1k tokens; half of 5000 has room for two of them.
+        # Each interval renders to about 940 tokens. Two of them and the summary's first two
+        # lines come to about 2.1k, within half of 5000; three would come to about 3.1k.
         report, summary = run(self.session(), "--budget", "5000")
         self.assertTrue(report["ok"])
         self.assertIn("intervals 3-4 of 4", report["message"])
-        self.assertIn("  left out    intervals 1-2, so that half of the room stays free",
+        self.assertIn("  left out    intervals 1-2, to keep half of the room free",
                       report["message"])
         self.assertEqual([r["status"] for r in report["intervals"]],
-                         ["left out by the size limit", "left out by the size limit",
+                         ["left out by the limit", "left out by the limit",
                           "rendered", "rendered"])
 
     def test_narrower_topics_fit_more_intervals(self):
@@ -225,26 +238,28 @@ class LimitTests(unittest.TestCase):
         self.assertIn("intervals 1-4 of 4,", report["message"])
         self.assertIn("  topics      assistant\n", report["message"])
 
-    def test_the_live_interval_stays_whatever_its_size(self):
-        # The live interval renders to about 6.8k tokens: more than half of 9000, within all of it.
+    def test_the_live_interval_stays_when_it_takes_more_than_half_the_room(self):
+        # The live interval renders to about 6.8k tokens: more than half of 9000, but less than
+        # 9000.
         report, _ = run(self.session(intervals=2, words=3000), "--budget", "9000")
         self.assertTrue(report["ok"])
         self.assertIn("interval 2 of 2", report["message"])
-        self.assertIn("  left out    interval 1, so that half of the room stays free", report["message"])
+        self.assertIn("  left out    interval 1, to keep half of the room free", report["message"])
 
-    def test_more_than_the_budget_is_refused_with_the_last_that_fits(self):
+    def test_a_rendering_larger_than_the_budget_is_refused_and_names_the_last_n_that_fits(self):
         report, summary = run(self.session(), "--budget", "2500", "--intervals", "all")
         self.assertFalse(report["ok"])
         self.assertIsNone(summary)
-        self.assertIn("  fits        --last 2, at", report["message"])
+        self.assertIn("  fits        --intervals all --last 2, at", report["message"])
         report, _ = run(self.session(), "--budget", "2500", "--last", "2")
         self.assertTrue(report["ok"])
         self.assertIn("  left out    intervals 1-2, by --last 2", report["message"])
 
 
 class WriteTests(unittest.TestCase):
-    """--write appends a pseudocompaction to a transcript that is not running, in a HOME of its
-    own so that the session lookups and the running-session check see only the fixture."""
+    """--write appends a pseudocompaction to the transcript of a session or subagent that is not
+    running. Each test runs pseudocompact.py with HOME set to a temporary folder, so the session
+    lookups and the check for a running session see only the test's files."""
 
     SESSION = "11111111-2222-4333-8444-555555555555"
 
@@ -262,7 +277,7 @@ class WriteTests(unittest.TestCase):
     def run_cli(self, *args):
         completed = subprocess.run([sys.executable, str(SCRIPT), *args, "--write"],
                                    text=True, capture_output=True,
-                                   env={**__import__("os").environ, "HOME": self.home.name})
+                                   env={**os.environ, "HOME": self.home.name})
         return completed.returncode, completed.stdout + completed.stderr
 
     def records(self, path):
@@ -277,7 +292,7 @@ class WriteTests(unittest.TestCase):
              "sessionId": self.SESSION},
         ])
 
-    def test_a_main_session_gets_a_boundary_the_summary_and_a_last_prompt(self):
+    def test_a_main_session_gets_a_boundary_the_summary_and_a_last_prompt_record(self):
         path = self.main_session()
         code, out = self.run_cli(str(path))
         self.assertEqual(code, 0, out)
@@ -293,13 +308,15 @@ class WriteTests(unittest.TestCase):
         code, out = self.run_cli(str(path))
         self.assertEqual(code, 0, out)
         self.assertIn("intervals 1-2 of 2", out)
-        self.assertIn("  copied      interval 1, from the earlier /pseudocompact summaries", out)
+        self.assertIn("  copied      interval 1, from the summary of the pseudocompaction that "
+                      "opened interval 2", out)
+        self.assertIn("Pseudocompacted: the session resumes with intervals 1-2 of 2", out)
 
     def test_a_running_session_is_refused(self):
         path = self.main_session()
         sessions = Path(self.home.name) / ".claude" / "sessions"
         sessions.mkdir(parents=True)
-        pid = __import__("os").getpid()
+        pid = os.getpid()
         (sessions / ("%d.json" % pid)).write_text(json.dumps({"pid": pid, "sessionId": self.SESSION}))
         size = path.stat().st_size
         code, out = self.run_cli(str(path))
@@ -312,12 +329,13 @@ class WriteTests(unittest.TestCase):
         code, out = self.run_cli(str(path), "--truncate")
         self.assertEqual(code, 0, out)
         summary = self.records(path)[-2]
-        self.assertIn("--truncate cleared the context", summary["message"]["content"])
+        self.assertIn("the context was cleared and replaced with this notice",
+                      summary["message"]["content"])
 
     def agent_file(self, name, objects):
         return self.write_file(self.project / self.SESSION / "subagents" / name, objects)
 
-    def test_a_worker_gets_the_boundary_and_summary_with_its_fields(self):
+    def test_a_worker_gets_the_boundary_and_summary_with_its_agent_id(self):
         self.main_session()
         path = self.agent_file("agent-aw1.jsonl", [
             turn("w1", None, "user", "brief", isSidechain=True, agentId="aw1", sessionId=self.SESSION),
@@ -331,9 +349,9 @@ class WriteTests(unittest.TestCase):
         self.assertEqual((summary["parentUuid"], summary["agentId"]), (boundary["uuid"], "aw1"))
         self.assertIn("  resume      SendMessage to aw1; it starts from the summary", out)
 
-    def test_a_fork_moves_to_its_parents_newest_message_without_a_boundary(self):
-        # The parent's newest response waits on a tool call, as when the parent runs this, so the
-        # fork's inherited conversation ends before that response, at u3.
+    def test_a_fork_gets_a_new_fork_context_ref_and_the_summary_without_a_boundary(self):
+        # The parent's newest response waits on a tool call, as it does while the parent runs
+        # pseudocompact.py, so the fork's inherited conversation ends before that response, at u3.
         waiting = [turn("u2", "a1", "user", "second prompt", sessionId=self.SESSION,
                         origin={"kind": "human"}),
                    turn("a2", "u2", "assistant", "second answer", sessionId=self.SESSION),
@@ -359,14 +377,16 @@ class WriteTests(unittest.TestCase):
         self.assertEqual((summary["type"], summary["parentUuid"], summary["logicalParentUuid"]),
                          ("user", None, "f2"))
         self.assertNotIn("compact_boundary", [r.get("subtype") for r in self.records(path)])
-        self.assertIn("parent's conversation before this message runs to", summary["message"]["content"])
-        # --keep-fork-point leaves the fork-context-ref alone.
+        self.assertIn("The conversation this agent inherited from its parent now runs to",
+                      summary["message"]["content"])
+        # With --keep-fork-point, the write does not add a fork-context-ref, so the last one
+        # still names u3.
         code, out = self.run_cli(self.SESSION, "--agent", "af1", "--keep-fork-point")
         self.assertEqual(code, 0, out)
         self.assertEqual([r["parentLastUuid"] for r in self.records(path)
                           if r.get("type") == "fork-context-ref"], ["a1", "u3"])
 
-    def test_a_worker_in_a_tool_call_is_refused(self):
+    def test_a_worker_waiting_on_a_tool_call_is_refused(self):
         self.main_session()
         path = self.agent_file("agent-aw2.jsonl", [
             turn("w1", None, "user", "brief", isSidechain=True, agentId="aw2", sessionId=self.SESSION),

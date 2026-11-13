@@ -1,10 +1,10 @@
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
-const SUMMARY = '[pseudocompact] /pseudocompact replaced the context: interval 1 of 1.\n{"r":"head","pseudocompact":"reingest","holds":["u1"]}\n{"r":"user","t":"hello"}'
+const SUMMARY = '[pseudocompact] At 2026-11-13 22:35 the context was replaced with interval 1 of 1, rendered from the transcript.\n{"r":"head","pseudocompact":"reingest","holds":["u1"]}\n{"r":"user","t":"hello"}'
 const COMPACT = { ok: true, kind: 'compact', message: 'The rendering is ready.', done: 'Pseudocompacted: interval 1 of 1.' }
 
-// The command as the person types it at the prompt.
+// The command as the user types it at the prompt.
 const typed = (args: string) => ({
   command: 'pseudocompact',
   args,
@@ -12,8 +12,9 @@ const typed = (args: string) => ({
   presentation: { isFullscreen: false, columns: 120 },
 })
 
-// What the engine answers beneath the plugin: the session, a usage breakdown with 200k before
-// auto-compaction of which 30k stay, and a pseudocompact.py run that prints `stdout`.
+// What the engine answers beneath the plugin: the session, a usage breakdown with an
+// auto-compaction threshold of 200k tokens, of which the system prompt and tools take 30k, and a
+// pseudocompact.py run that prints `stdout`.
 function engine(on: On, stdout: string, runs: string[][], answerer = true) {
   // The companion plugin's noun, which /pseudocompact checks for.
   if (answerer) {
@@ -63,7 +64,7 @@ function engine(on: On, stdout: string, runs: string[][], answerer = true) {
 }
 
 for (const answerer of [true, false]) {
-  test(`the words go to pseudocompact.py with the room, and the companion ${answerer ? 'loaded' : 'missing'}`, async ($, on) => {
+  test(`the words, the room and --answerer=${answerer ? 'yes' : 'no'} go to pseudocompact.py when the companion is ${answerer ? 'loaded' : 'missing'}`, async ($, on) => {
     const runs: string[][] = []
     engine(on, `${JSON.stringify({ ok: true, kind: 'help', message: 'the help' })}\n`, runs, answerer)
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -78,7 +79,7 @@ for (const answerer of [true, false]) {
 }
 
 for (const kind of ['help', 'refused', 'dry-run', 'agent']) {
-  test(`${kind === 'agent' ? 'an' : 'a'} ${kind} answer is shown as pseudocompact.py words it, and compacts nothing`, async ($, on) => {
+  test(`${kind === 'agent' ? 'an' : 'a'} ${kind} answer is shown as pseudocompact.py words it, and does not start a compaction`, async ($, on) => {
     const answer = { ok: kind !== 'refused', kind, message: `the ${kind} text` }
     engine(on, `${JSON.stringify(answer)}\n`, [])
     let compacted = 0
@@ -94,7 +95,7 @@ for (const kind of ['help', 'refused', 'dry-run', 'agent']) {
   })
 }
 
-test('a compact answer compacts with the rendering once the command has answered', async ($, on) => {
+test('an answer of kind compact starts the compaction with the rendering once the command has answered', async ($, on) => {
   engine(on, `${JSON.stringify(COMPACT)}\n${SUMMARY}\n`, [])
   const clock = mock.clock(on)
   // Beneath the plugin, the companion's answer: the instructions as the whole conversation.
@@ -118,7 +119,7 @@ test('a compact answer compacts with the rendering once the command has answered
   expect(notices).toEqual([COMPACT.done])
 })
 
-test('a compaction the engine skips says so in the notice', async ($, on) => {
+test('a skipped compaction says so in the notice', async ($, on) => {
   engine(on, `${JSON.stringify(COMPACT)}\n${SUMMARY}\n`, [])
   const clock = mock.clock(on)
   on('session.compact', () => ({ skip: 'a hook said no' }))
@@ -156,7 +157,7 @@ test('the rendering draws as its first line and the number of records after it',
   }
 })
 
-test('the output row draws each line, with field labels and option names apart from their values', async ($, on) => {
+test('the output row draws each line, with field labels and option names in text nodes of their own', async ($, on) => {
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
     return <Text>engine</Text>
