@@ -681,6 +681,43 @@ class TopicTests(unittest.TestCase):
         self.assertIn("unknown topic tools", completed.stderr)
 
 
+class ParallelCallTests(unittest.TestCase):
+    """A response with several tool calls: Claude Code links each result to its own call, so
+    the chain from the newest entry passes through only some of the response's records."""
+
+    def objects(self):
+        def part(uuid, parent, block):
+            return asst(uuid, parent, block)
+        objects = [
+            turn("u1", None, "user", "look around", origin={"kind": "human"}),
+            part("t", "u1", {"type": "thinking", "thinking": "several reads"}),
+            part("c1", "t", call("id1", "Read", file_path="/a")),
+            part("c2", "c1", call("id2", "Read", file_path="/b")),
+            part("c3", "c2", call("id3", "Bash", command="ls", description="List the folder")),
+            result("r1", "c1", "id1", "A"),
+            part("c4", "r1", call("id4", "Read", file_path="/d")),
+            result("r2", "c2", "id2", "B"),
+            result("r3", "c3", "id3", "C"),
+            result("r4", "c4", "id4", "D"),
+            asst("a2", "r4", text("read four things")),
+        ]
+        for o in objects:
+            if o["type"] == "assistant" and o["uuid"] != "a2":
+                o["message"]["id"] = "M"
+        return objects
+
+    def test_every_call_of_the_response_renders_with_its_result(self):
+        path, _ = extract.active_path([dict(o) for o in self.objects()])
+        self.assertNotIn("c2", [o["uuid"] for o in path])
+        rendered, _ = render(self.objects(), "--intervals", "all")
+        [calls] = [r for r in rendered if r["r"] == "calls"]
+        self.assertEqual([c["d"] for c in calls["x"]],
+                         ["file_path=/a", "file_path=/b", "List the folder", "file_path=/d"])
+        rendered, _ = render(self.objects(), "--intervals", "all", "--topics", "tool-results")
+        [calls] = [r for r in rendered if r["r"] == "calls"]
+        self.assertEqual([c["out"] for c in calls["x"]], ["A", "B", "C", "D"])
+
+
 class IntervalTests(unittest.TestCase):
     """The walked chain is cut at compaction boundaries; a /pseudocompact summary holds the
     intervals its head lists, and a rendering carries its records instead of rendering them."""

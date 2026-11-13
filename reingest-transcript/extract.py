@@ -736,10 +736,11 @@ def result_text(content):
     return "\n".join(p for p in parts if p)
 
 
-def tool_results(path):
-    """Each tool_use id's result among the conversation's records: {"text", "err"}."""
+def tool_results(records):
+    """Each tool_use id's result among `records`, a later record's over an earlier one's:
+    {"text", "err"}."""
     found = {}
-    for o in path:
+    for o in records:
         msg = o.get("message")
         if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
@@ -922,9 +923,36 @@ class Renderer:
         self.topics, self.cap, self.meta = topics, cap, meta
         self.by_uuid = by_uuid
         self.break_at = {b["at"]: b for b in breaks}
-        self.results = tool_results(path) if "tool-results" in topics else {}
+        self.on_path = {o.get("uuid") for o in path}
+        # A response's records by its message id. When a response makes several tool calls,
+        # Claude Code links each result to its own call, so the chain the walk follows passes
+        # through some of the response's records and not others.
+        self.by_message = collections.defaultdict(list)
+        for o in by_uuid.values():
+            mid = (o.get("message") or {}).get("id") if o.get("type") == "assistant" else None
+            if isinstance(mid, str) and mid:
+                self.by_message[mid].append(o)
+        self.rendered_messages = set()
+        off_path = [o for o in by_uuid.values() if o.get("uuid") not in self.on_path]
+        self.results = tool_results(off_path + list(path)) if "tool-results" in topics else {}
         self.tools = collections.Counter()
         self.cache = {}
+
+    def response_of(self, o):
+        """The records of `o`'s response, in file order, the first time the walk reaches that
+        response, and [] after: the records the walk passed through and those whose parent is
+        on the walked path or is another record of the response. A record with no message id
+        is its own response."""
+        mid = (o.get("message") or {}).get("id")
+        if not isinstance(mid, str) or not mid:
+            return [o]
+        if mid in self.rendered_messages:
+            return []
+        self.rendered_messages.add(mid)
+        members = {r.get("uuid") for r in self.by_message.get(mid, [])}
+        return [r for r in self.by_message.get(mid, [o])
+                if r.get("uuid") in self.on_path
+                or r.get("parentUuid") in self.on_path or r.get("parentUuid") in members]
 
     def call_entry(self, block):
         entry = {"n": block.get("name", "?")}
@@ -950,9 +978,12 @@ class Renderer:
             return []  # ai-title / file-history-snapshot / mode / other attachments / etc.
         role, content, origin, is_meta, command_mode = found
         if role == "assistant":
-            out = []
-            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-            for b in blocks if isinstance(blocks, list) else []:
+            out, blocks = [], []
+            for record in self.response_of(o):
+                part = (record.get("message") or {}).get("content")
+                blocks += ([{"type": "text", "text": part}] if isinstance(part, str)
+                           else part if isinstance(part, list) else [])
+            for b in blocks:
                 if not isinstance(b, dict):
                     continue
                 bt = b.get("type")
