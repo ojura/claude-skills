@@ -1,7 +1,7 @@
 {
   "name": "pseudocompact-compaction",
   "version": "0.1.0",
-  "description": "Answers a compaction whose instructions are a /pseudocompact summary with that summary as the whole conversation; the reingest-transcript plugin's /pseudocompact starts those compactions",
+  "description": "Answers a compaction whose instructions are a /pseudocompact summary, with that summary as the whole conversation and without running the summarizer; the pseudocompact plugin's /pseudocompact starts those compactions",
   "author": {
     "name": "Juraj Oršulić"
   },

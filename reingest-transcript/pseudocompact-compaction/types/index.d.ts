@@ -1,6 +1,6 @@
 /**
  * What the pseudocompact-compaction plugin adds to `$`: the sign that it is loaded, which the
- * reingest-transcript plugin's /pseudocompact checks before it starts a compaction.
+ * pseudocompact plugin's /pseudocompact checks before it starts a compaction.
  */
 export type PseudocompactCompaction = {
   /**

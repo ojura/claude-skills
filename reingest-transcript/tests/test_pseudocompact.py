@@ -85,7 +85,7 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("unknown topic everything", report["message"])
         self.assertIsNone(summary)
 
-    def test_a_second_pseudocompaction_carries_the_first(self):
+    def test_a_second_pseudocompaction_copies_the_first(self):
         first = self.session()
         report, summary = run(first)
         after = compacted(first, summary, "B1", "P1") + [
@@ -100,7 +100,8 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(json.loads(lines[1])["holds"], ["u1", "B1"])
         texts = [r.get("t") for r in map(json.loads, lines[2:]) if "t" in r]
         self.assertEqual(texts, ["first prompt", "first answer", "second prompt", "second answer"])
-        # Carried, not escaped: the first summary's records are lines of their own.
+        # Copied as records, not escaped inside one: each of the first summary's records is a
+        # line of its own.
         self.assertNotIn('\\"', summary)
 
 
@@ -169,7 +170,7 @@ class ChainTests(unittest.TestCase):
                 turn("a%d" % k, "u%d" % k, "assistant", "answer " + words)]
         return objects
 
-    def test_each_interval_keeps_its_own_records_after_the_carried_ones(self):
+    def test_each_interval_keeps_its_own_records_after_the_copied_ones(self):
         _, summary = run(self.chain())
         owner, owned = None, {}
         for rec in map(json.loads, summary.splitlines()[2:]):
@@ -209,7 +210,7 @@ class LimitTests(unittest.TestCase):
         return objects
 
     def test_the_default_keeps_the_newest_intervals_within_half_the_budget(self):
-        # Each interval renders to a little over 1k tokens; half of 5000 holds two of them.
+        # Each interval renders to a little over 1k tokens; half of 5000 has room for two of them.
         report, summary = run(self.session(), "--budget", "5000")
         self.assertTrue(report["ok"])
         self.assertIn("intervals 3-4 of 4", report["message"])
@@ -239,10 +240,6 @@ class LimitTests(unittest.TestCase):
         report, _ = run(self.session(), "--budget", "2500", "--last", "2")
         self.assertTrue(report["ok"])
         self.assertIn("  left out    intervals 1-2, by --last 2", report["message"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class WriteTests(unittest.TestCase):
@@ -292,7 +289,7 @@ class WriteTests(unittest.TestCase):
         self.assertEqual((last["type"], last["leafUuid"], last["lastPrompt"]),
                          ("last-prompt", summary["uuid"], "main prompt"))
         self.assertIn("truncate -s", out)
-        # A second write carries the first.
+        # A second write copies the first.
         code, out = self.run_cli(str(path))
         self.assertEqual(code, 0, out)
         self.assertIn("intervals 1-2 of 2", out)
@@ -334,9 +331,9 @@ class WriteTests(unittest.TestCase):
         self.assertEqual((summary["parentUuid"], summary["agentId"]), (boundary["uuid"], "aw1"))
         self.assertIn("  resume      SendMessage to aw1; it starts from the summary", out)
 
-    def test_a_fork_is_retargeted_onto_its_parents_tip_without_a_boundary(self):
-        # The parent's newest response waits on a tool call, as when the parent runs this: the
-        # fork's prefix ends before that response, at a2.
+    def test_a_fork_moves_to_its_parents_newest_message_without_a_boundary(self):
+        # The parent's newest response waits on a tool call, as when the parent runs this, so the
+        # fork's inherited conversation ends before that response, at u3.
         waiting = [turn("u2", "a1", "user", "second prompt", sessionId=self.SESSION,
                         origin={"kind": "human"}),
                    turn("a2", "u2", "assistant", "second answer", sessionId=self.SESSION),
@@ -383,3 +380,7 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("may still be running", out)
         self.assertEqual(path.stat().st_size, size)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,7 @@
-// Answers the compactions the reingest-transcript plugin's /pseudocompact starts. A plugin's
-// hooks never answer an event its own code raised, so /pseudocompact cannot answer the
-// compaction it starts; this plugin does, with the summary the compaction's instructions carry
-// as the whole conversation and no summarizer run.
+// Answers the compactions that the pseudocompact plugin's /pseudocompact starts. A plugin's
+// hooks never answer an event that its own code raised, so /pseudocompact cannot answer the
+// compaction it starts. This plugin does: the compaction's instructions are the /pseudocompact
+// summary, and it returns them as the whole conversation, without running the summarizer.
 import type { Register } from 'claude-code'
 import type { PseudocompactCompaction } from '../types'
 
