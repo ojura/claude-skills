@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 const SUMMARY = '[pseudocompact] /pseudocompact replaced the context: interval 1 of 1.\n{"r":"head","pseudocompact":"reingest","holds":["u1"]}\n{"r":"user","t":"hello"}'
-const REPORT = { ok: true, dry_run: false, message: 'The context now holds interval 1 of 1.' }
+const COMPACT = { ok: true, kind: 'compact', message: 'The rendering is ready.', done: 'Pseudocompacted: interval 1 of 1.' }
 
 // The command as the person types it at the prompt.
 const typed = (args: string) => ({
@@ -15,7 +15,7 @@ const typed = (args: string) => ({
 // What the engine answers beneath the plugin: the session, a usage breakdown with 200k before
 // auto-compaction of which 30k stay, and a pseudocompact.py run that prints `stdout`.
 function engine(on: On, stdout: string, runs: string[][], answerer = true) {
-  // The companion plugin's noun, which /pseudocompact checks for before it compacts.
+  // The companion plugin's noun, which /pseudocompact checks for.
   if (answerer) {
     on('engine.create', async ($, e, next) => {
       const beneath = await next(e)
@@ -56,38 +56,46 @@ function engine(on: On, stdout: string, runs: string[][], answerer = true) {
       },
     },
   }))
-  // pseudocompact.py prints its report alone on a dry run.
   on('process.run', (_, e) => {
     runs.push([...e.argv])
-    const dry = e.argv.includes('--dry-run')
-    return {
-      value: {
-        exitCode: 0,
-        stdout: dry ? `${JSON.stringify({ ...REPORT, dry_run: true })}\n` : stdout,
-        stderr: '',
-        isStdoutTruncated: false,
-        isStderrTruncated: false,
-      },
-    }
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 }
 
-test('an option /pseudocompact does not know is refused with its usage', async ($, on) => {
-  const runs: string[][] = []
-  engine(on, '', runs)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+for (const answerer of [true, false]) {
+  test(`the words go to pseudocompact.py with the room, and the companion ${answerer ? 'loaded' : 'missing'}`, async ($, on) => {
+    const runs: string[][] = []
+    engine(on, `${JSON.stringify({ ok: true, kind: 'help', message: 'the help' })}\n`, runs, answerer)
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
-  const { text } = await $.command.run(typed('--everything'))
-  expect(text).toContain('--everything is not an option of /pseudocompact.')
-  expect(text).toContain('Usage: /pseudocompact')
-  const truncate = await $.command.run(typed('--truncate --topics user'))
-  expect(truncate.text).toContain('--truncate renders nothing')
-  expect(runs).toEqual([])
-})
+    await $.command.run(typed('--topics=user,assistant --last 2'))
+    const argv = runs[0] ?? []
+    expect(argv[3]).toMatch(/\/pseudocompact\.py$/)
+    expect(argv.slice(4)).toEqual([
+      'session-1', '--command=--topics=user,assistant --last 2', `--answerer=${answerer ? 'yes' : 'no'}`, '--budget', '170000',
+    ])
+  })
+}
 
-test('after answering it compacts with the rendering as the instructions', async ($, on) => {
-  const runs: string[][] = []
-  engine(on, `${JSON.stringify(REPORT)}\n${SUMMARY}\n`, runs)
+for (const kind of ['help', 'refused', 'dry-run', 'agent']) {
+  test(`${kind === 'agent' ? 'an' : 'a'} ${kind} answer is shown as pseudocompact.py words it, and compacts nothing`, async ($, on) => {
+    const answer = { ok: kind !== 'refused', kind, message: `the ${kind} text` }
+    engine(on, `${JSON.stringify(answer)}\n`, [])
+    let compacted = 0
+    on('session.compact', () => {
+      compacted++
+      return { skip: 'test' }
+    })
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+    const { text } = await $.command.run(typed('--whatever'))
+    expect(text).toBe(`the ${kind} text`)
+    expect(compacted).toBe(0)
+  })
+}
+
+test('a compact answer compacts with the rendering once the command has answered', async ($, on) => {
+  engine(on, `${JSON.stringify(COMPACT)}\n${SUMMARY}\n`, [])
   const clock = mock.clock(on)
   // Beneath the plugin, the companion's answer: the instructions as the whole conversation.
   const asked: (string | undefined)[] = []
@@ -103,42 +111,28 @@ test('after answering it compacts with the rendering as the instructions', async
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
-  const { text } = await $.command.run(typed('--topics=user,assistant --last 2'))
-  expect(text).toBe('The rendering is ready; the context is replaced with it next.')
+  const { text } = await $.command.run(typed(''))
+  expect(text).toBe(COMPACT.message)
   await clock.advance(1)
   expect(asked).toEqual([SUMMARY])
-  expect(notices).toEqual([`Pseudocompacted. ${REPORT.message}`])
-  const argv = runs[0] ?? []
-  expect(argv.slice(4)).toEqual(['session-1', '--topics', 'user,assistant', '--last', '2', '--budget', '170000'])
-  expect(argv[3]).toMatch(/\/pseudocompact\.py$/)
+  expect(notices).toEqual([COMPACT.done])
 })
 
-test('without the companion plugin it compacts nothing', async ($, on) => {
-  const runs: string[][] = []
-  engine(on, `${JSON.stringify(REPORT)}\n${SUMMARY}\n`, runs, false)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-
-  const { text } = await $.command.run(typed(''))
-  expect(text).toContain('the pseudocompact-compaction plugin')
-  expect(text).toContain('is not loaded')
-  expect(runs).toEqual([])
-  const dry = await $.command.run(typed('--dry-run'))
-  expect(dry.text).toBe(`Dry run, nothing compacted. ${REPORT.message}`)
-})
-
-test('a refused or dry rendering compacts nothing', async ($, on) => {
-  const refused = { ok: false, message: 'The rendering comes to ~640k tokens. --last 9 fits.' }
-  engine(on, `${JSON.stringify(refused)}\n`, [])
-  let coreRan = 0
-  on('session.compact', () => {
-    coreRan++
-    return { skip: 'test' }
+test('a compaction the engine skips says so in the notice', async ($, on) => {
+  engine(on, `${JSON.stringify(COMPACT)}\n${SUMMARY}\n`, [])
+  const clock = mock.clock(on)
+  on('session.compact', () => ({ skip: 'a hook said no' }))
+  const notices: string[] = []
+  on('session.append', (_, e, next) => {
+    const block = e.message.content[0]
+    notices.push(block !== undefined && 'text' in block ? String(block.text) : '')
+    return next(e)
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
-  const { text } = await $.command.run(typed(''))
-  expect(text).toBe(`Not pseudocompacted. ${refused.message}`)
-  expect(coreRan).toBe(0)
+  await $.command.run(typed(''))
+  await clock.advance(1)
+  expect(notices).toEqual(['Not pseudocompacted: a hook said no'])
 })
 
 test('the rendering draws as its first line and the number of records after it', async ($, on) => {
@@ -162,21 +156,34 @@ test('the rendering draws as its first line and the number of records after it',
   }
 })
 
-test('--agent writes into a subagent transcript and compacts nothing here', async ($, on) => {
-  const runs: string[][] = []
-  const written = { ok: true, dry_run: false, message: 'The context now holds interval 1 of 1. Written: 2 records.' }
-  engine(on, `${JSON.stringify(written)}\n`, runs, false)
-  let coreRan = 0
-  on('session.compact', () => {
-    coreRan++
-    return { skip: 'test' }
+test('the output row draws each line, with field labels and option names apart from their values', async ($, on) => {
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
   })
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-
-  const { text } = await $.command.run(typed('--agent a1234 --keep-fork-point'))
-  expect(text).toBe(`Pseudocompacted agent a1234. ${written.message}`)
-  expect(runs[0]?.slice(4)).toEqual(['session-1', '--write', '--json', '--agent', 'a1234', '--keep-fork-point'])
-  expect(coreRan).toBe(0)
-  const lone = await $.command.run(typed('--keep-fork-point'))
-  expect(lone.text).toContain('--keep-fork-point goes with --agent.')
+  const text = 'pseudocompact: Dry run, nothing changed: the context would hold interval 1 of 1, ~1k tokens.\n  topics      user, assistant\n  left out    interval 2, by --last 1\n\n  --dry-run   show what the context would hold'
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({
+      plugin: 'pseudocompact',
+      surface,
+      component: 'CommandOutput',
+      requestId: 'c1',
+      props: { command: 'pseudocompact', args: '--dry-run', text, isErrored: false },
+    })
+    expect((await ui.find({ type: 'Text', text: /^topics$/ }))?.text).toBe('topics')
+    expect((await ui.find({ type: 'Text', text: /^left out$/ }))?.text).toBe('left out')
+    expect((await ui.find({ type: 'Text', text: /^--dry-run$/ }))?.text).toBe('--dry-run')
+    expect(await ui.find({ type: 'Text', text: /^engine$/ })).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: /^Dry run/ }))?.text).toMatch(/^Dry run, nothing changed/)
+    await ui.unmount()
+  }
+  const errored = await $.ui.mount({
+    plugin: 'pseudocompact',
+    surface: 'terminal',
+    component: 'CommandOutput',
+    requestId: 'c2',
+    props: { command: 'pseudocompact', args: '', text: 'boom', isErrored: true },
+  })
+  expect((await errored.find({ type: 'Text', text: /^engine$/ }))?.text).toBe('engine')
+  await errored.unmount()
 })

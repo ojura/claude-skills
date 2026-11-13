@@ -10,53 +10,12 @@ import type { EngineInterface, Register } from 'claude-code'
 
 // The first characters of every summary pseudocompact.py writes (MARKER in extract.py).
 const MARKER = '[pseudocompact] '
-const OPTIONS = '[--agent ID [--keep-fork-point]] [--truncate] [--topics LIST] [--intervals LIST] [--last N] [--cap N] [--meta stub|drop|keep] [--dry-run]'
-// The options that take a value and shape the rendering, which --truncate skips.
-const VALUED = ['--topics', '--intervals', '--last', '--cap', '--meta']
 // A long transcript takes seconds to render; the ten minutes a process run may take at most.
 const RENDER_TIMEOUT_MS = 600_000
 
-type Report = { ok: boolean; dry_run?: boolean; message: string }
-
-// The command's words as pseudocompact.py's options, or what is wrong with them. Values
-// themselves are checked by pseudocompact.py.
-function helperArgs(args: string): { argv: string[]; truncate: boolean; agent?: string } | { error: string } {
-  const words = args.split(/\s+/).filter(word => word !== '')
-  const argv: string[] = []
-  let truncate = false
-  let agent: string | undefined
-  for (let n = 0; n < words.length; n++) {
-    const word = words[n] ?? ''
-    const eq = word.indexOf('=')
-    const flag = eq < 0 ? word : word.slice(0, eq)
-    if (flag === '--truncate' || flag === '--dry-run' || flag === '--keep-fork-point') {
-      if (eq >= 0) return { error: `${flag} takes no value.` }
-      argv.push(flag)
-      truncate ||= flag === '--truncate'
-      continue
-    }
-    if (flag === '--agent') {
-      const value = eq >= 0 ? word.slice(eq + 1) : words[++n]
-      if (value === undefined || value === '' || value.startsWith('--')) return { error: '--agent needs an agent id.' }
-      agent = value
-      continue
-    }
-    if (VALUED.includes(flag)) {
-      const value = eq >= 0 ? word.slice(eq + 1) : words[++n]
-      if (value === undefined || value === '' || value.startsWith('--')) {
-        return { error: `${flag} needs a value.` }
-      }
-      argv.push(flag, value)
-      continue
-    }
-    return { error: `${word} is not an option of /pseudocompact.` }
-  }
-  if (truncate && argv.some(arg => VALUED.includes(arg))) {
-    return { error: '--truncate renders nothing, so it takes no --topics, --intervals, --last, --cap or --meta.' }
-  }
-  if (agent === undefined && argv.includes('--keep-fork-point')) return { error: '--keep-fork-point goes with --agent.' }
-  return agent === undefined ? { argv, truncate } : { argv, truncate, agent }
-}
+// pseudocompact.py's answer to the command: what to do with it is its `kind`. The person's
+// words, the options and their help are all pseudocompact.py's; this module passes the words on.
+type Report = { ok: boolean; kind: 'help' | 'refused' | 'dry-run' | 'agent' | 'compact'; message: string; done?: string }
 
 // The tokens the rendering may take: the auto-compaction threshold (the window when
 // auto-compaction is off) less what stays when the messages go, the system prompt, tools,
@@ -94,7 +53,7 @@ const reason = (error: unknown) => (error instanceof Error ? error.message : Str
 // Compacts the conversation with `summary` as its instructions, which the companion plugin
 // answers with the summary as the whole conversation, then says how that went in a notice: a
 // transcript row the person sees and the model does not read.
-async function compact($: EngineInterface, summary: string, message: string): Promise<void> {
+async function compact($: EngineInterface, summary: string, done: string): Promise<void> {
   let outcome: string
   try {
     const result = await $.session.compact({ instructions: summary })
@@ -102,7 +61,7 @@ async function compact($: EngineInterface, summary: string, message: string): Pr
       result.skip !== undefined
         ? `Not pseudocompacted: ${result.skip}`
         : result.messages.some(row => row.text === summary)
-          ? `Pseudocompacted. ${message}`
+          ? done
           : 'The context was compacted, but not with the rendering: a plugin answered the compaction with messages of its own.'
   } catch (error) {
     outcome = `Not pseudocompacted: ${reason(error)}`
@@ -112,55 +71,23 @@ async function compact($: EngineInterface, summary: string, message: string): Pr
     .catch(() => $.ui.toast(outcome))
 }
 
-// A subagent of this session that is not running: pseudocompact.py writes the pseudocompaction
-// into its sidechain transcript, and the next SendMessage to it resumes it from there, with
-// the same agent id.
-async function pseudocompactAgent($: EngineInterface, agent: string, options: string[]): Promise<{ text: string }> {
-  const argv = ['python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, await $.session.id(), '--write', '--json', '--agent', agent, ...options]
-  $.ui.status(`pseudocompact: rendering agent ${agent}`)
-  let run
-  try {
-    run = await $.process.run(argv, { timeoutMs: RENDER_TIMEOUT_MS })
-  } catch (error) {
-    return { text: `Not pseudocompacted: pseudocompact.py did not run (${reason(error)}).` }
-  } finally {
-    $.ui.status(undefined)
-  }
-  try {
-    const report = JSON.parse(run.stdout.split('\n', 1)[0] ?? '') as Report
-    return { text: report.ok ? (report.dry_run === true ? `Dry run, nothing written. ${report.message}` : `Pseudocompacted agent ${agent}. ${report.message}`) : `Not pseudocompacted. ${report.message}` }
-  } catch {
-    return { text: `Not pseudocompacted: pseudocompact.py exited with ${run.exitCode} and printed no report.\n${run.stderr.trim()}` }
-  }
-}
-
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pseudocompact',
-      description:
-        'Replace the context with a rendering of the transcript, or with --truncate a notice; the transcript keeps the whole history',
-      argumentHint: OPTIONS,
+      description: 'Replace the context with a rendering of this conversation; --help for the options',
+      argumentHint: '[--dry-run] [--truncate] [--agent ID] [--help]',
     })
     return next(e)
   })
 
   on('command.run', { command: 'pseudocompact' }, async ($, e) => {
-    const parsed = helperArgs(e.args)
-    if ('error' in parsed) return { text: `${parsed.error}\nUsage: /pseudocompact ${OPTIONS}` }
-    if (parsed.agent !== undefined) return pseudocompactAgent($, parsed.agent, parsed.argv)
-    const dryRun = parsed.argv.includes('--dry-run')
-    if (!dryRun && !(await answererLoaded($))) {
-      return {
-        text: 'Not pseudocompacted: the pseudocompact-compaction plugin, which answers the compaction with the rendering, is not loaded. It is the pseudocompact-compaction folder of the reingest-transcript skill; link that folder into ~/.claude/skills as pseudocompact-compaction.',
-      }
-    }
-    const argv = ['python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, await $.session.id(), ...parsed.argv]
-    if (!parsed.truncate) {
-      const budget = await room($)
-      if (budget !== undefined) argv.push('--budget', String(budget))
-    }
-
+    const budget = await room($)
+    const argv = [
+      'python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, await $.session.id(),
+      `--command=${e.args}`, `--answerer=${(await answererLoaded($)) ? 'yes' : 'no'}`,
+      ...(budget === undefined ? [] : ['--budget', String(budget)]),
+    ]
     $.ui.status('pseudocompact: rendering the transcript')
     let run
     try {
@@ -179,18 +106,47 @@ export const register: Register = on => {
         text: `Not pseudocompacted: pseudocompact.py exited with ${run.exitCode} and printed no report.\n${run.stderr.trim()}`,
       }
     }
-    if (!report.ok) return { text: `Not pseudocompacted. ${report.message}` }
-    if (report.dry_run === true) return { text: `Dry run, nothing compacted. ${report.message}` }
+    if (report.kind !== 'compact' || !report.ok) return { text: report.message }
     if (run.isStdoutTruncated) {
       return { text: 'Not pseudocompacted: the rendering is longer than the 4 MiB a process run hands back.' }
     }
-
     // The engine compacts between turns only, and the command holds the turn until it answers,
     // so the compaction starts from a timer once the answer is in.
     const summary = run.stdout.slice(cut + 1).trimEnd()
-    $.clock.after(0, () => void compact($, summary, report.message))
-    return { text: 'The rendering is ready; the context is replaced with it next.' }
+    $.clock.after(0, () => void compact($, summary, report.done ?? report.message))
+    return { text: report.message }
   }).catch(() => ({ text: 'Not pseudocompacted: the /pseudocompact hook failed before it compacted anything.' }))
+
+  // The command's output row, drawn line by line as pseudocompact.py lays it out, under the
+  // engine's gutter and without the plugin's name, which the row's text starts with. A field's
+  // label is dim and an option's name bold, so the values stand out; a row the engine marks as
+  // an error keeps the engine's drawing.
+  on('ui.render', { component: 'CommandOutput', props: { command: 'pseudocompact' } }, ($, e, next) => {
+    if (e.props.isErrored) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const name = `${$.plugin.name}: `
+    const text = e.props.text.startsWith(name) ? e.props.text.slice(name.length) : e.props.text
+    return (
+      <Box flexDirection="row">
+        <Text dimColor>{'  ⎿  '}</Text>
+        <Box flexDirection="column">
+        {text.split('\n').map(line => {
+          const labelled = /^ {2}(\S+(?: \S+)?)( {2,})(\S.*)$/.exec(line)
+          if (labelled === null) return <Text>{line === '' ? ' ' : line}</Text>
+          const [, label = '', gap = '', value = ''] = labelled
+          return (
+            <Text>
+              {'  '}
+              {label.startsWith('--') ? <Text weight="bold">{label}</Text> : <Text dimColor>{label}</Text>}
+              {gap}
+              {value}
+            </Text>
+          )
+        })}
+        </Box>
+      </Box>
+    )
+  })
 
   // The rendering is one long user message, which the engine draws in full like a typed prompt
   // (its isExpanded is true in every view). The row shows its first line, which says what it
