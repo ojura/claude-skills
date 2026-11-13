@@ -1,0 +1,6 @@
+{
+  "description": "Adds $.pseudocompactCompaction and answers the compactions /pseudocompact starts",
+  "modules": [
+    "./register.ts"
+  ]
+}

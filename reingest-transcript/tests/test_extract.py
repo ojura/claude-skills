@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -137,8 +138,6 @@ class SidechainCliTests(unittest.TestCase):
                     str(output),
                     "--scope",
                     "sidechain",
-                    "--mode",
-                    "text",
                 ],
                 check=True,
                 text=True,
@@ -150,10 +149,11 @@ class SidechainCliTests(unittest.TestCase):
         self.assertEqual(rendered[0]["scope"], "sidechain")
         self.assertEqual(rendered[0]["agent"], "a1")
         self.assertEqual(rendered[0]["fork"]["parentLastUuid"], "main-1")
-        self.assertEqual([record.get("t") for record in rendered[1:]], ["local brief", "local answer"])
+        self.assertEqual(texts(rendered), ["local brief", "local answer"])
         self.assertNotIn("must not be emitted", rendered_text)
         self.assertIn("fork boundary: parent session=session-1  parent tail=main-1", completed.stdout)
-        self.assertIn("inherited main history stops at fork-context-ref", completed.stdout)
+        self.assertIn("1  session start", completed.stdout)
+        self.assertIn("rendered: lines 2-4", completed.stdout)
 
     def test_cli_reads_both_sides_of_worker_compaction(self):
         objects = [
@@ -189,8 +189,6 @@ class SidechainCliTests(unittest.TestCase):
                     str(output),
                     "--scope",
                     "sidechain",
-                    "--mode",
-                    "text",
                 ],
                 check=True,
                 text=True,
@@ -199,7 +197,7 @@ class SidechainCliTests(unittest.TestCase):
             rendered = [json.loads(line) for line in output.read_text().splitlines()]
 
         self.assertEqual(
-            [record.get("t") for record in rendered[1:]],
+            texts(rendered),
             [
                 "before worker compaction",
                 "old worker answer",
@@ -207,7 +205,8 @@ class SidechainCliTests(unittest.TestCase):
                 "new worker answer",
             ],
         )
-        self.assertIn("what the LATEST compaction dropped", completed.stdout)
+        self.assertEqual([r["k"] for r in rendered if r["r"] == "interval"], [1, 2])
+        self.assertIn("2  compaction", completed.stdout)
 
 
 def boundary(uuid, lpu, uuids, anchor):
@@ -238,18 +237,25 @@ def run_main(objects):
         output = Path(directory) / "turns.jsonl"
         source.write_text("".join(json.dumps(record) + "\n" for record in objects))
         completed = subprocess.run(
-            [sys.executable, str(SCRIPT), str(source), str(output), "--mode", "text"],
+            [sys.executable, str(SCRIPT), str(source), str(output), "--topics", "user,assistant",
+             "--intervals", "all"],
             check=True, text=True, capture_output=True)
         rendered = [json.loads(line) for line in output.read_text().splitlines()]
     return rendered, completed.stdout
 
 
+def turns(rendered):
+    """The records that carry a turn: no head, interval, carried or break records."""
+    return [record for record in rendered
+            if record["r"] not in ("head", "interval", "carried", "break")]
+
+
 def texts(rendered):
-    return [record["t"] for record in rendered[1:] if record["r"] != "break"]
+    return [record["t"] for record in turns(rendered)]
 
 
 def breaks(rendered):
-    return [record["t"] for record in rendered[1:] if record["r"] == "break"]
+    return [record["t"] for record in rendered if record["r"] == "break"]
 
 
 class PreservedTailCycleTests(unittest.TestCase):
@@ -283,7 +289,10 @@ class PreservedTailCycleTests(unittest.TestCase):
         self.assertIn("recorded", note)
         self.assertIn("REPAIRED: 1 compaction cycle", stdout)
         self.assertNotIn("COVERAGE", stdout)
-        self.assertIn("already in your live context", stdout)
+        [summary] = [r for r in rendered if r["r"] == "summary"]
+        self.assertEqual(summary["t"], "the compaction summary")
+        self.assertEqual([r["opened"] for r in rendered if r["r"] == "interval"],
+                         ["session start", "compaction"])
 
     def test_window_under_summary_proven_by_one_origin(self):
         # The shape ~/claude-patches measured: the whole window hangs under the summary.
@@ -320,7 +329,6 @@ class PreservedTailCycleTests(unittest.TestCase):
         self.assertIn("UNPROVEN", breaks(rendered)[0])
         self.assertIn("COVERAGE", stdout)
         self.assertIn("UNPROVEN seam", stdout)
-        self.assertIn("line 1 is NOT the start", stdout)
 
     def test_sidechain_record_before_boundary_is_not_the_predecessor(self):
         objects = [
@@ -420,7 +428,8 @@ def run_cli(objects, *args):
         output = Path(directory) / "turns.out"
         source.write_text("".join(json.dumps(record) + "\n" for record in objects))
         completed = subprocess.run(
-            [sys.executable, str(SCRIPT), str(source), str(output), "--mode", "text", *args],
+            [sys.executable, str(SCRIPT), str(source), str(output), "--topics", "user,assistant",
+             "--intervals", "all", *args],
             check=True, text=True, capture_output=True)
         out = output.read_text()
     if "md" in args:
@@ -453,7 +462,7 @@ class MessageSourceTests(unittest.TestCase):
             turn("w3", "q5", "assistant", "done", sidechain=True, agent="a1"),
         ]
         rendered, _ = run_cli(objects, "--scope", "sidechain")
-        body = [{k: v for k, v in r.items() if k != "i"} for r in rendered[1:]]
+        body = [{k: v for k, v in r.items() if k != "i"} for r in turns(rendered)]
         self.assertEqual(body[0], {"r": "sys", "t": "brief"})
         self.assertEqual(body[1], {"r": "asst", "t": "working"})
         self.assertEqual(body[2], {"r": "user", "queued": True,
@@ -480,8 +489,7 @@ class MessageSourceTests(unittest.TestCase):
             queued("q1", "w2", "stop before committing", "human"),
         ]
         rendered, _ = run_cli(objects, "--scope", "sidechain")
-        self.assertEqual([r.get("t") for r in rendered[1:]],
-                         ["brief", "API Error: 400", "stop before committing"])
+        self.assertEqual(texts(rendered), ["brief", "API Error: 400", "stop before committing"])
 
     def test_peer_messages_in_turns_are_parsed_not_stubbed(self):
         agent_msg = ("Another Claude session sent a message:\n<agent-message from=\"fix\">\n"
@@ -501,17 +509,18 @@ class MessageSourceTests(unittest.TestCase):
             turn("a1", "u3", "assistant", "noted"),
         ]
         rendered, _ = run_cli(objects)
-        self.assertEqual(rendered[2]["r"], "team")
-        self.assertEqual(rendered[2]["msgs"], [{"from": "fix", "agent": "afix-9",
+        rendered = turns(rendered)
+        self.assertEqual(rendered[1]["r"], "team")
+        self.assertEqual(rendered[1]["msgs"], [{"from": "fix", "agent": "afix-9",
                                                 "t": "The selector matched the nested icon.\n"
                                                      "It is fixed."}])
-        self.assertNotIn("t", rendered[2])
-        self.assertEqual(rendered[3]["r"], "team")
-        self.assertEqual(rendered[3]["msgs"], [{"from": "navines-lead",
+        self.assertNotIn("t", rendered[1])
+        self.assertEqual(rendered[2]["r"], "team")
+        self.assertEqual(rendered[2]["msgs"], [{"from": "navines-lead",
                                                 "addr": "uds:/run/user/1000/cc-socks/42.sock",
                                                 "mode": "bypass",
                                                 "t": "Coordination needed.\nSecond line."}])
-        self.assertNotIn("t", rendered[3])
+        self.assertNotIn("t", rendered[2])
 
     def test_harness_injection_quoting_a_block_stays_stubbed(self):
         dump = ("Base directory for this skill: /skills/team\n\n# Team\nA report looks like\n"
@@ -522,9 +531,9 @@ class MessageSourceTests(unittest.TestCase):
             turn("u2", "u1", "user", dump, isMeta=True),
             turn("a1", "u2", "assistant", "ok"),
         ]
-        rendered, _ = run_cli(objects)
-        self.assertEqual(rendered[2]["r"], "meta")
-        self.assertTrue(rendered[2]["t"].startswith("[[meta injection stripped: Base directory"))
+        rendered = turns(run_cli(objects)[0])
+        self.assertEqual(rendered[1]["r"], "meta")
+        self.assertTrue(rendered[1]["t"].startswith("[[meta injection stripped: Base directory"))
 
     def test_typed_prose_quoting_a_block_stays_the_operators(self):
         typed = ("why did worker-2 say this?\n<teammate-message teammate_id=\"worker-2\">"
@@ -533,8 +542,8 @@ class MessageSourceTests(unittest.TestCase):
             turn("u1", None, "user", typed, origin={"kind": "human"}),
             turn("a1", "u1", "assistant", "because"),
         ]
-        rendered, _ = run_cli(objects)
-        self.assertEqual(rendered[1], {"i": 1, "r": "user", "t": typed})
+        rendered = turns(run_cli(objects)[0])
+        self.assertEqual(rendered[0], {"i": 1, "r": "user", "t": typed})
 
     def test_compaction_summary_quoting_a_block_stays_whole(self):
         summary = ("This session is being continued from a previous conversation.\n"
@@ -546,8 +555,297 @@ class MessageSourceTests(unittest.TestCase):
             turn("s1", None, "user", summary, isCompactSummary=True, logicalParentUuid="a1"),
             turn("a2", "s1", "assistant", "continuing"),
         ]
-        rendered, _ = run_cli(objects)
-        self.assertEqual(rendered[3], {"i": 3, "r": "sys", "t": summary})
+        rendered = turns(run_cli(objects)[0])
+        self.assertEqual(rendered[2], {"i": 3, "r": "summary", "t": summary})
+
+
+
+def asst(uuid, parent, *blocks, **extra):
+    """An assistant record whose content is the given blocks."""
+    return {"uuid": uuid, "parentUuid": parent, "type": "assistant", "isSidechain": False,
+            "message": {"role": "assistant", "content": list(blocks)}, **extra}
+
+
+def text(t):
+    return {"type": "text", "text": t}
+
+
+def call(call_id, name, **inp):
+    return {"type": "tool_use", "id": call_id, "name": name, "input": inp}
+
+
+def result(uuid, parent, call_id, content, error=False):
+    block = {"type": "tool_result", "tool_use_id": call_id, "content": content}
+    if error:
+        block["is_error"] = True
+    return {"uuid": uuid, "parentUuid": parent, "type": "user", "isSidechain": False,
+            "message": {"role": "user", "content": [block]}}
+
+
+def compaction(boundary_uuid, last_uuid, summary_uuid, summary_text, trigger="auto"):
+    """A compaction as the engine writes it: a boundary whose logicalParentUuid names the last
+    record before it, then the summary under the boundary."""
+    return [
+        {"uuid": boundary_uuid, "parentUuid": None, "logicalParentUuid": last_uuid,
+         "type": "system", "subtype": "compact_boundary", "isSidechain": False,
+         "compactMetadata": {"trigger": trigger}},
+        turn(summary_uuid, boundary_uuid, "user", summary_text, isCompactSummary=True),
+    ]
+
+
+def pseudo(boundary_uuid, last_uuid, summary_uuid, holds, body):
+    """A /pseudocompact compaction as the engine stores it: the boundary, then the summary as a
+    plain user message whose first line is the marker and second the head record."""
+    head = {"r": "head", "pseudocompact": "reingest", "holds": holds, "topics": ["user"]}
+    summary = "\n".join([extract.MARKER + "test summary", json.dumps(head)]
+                        + [json.dumps(r) for r in body])
+    return [
+        {"uuid": boundary_uuid, "parentUuid": None, "logicalParentUuid": last_uuid,
+         "type": "system", "subtype": "compact_boundary", "isSidechain": False,
+         "compactMetadata": {"trigger": "manual"}},
+        turn(summary_uuid, boundary_uuid, "user", summary),
+    ]
+
+
+def render(objects, *args):
+    """Run the CLI with the given options; returns (records, stdout)."""
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "session.jsonl"
+        output = Path(directory) / "turns.out"
+        source.write_text("".join(json.dumps(record) + "\n" for record in objects))
+        completed = subprocess.run([sys.executable, str(SCRIPT), str(source), str(output), *args],
+                                   check=True, text=True, capture_output=True)
+        return [json.loads(line) for line in output.read_text().splitlines()], completed.stdout
+
+
+class TopicTests(unittest.TestCase):
+    LONG = "/home/juraj/src/a-worktree-with-a-long-name-20261113/reingest-transcript/extract.py"
+
+    def objects(self):
+        return [
+            turn("u1", None, "user", "look at the files", origin={"kind": "human"}),
+            asst("a1", "u1", {"type": "thinking", "thinking": "list first", "signature": "s"}),
+            asst("a2", "a1", text("Listing them.")),
+            asst("a3", "a2", call("c1", "Bash", command="ls -la", description="List the files")),
+            asst("a4", "a3", call("c2", "Read", limit=40, file_path=self.LONG)),
+            result("r1", "a4", "c1", "a.py\nb.py"),
+            result("r2", "r1", "c2", "x" * 500, error=True),
+            asst("a5", "r2", text("Done.")),
+        ]
+
+    def test_default_topics_give_each_call_its_description(self):
+        rendered, _ = render(self.objects(), "--intervals", "all")
+        body = [{k: v for k, v in r.items() if k != "i"} for r in turns(rendered)]
+        read_args = "file_path=%s limit=40" % self.LONG
+        self.assertEqual(body, [
+            {"r": "user", "t": "look at the files"},
+            {"r": "asst", "t": "Listing them."},
+            {"r": "calls", "x": [{"n": "Bash", "d": "List the files"},
+                                 {"n": "Read", "d": read_args[:79] + "…"}]},
+            {"r": "asst", "t": "Done."},
+        ])
+        self.assertEqual(rendered[0]["topics"], ["user", "assistant", "tool-call-descr"])
+
+    def test_tool_calls_and_results_are_clipped_to_the_cap(self):
+        rendered, _ = render(self.objects(), "--intervals", "all",
+                             "--topics", "tool-calls,tool-results", "--cap", "20")
+        [calls] = [r for r in rendered if r["r"] == "calls"]
+        self.assertEqual(calls["x"][0], {"n": "Bash", "id": "c1",
+                                         "in": {"command": "ls -la", "description": "List the files"},
+                                         "out": "a.py\nb.py"})
+        self.assertEqual(calls["x"][1]["out"], "x" * 20 + "… [+480 chars]")
+        self.assertTrue(calls["x"][1]["err"])
+        self.assertEqual([r["r"] for r in turns(rendered)], ["calls"])
+
+    def test_thinking_renders_only_when_asked_for(self):
+        rendered, _ = render(self.objects(), "--intervals", "all", "--topics", "thinking")
+        self.assertEqual([(r["r"], r["t"]) for r in turns(rendered)], [("think", "list first")])
+
+    def test_all_takes_every_topic_and_unknown_ones_are_refused(self):
+        rendered, _ = render(self.objects(), "--intervals", "all", "--topics", "all")
+        self.assertEqual(rendered[0]["topics"], list(extract.TOPICS))
+        self.assertIn("think", [r["r"] for r in rendered])
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "s.jsonl"
+            source.write_text("".join(json.dumps(r) + "\n" for r in self.objects()))
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), str(source), str(Path(directory) / "o"),
+                 "--topics", "user,tools"], text=True, capture_output=True)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("unknown topic tools", completed.stderr)
+
+
+class IntervalTests(unittest.TestCase):
+    """The walked chain is cut at compaction boundaries; a /pseudocompact summary holds the
+    intervals its head lists, and a rendering carries its records instead of rendering them."""
+
+    def chain(self):
+        # interval 1: u1 a1 | pseudocompaction P1 holds interval 1 | interval 2: u2 a2
+        # | auto compaction | interval 3 (live): u3 a3
+        p1_body = [{"r": "interval", "k": 1, "start": "u1"},
+                   {"r": "user", "t": "first prompt"}, {"r": "asst", "t": "first answer"}]
+        return [
+            turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
+            turn("a1", "u1", "assistant", "first answer"),
+            *pseudo("B1", "a1", "P1", ["u1"], p1_body),
+            turn("u2", "P1", "user", "second prompt", origin={"kind": "human"}),
+            turn("a2", "u2", "assistant", "second answer"),
+            *compaction("B2", "a2", "S2", "summary of the second interval"),
+            turn("u3", "S2", "user", "third prompt", origin={"kind": "human"}),
+            turn("a3", "u3", "assistant", "third answer"),
+        ]
+
+    def test_intervals_are_opened_by_what_starts_them(self):
+        objects = self.chain()
+        path, found = extract.active_path([dict(o) for o in objects])
+        by_uuid = {o["uuid"]: o for o in objects}
+        intervals = extract.split_intervals(path, by_uuid)
+        self.assertEqual([(iv["k"], iv["start"], iv["opened"]) for iv in intervals],
+                         [(1, "u1", "session start"), (2, "B1", "pseudocompaction"),
+                          (3, "B2", "compaction (auto)")])
+        k_of = {iv["start"]: iv["k"] for iv in intervals}
+        self.assertEqual(extract.holds_of(intervals[1], k_of), {1})
+
+    def test_missing_renders_what_the_live_context_lacks(self):
+        rendered, stdout = render(self.chain())
+        # The live interval 3 is in context; its head is a lossy summary, so interval 2 is
+        # missing; interval 2's head holds interval 1, which comes along carried.
+        self.assertEqual(rendered[0]["intervals"], [2])
+        self.assertEqual(texts(rendered), ["first prompt", "first answer", "second prompt",
+                                           "second answer"])
+        [carried] = [r for r in rendered if r["r"] == "carried"]
+        self.assertEqual(carried["holds"], [1])
+        self.assertIn("held by the pseudocompaction that opened interval 2", stdout)
+        self.assertIn("live: already in your context", stdout)
+
+    def test_an_interval_rendered_from_the_transcript_is_not_carried_again(self):
+        rendered, _ = render(self.chain(), "--intervals", "all")
+        self.assertEqual(texts(rendered), [
+            "first prompt", "first answer", "second prompt", "second answer",
+            "summary of the second interval", "third prompt", "third answer"])
+        self.assertEqual([r for r in rendered if r["r"] == "carried"], [])
+
+    def test_a_chain_of_pseudocompactions_needs_only_the_live_interval(self):
+        p1_body = [{"r": "interval", "k": 1, "start": "u1"}, {"r": "user", "t": "first prompt"}]
+        p2_body = [{"r": "interval", "k": 2, "start": "B1"}, {"r": "carried", "holds": [1]},
+                   {"r": "interval", "k": 1, "start": "u1"}, {"r": "user", "t": "first prompt"},
+                   {"r": "user", "t": "second prompt"}]
+        objects = [
+            turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
+            *pseudo("B1", "u1", "P1", ["u1"], p1_body),
+            turn("u2", "P1", "user", "second prompt", origin={"kind": "human"}),
+            *pseudo("B2", "u2", "P2", ["u1", "B1"], p2_body),
+            turn("u3", "P2", "user", "third prompt", origin={"kind": "human"}),
+        ]
+        rendered, stdout = render(objects, "--intervals", "missing,live")
+        self.assertEqual(rendered[0]["intervals"], [3])
+        self.assertEqual(texts(rendered), ["first prompt", "second prompt", "third prompt"])
+        self.assertEqual([(r["k"], r.get("resumed", False)) for r in rendered if r["r"] == "interval"],
+                         [(3, False), (2, False), (1, False), (3, True)])
+
+    def test_last_and_budget_keep_the_newest_intervals(self):
+        rendered, stdout = render(self.chain(), "--intervals", "all", "--last", "1")
+        self.assertEqual(rendered[0]["intervals"], [3])
+        self.assertIn("left out by the size limit", stdout)
+        rendered, _ = render(self.chain(), "--intervals", "all", "--budget", "1")
+        self.assertEqual(rendered[0]["intervals"], [])
+
+
+class FramingTests(unittest.TestCase):
+    """The harness and super-subagent put framing around messages in a worker's transcript;
+    the rendering keeps the words and drops the framing."""
+
+    def test_mid_turn_messages_keep_their_words(self):
+        objects = [
+            turn("w1", None, "user", "brief", sidechain=True, agent="a1"),
+            turn("w2", "w1", "user", "The user sent a new message while you were working:\n"
+                 "make a pdf\n\nThis is how Claude Code surfaces messages the user sends mid-turn"
+                 " — within the running turn. Address the message above as you continue.",
+                 sidechain=True, agent="a1", isMeta=True, origin={"kind": "human"}),
+            turn("w3", "w2", "user", "The coordinator sent a message while you were working:\n"
+                 "From main: stop at the test.\n\nAddress this before completing your current "
+                 "task.", sidechain=True, agent="a1", isMeta=True, origin={"kind": "coordinator"}),
+            turn("w4", "w3", "assistant", "ok", sidechain=True, agent="a1"),
+        ]
+        rendered, _ = render(objects, "--scope", "sidechain")
+        body = [{k: v for k, v in r.items() if k != "i"} for r in turns(rendered)]
+        self.assertEqual(body[1], {"r": "user", "queued": True, "t": "make a pdf"})
+        self.assertEqual(body[2], {"r": "team", "queued": True,
+                                   "msgs": [{"from": "coordinator", "t": "From main: stop at the test."}]})
+
+    def test_fork_boilerplate_is_stubbed_and_the_directive_kept(self):
+        boilerplate = "<fork-boilerplate>\nYou are a worker fork.\n</fork-boilerplate>"
+        objects = [
+            {"type": "fork-context-ref", "agentId": "a1", "parentSessionId": "s",
+             "parentLastUuid": "m"},
+            turn("w1", None, "user", boilerplate + "\n\nYour directive: check the tests",
+                 sidechain=True, agent="a1"),
+            turn("w2", "w1", "assistant", "checked", sidechain=True, agent="a1"),
+        ]
+        rendered, _ = render(objects, "--scope", "sidechain")
+        body = [{k: v for k, v in r.items() if k != "i"} for r in turns(rendered)]
+        self.assertEqual(body[:2], [{"r": "meta", "t": "[[fork boilerplate stripped]]"},
+                                    {"r": "team", "msgs": [{"from": "parent",
+                                                            "t": "check the tests"}]}])
+        seed = boilerplate + "\n\nYour directive is the following user message."
+        objects[1] = turn("w1", None, "user", seed, sidechain=True, agent="a1")
+        rendered, _ = render(objects, "--scope", "sidechain")
+        self.assertEqual([r["t"] for r in turns(rendered)],
+                         ["[[fork boilerplate stripped]]", "checked"])
+
+    def test_super_subagent_child_bootstrap_is_stubbed(self):
+        bootstrap = (extract.CHILD_BOOTSTRAP + "\n\nEverything before this message is inherited "
+                     "reference.\nExecute the following directive from the parent yourself.")
+        objects = [
+            turn("w1", None, "user", "copied brief", sidechain=True, agent="a2"),
+            turn("w2", "w1", "user", bootstrap, sidechain=True, agent="a2"),
+            turn("w3", "w2", "assistant", "child work", sidechain=True, agent="a2"),
+        ]
+        rendered, _ = render(objects, "--scope", "sidechain")
+        self.assertEqual([r["t"] for r in turns(rendered)],
+                         ["copied brief", extract.FRAMING_STUBS["bootstrap"], "child work"])
+
+
+    def test_local_commands_render_as_the_command_and_its_output(self):
+        caveat = ("<local-command-caveat>Caveat: The messages below were generated by the user "
+                  "while running local commands.</local-command-caveat>")
+        objects = [
+            turn("u1", None, "user", caveat, isMeta=True),
+            turn("u2", "u1", "user", "<command-name>/model</command-name>\n"
+                 "            <command-message>model</command-message>\n"
+                 "            <command-args>haiku</command-args>"),
+            turn("u3", "u2", "user", "<local-command-stdout>Set model to Haiku</local-command-stdout>"),
+            turn("u4", "u3", "user", "go on", origin={"kind": "human"}),
+        ]
+        rendered, _ = render(objects, "--intervals", "all")
+        self.assertEqual([(r["r"], r["t"]) for r in turns(rendered)],
+                         [("sys", "/model haiku"), ("sys", "Set model to Haiku"), ("user", "go on")])
+
+
+class ForkPointTests(unittest.TestCase):
+    def test_the_fork_point_is_found_in_the_parent_transcript(self):
+        with tempfile.TemporaryDirectory() as home:
+            project = Path(home) / ".claude" / "projects" / "-tmp"
+            project.mkdir(parents=True)
+            parent = [turn("m1", None, "user", "main prompt"),
+                      dict(turn("m2", "m1", "assistant", "main answer that the fork saw last"),
+                           timestamp="2026-11-13T10:00:00.000Z")]
+            (project / "sess-1.jsonl").write_text("".join(json.dumps(r) + "\n" for r in parent))
+            worker = [{"type": "fork-context-ref", "agentId": "a1", "parentSessionId": "sess-1",
+                       "parentLastUuid": "m2"},
+                      turn("w1", None, "user", "brief", sidechain=True, agent="a1"),
+                      turn("w2", "w1", "assistant", "work", sidechain=True, agent="a1")]
+            source = Path(home) / "agent-a1.jsonl"
+            output = Path(home) / "out.jsonl"
+            source.write_text("".join(json.dumps(r) + "\n" for r in worker))
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), str(source), str(output), "--scope", "sidechain"],
+                check=True, text=True, capture_output=True, env={**os.environ, "HOME": home})
+            head = json.loads(output.read_text().splitlines()[0])
+        self.assertEqual(head["fork"]["at"], "2026-11-13T10:00:00.000Z")
+        self.assertEqual(head["fork"]["after"], "main answer that the fork saw last")
+        self.assertIn("did not see", head["note"])
+        self.assertIn("parent tail=m2  at", completed.stdout)
 
 
 if __name__ == "__main__":

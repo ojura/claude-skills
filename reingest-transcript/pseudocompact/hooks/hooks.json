@@ -1,0 +1,6 @@
+{
+  "description": "Registers /pseudocompact, answers the compaction it starts with pseudocompact.py's summary, and draws that summary as one line until ctrl+o",
+  "modules": [
+    "./register.ts"
+  ]
+}

@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import subprocess
 import sys
@@ -6,184 +7,185 @@ import unittest
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "pseudocompact.py"
-SESSION = "00000000-pseudocompact-test-session"
+HERE = Path(__file__).resolve().parents[1]
+SCRIPT = HERE / "pseudocompact" / "pseudocompact.py"
+SPEC = importlib.util.spec_from_file_location("reingest_extract", HERE / "extract.py")
+extract = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(extract)
 
 
 def turn(uuid, parent, role, text, **extra):
-    return {"parentUuid": parent, "isSidechain": False, "type": role,
-            "message": {"role": role, "content": text}, "uuid": uuid,
-            "sessionId": SESSION, **extra}
+    return {"uuid": uuid, "parentUuid": parent, "type": role, "isSidechain": False,
+            "message": {"role": role, "content": text}, **extra}
 
 
-def system(uuid, parent, subtype, **extra):
-    return {"parentUuid": parent, "isSidechain": False, "type": "system",
-            "subtype": subtype, "uuid": uuid, "sessionId": SESSION, **extra}
+def boundary(uuid, last, trigger="manual"):
+    return {"uuid": uuid, "parentUuid": None, "logicalParentUuid": last, "type": "system",
+            "subtype": "compact_boundary", "isSidechain": False,
+            "compactMetadata": {"trigger": trigger}}
 
 
-def attachment(uuid, parent, kind, **extra):
-    return {"parentUuid": parent, "isSidechain": False, "type": "attachment",
-            "attachment": {"type": kind}, "uuid": uuid, "sessionId": SESSION, **extra}
+def run(objects, *args):
+    """Run pseudocompact.py on a transcript: (report, summary text or None)."""
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "session.jsonl"
+        source.write_text("".join(json.dumps(record) + "\n" for record in objects))
+        completed = subprocess.run([sys.executable, str(SCRIPT), str(source), *args],
+                                   check=True, text=True, capture_output=True)
+    first, _, rest = completed.stdout.partition("\n")
+    return json.loads(first), (rest or None)
 
 
-def last_prompt(leaf, text="go on"):
-    return {"type": "last-prompt", "lastPrompt": text, "leafUuid": leaf, "sessionId": SESSION}
+def compacted(objects, summary, boundary_uuid, summary_uuid):
+    """The transcript after the engine installed `summary` the way the plugin's hook hands it
+    over: a boundary on the last record, then the summary as a plain user message."""
+    last = objects[-1]["uuid"]
+    return objects + [boundary(boundary_uuid, last),
+                      turn(summary_uuid, boundary_uuid, "user", summary.rstrip("\n"))]
 
 
-class PseudocompactTests(unittest.TestCase):
-    def run_tool(self, records, *args):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "session.jsonl"
-            path.write_text("".join(json.dumps(r) + "\n" for r in records))
-            proc = subprocess.run([sys.executable, str(SCRIPT), str(path), *args],
-                                  capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            written = [json.loads(line) for line in path.read_text().splitlines()]
-        return proc.stdout, written
-
-    def boundary(self, written):
-        entry, pointer = written[-2], written[-1]
-        self.assertTrue(entry["isCompactSummary"])
-        self.assertIsNone(entry["parentUuid"])
-        self.assertEqual(pointer, {**pointer, "type": "last-prompt", "leafUuid": entry["uuid"]})
-        return entry
-
-    def test_leaf_follows_records_written_after_the_last_turn(self):
-        records = [
-            turn("u1", None, "user", "hello"),
-            turn("a1", "u1", "assistant", "hi"),
-            system("t1", "a1", "turn_duration"),
-            system("c1", "t1", "local_command", content="<command-name>/model</command-name>"),
-            system("c2", "c1", "local_command", content="<local-command-stdout>Kept model</local-command-stdout>"),
-            last_prompt("c2"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertNotIn("note:", out)
-        self.assertIn("logical parent:  c2 (system/local_command, line 5)", out)
-        self.assertIn("3 entries further along the chain from a1 (assistant, line 2), "
-                      "the last user or assistant entry in the file", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "c2")
-
-    def test_unanswered_queued_message_stays_an_ancestor(self):
-        records = [
-            turn("u1", None, "user", "hello"),
-            turn("a1", "u1", "assistant", "hi"),
-            attachment("q1", "a1", "queued_command"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertIn("logical parent:  q1 (attachment/queued_command, line 3)", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "q1")
-
-    def test_lagging_last_prompt_is_reported_with_its_distance(self):
-        # Turns driven by teammate messages append entries but no last-prompt.
-        records = [
-            turn("u1", None, "user", "start the team"),
-            turn("a1", "u1", "assistant", "started"),
-            last_prompt("a1"),
-            turn("u2", "a1", "user", "<teammate-message>done</teammate-message>"),
-            turn("a2", "u2", "assistant", "noted"),
-            system("t2", "a2", "turn_duration"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertIn("note: the trailing last-prompt names a1 (assistant, line 2); the leaf "
-                      "below is 3 entries further along its chain, 2 of them user or assistant "
-                      "entries. Grafting at the leaf keeps them on the boundary's ancestry", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "t2")
-
-    def test_last_prompt_naming_a_missing_entry(self):
-        records = [
-            turn("u1", None, "user", "hello"),
-            turn("a1", "u1", "assistant", "hi"),
-            last_prompt("gone"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertIn("note: the trailing last-prompt names gone, which is not an entry in this file", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "a1")
-
-    def test_last_prompt_on_another_branch(self):
-        records = [
-            turn("u1", None, "user", "hello"),
+class SummaryTests(unittest.TestCase):
+    def session(self):
+        return [
+            turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
             turn("a1", "u1", "assistant", "first answer"),
-            last_prompt("a1"),
-            turn("a1b", "u1", "assistant", "rewound answer"),
         ]
-        out, written = self.run_tool(records)
-        self.assertIn("note: the trailing last-prompt names a1 (assistant, line 2), which is not "
-                      "an ancestor of the leaf below", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "a1b")
 
-    def test_lag_of_one_entry(self):
-        records = [
-            turn("u1", None, "user", "hello"),
-            turn("a1", "u1", "assistant", "hi"),
-            last_prompt("a1"),
-            system("t1", "a1", "turn_duration"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertIn("note: the trailing last-prompt names a1 (assistant, line 2); the leaf "
-                      "below is the next entry on its chain. Grafting at the leaf keeps that "
-                      "entry on the boundary's ancestry", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "t1")
+    def test_the_summary_is_a_marker_line_a_head_and_the_records(self):
+        report, summary = run(self.session())
+        self.assertTrue(report["ok"])
+        lines = summary.splitlines()
+        self.assertTrue(lines[0].startswith(extract.MARKER))
+        self.assertIn("interval 1 of 1 (user, assistant, tool-call-descr)", lines[0])
+        head = json.loads(lines[1])
+        self.assertEqual((head["r"], head["pseudocompact"], head["holds"]), ("head", "reingest", ["u1"]))
+        self.assertIn("r says what it is", head["legend"])
+        records = [json.loads(line) for line in lines[2:]]
+        self.assertEqual([(r["r"], r.get("t")) for r in records],
+                         [("interval", None), ("user", "first prompt"), ("asst", "first answer")])
+        self.assertIn("now holds interval 1 of 1", report["message"])
 
-    def test_child_written_before_its_parent_is_followed(self):
-        # The harness writes a turn_duration one line above the reply it times.
-        records = [
-            turn("u1", None, "user", "hello"),
-            system("t1", "a1", "turn_duration"),
-            turn("a1", "u1", "assistant", "hi"),
-            last_prompt("t1"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertNotIn("note:", out)
-        self.assertIn("logical parent:  t1 (system/turn_duration, line 2)", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "t1")
+    def test_a_dry_run_prints_the_report_alone(self):
+        report, summary = run(self.session(), "--dry-run", "--budget", "100000")
+        self.assertTrue(report["ok"] and report["dry_run"])
+        self.assertIsNone(summary)
+        self.assertIn("would hold", report["message"])
+        self.assertIn("INTERVALS:", report["message"])
 
-    def test_reply_written_before_its_prompt(self):
-        # A "Not logged in" reply lands in the file above the prompt it answers.
-        records = [
-            last_prompt("a1"),
-            turn("a1", "u1", "assistant", "Not logged in"),
-            turn("u1", None, "user", "test"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertNotIn("note:", out)
-        self.assertIn("logical parent:  a1 (assistant, line 2)", out)
-        self.assertIn("1 entry further along the chain from u1 (user, line 3)", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "a1")
+    def test_truncate_writes_only_a_notice(self):
+        report, summary = run(self.session(), "--truncate")
+        lines = summary.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("--truncate cleared the context", lines[0])
+        self.assertEqual(json.loads(lines[1])["pseudocompact"], "truncate")
 
-    def test_parent_links_that_loop_stop_the_walk(self):
-        records = [
-            turn("u1", None, "user", "hello"),
-            turn("a1", "x1", "assistant", "hi"),
-            system("x1", "a1", "turn_duration"),
-        ]
-        out, written = self.run_tool(records)
-        self.assertIn("note: the parent links after a1 loop back to a1 (line 2); "
-                      "stopping at the entry before it", out)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "x1")
+    def test_bad_options_come_back_as_a_report(self):
+        report, summary = run(self.session(), "--topics", "everything")
+        self.assertFalse(report["ok"])
+        self.assertIn("unknown topic everything", report["message"])
+        self.assertIsNone(summary)
 
-    def test_sidechain_records_are_not_followed(self):
-        records = [
-            turn("u1", None, "user", "hello"),
-            turn("a1", "u1", "assistant", "hi"),
-            {**system("s1", "a1", "turn_duration"), "isSidechain": True},
+    def test_a_second_pseudocompaction_carries_the_first(self):
+        first = self.session()
+        report, summary = run(first)
+        after = compacted(first, summary, "B1", "P1") + [
+            turn("u2", "P1", "user", "second prompt", origin={"kind": "human"}),
+            turn("a2", "u2", "assistant", "second answer"),
         ]
-        out, written = self.run_tool(records)
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "a1")
+        report, summary = run(after)
+        self.assertIn("interval 2 of 2", report["message"])
+        self.assertIn("interval 1 through the pseudocompaction summaries it carries",
+                      report["message"])
+        lines = summary.splitlines()
+        self.assertEqual(json.loads(lines[1])["holds"], ["u1", "B1"])
+        texts = [r.get("t") for r in map(json.loads, lines[2:]) if "t" in r]
+        self.assertEqual(texts, ["first prompt", "first answer", "second prompt", "second answer"])
+        # Carried, not escaped: the first summary's records are lines of their own.
+        self.assertNotIn('\\"', summary)
 
-    def test_explicit_leaf_trims_and_keeps_the_record_types_it_names(self):
-        records = [
-            turn("u1", None, "user", "hello"),
-            turn("a1", "u1", "assistant", "hi"),
-            system("t1", "a1", "turn_duration"),
-            turn("u2", "t1", "user", "a failed turn"),
-        ]
-        out, written = self.run_tool(records, "--leaf", "a1")
-        self.assertIn("trim:            lines 3-4 (2 lines)", out)
-        self.assertIn("logical parent:  a1 (assistant, line 2)", out)
-        self.assertNotIn("entries after the last user or assistant entry", out)
-        self.assertEqual([r.get("uuid") for r in written[:-2]], ["u1", "a1"])
-        self.assertEqual(self.boundary(written)["logicalParentUuid"], "a1")
+
+class ChainTests(unittest.TestCase):
+    """Three pseudocompactions in a row, each summary installed the way the engine stores it."""
+
+    def chain(self):
+        objects = [turn("u1", None, "user", "one", origin={"kind": "human"}),
+                   turn("a1", "u1", "assistant", "answer one")]
+        for k, words in ((2, "two"), (3, "three")):
+            _, summary = run(objects)
+            objects = compacted(objects, summary, "B%d" % (k - 1), "P%d" % (k - 1)) + [
+                turn("u%d" % k, "P%d" % (k - 1), "user", words, origin={"kind": "human"}),
+                turn("a%d" % k, "u%d" % k, "assistant", "answer " + words)]
+        return objects
+
+    def test_each_interval_keeps_its_own_records_after_the_carried_ones(self):
+        _, summary = run(self.chain())
+        owner, owned = None, {}
+        for rec in map(json.loads, summary.splitlines()[2:]):
+            if rec["r"] == "interval":
+                owner = rec["k"]
+            elif "t" in rec:
+                owned.setdefault(owner, []).append(rec["t"])
+        self.assertEqual(owned, {1: ["one", "answer one"], 2: ["two", "answer two"],
+                                 3: ["three", "answer three"]})
+
+    def test_rendering_every_interval_shows_each_record_once(self):
+        objects = self.chain()
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "session.jsonl"
+            output = Path(directory) / "out.jsonl"
+            source.write_text("".join(json.dumps(record) + "\n" for record in objects))
+            subprocess.run([sys.executable, str(HERE / "extract.py"), str(source), str(output),
+                            "--intervals", "all"], check=True, capture_output=True)
+            records = [json.loads(line) for line in output.read_text().splitlines()]
+        texts = [r["t"] for r in records if r["r"] in ("user", "asst")]
+        self.assertEqual(texts, ["one", "answer one", "two", "answer two", "three", "answer three"])
+
+
+class LimitTests(unittest.TestCase):
+    def session(self, intervals=4, words=400):
+        objects, last = [], None
+        for k in range(1, intervals + 1):
+            if last is not None:
+                objects += [boundary("B%d" % k, last, "auto"),
+                            turn("S%d" % k, "B%d" % k, "user", "summary %d" % k,
+                                 isCompactSummary=True)]
+                last = "S%d" % k
+            objects.append(turn("u%d" % k, last, "user", ("prompt %d " % k) * words,
+                                origin={"kind": "human"}))
+            objects.append(turn("a%d" % k, "u%d" % k, "assistant", "answer %d" % k))
+            last = "a%d" % k
+        return objects
+
+    def test_the_default_keeps_the_newest_intervals_within_half_the_budget(self):
+        # Each interval renders to a little over 1k tokens; half of 5000 holds two of them.
+        report, summary = run(self.session(), "--budget", "5000")
+        self.assertTrue(report["ok"])
+        self.assertIn("intervals 3-4 of 4", report["message"])
+        self.assertIn("Intervals 1-2 are left out by the size limit, half of the room",
+                      report["message"])
+        self.assertEqual([r["status"] for r in report["intervals"]],
+                         ["left out by the size limit", "left out by the size limit",
+                          "rendered", "rendered"])
+
+    def test_narrower_topics_fit_more_intervals(self):
+        report, _ = run(self.session(), "--budget", "5000", "--topics", "assistant")
+        self.assertIn("intervals 1-4 of 4 (assistant)", report["message"])
+
+    def test_the_live_interval_stays_whatever_its_size(self):
+        # The live interval renders to about 6.8k tokens: more than half of 9000, within all of it.
+        report, _ = run(self.session(intervals=2, words=3000), "--budget", "9000")
+        self.assertTrue(report["ok"])
+        self.assertIn("interval 2 of 2", report["message"])
+        self.assertIn("Interval 1 is left out by the size limit", report["message"])
+
+    def test_more_than_the_budget_is_refused_with_the_last_that_fits(self):
+        report, summary = run(self.session(), "--budget", "2500", "--intervals", "all")
+        self.assertFalse(report["ok"])
+        self.assertIsNone(summary)
+        self.assertIn("--last 2 fits", report["message"])
+        report, _ = run(self.session(), "--budget", "2500", "--last", "2")
+        self.assertTrue(report["ok"])
+        self.assertIn("Intervals 1-2 are left out by --last 2", report["message"])
 
 
 if __name__ == "__main__":

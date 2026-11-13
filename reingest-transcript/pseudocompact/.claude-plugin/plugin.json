@@ -1,0 +1,8 @@
+{
+  "name": "pseudocompact",
+  "version": "0.1.0",
+  "description": "Adds /pseudocompact, which replaces the context with a rendering of the transcript, or with --truncate a notice, and keeps the whole history linked behind it; the pseudocompact-compaction plugin answers the compaction it starts",
+  "author": {
+    "name": "Juraj Oršulić"
+  }
+}
