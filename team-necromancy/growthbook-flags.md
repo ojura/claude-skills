@@ -161,7 +161,24 @@ The other readers differ from this order:
   when the disk cache is readable. Otherwise a payload `true` returns true, and
   so does a disk `true` (except for the 81 names) even while the process holds a
   payload that says `false`; anything else waits for the first initialization
-  and returns the payload value.
+  and returns the payload value. In 2.1.323 this check is read at 19 sites for
+  12 flags, all about remote and cloud sessions, Remote Control, ultrareview and
+  ultraplan, and channels: `tengu_ccr_bridge` (4 sites),
+  `tengu_sessions_elevated_auth_enforcement` (3, trusted-device enrollment),
+  `tengu_ccr_bundle_seed_enabled` (3), `tengu_violin_wood`, `tengu_violin_strad`,
+  `tengu_violin_amati`, `tengu_violin_fret`, `tengu_violin_chinrest` (beside the
+  text "Hooks from this machine are not used in cloud sessions yet"),
+  `tengu_on_branch_default_guard_observe`, `tengu_woven_harbor` (the session API
+  version of ultrareview and ultraplan sessions), `tengu_harbor` (read in the
+  startup dialogs before a channels check) and `tengu_drifting_twilight`, whose
+  only read sits behind a condition that is always false and does not run. A
+  `false` meant to turn one of these off takes effect only once the disk cache
+  holds it too, after a process that received it has written its payload.
+- `checkGate_OWN_OFF_FIRST` returns false when the flag's own read is not `true`
+  and comes from the payload, or is a fallback while the process holds a
+  payload; otherwise it applies `checkGate_CACHED_OR_BLOCKING`. A payload
+  `false` therefore turns such a gate off. 2.1.323 reads `tengu_violin_maple` (2
+  sites) and `tengu_violin_willow` this way.
 - `isServedFeatureSource(source)` is true for `payload`, `override` and
   `disabled`, true for `fallback` only while the process holds a payload, and
   false for `disk`. Callers use it so that a disk value does not decide: a kill
