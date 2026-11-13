@@ -13,6 +13,12 @@ SPEC = importlib.util.spec_from_file_location("reingest_extract", SCRIPT)
 extract = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(extract)
 
+# super-subagent, the skill beside this one, owns the seed texts its children start with.
+SUPER_SUBAGENT = Path(__file__).resolve().parents[2] / "super-subagent" / "scripts" / "super_subagent.py"
+SS_SPEC = importlib.util.spec_from_file_location("super_subagent", SUPER_SUBAGENT)
+super_subagent = importlib.util.module_from_spec(SS_SPEC)
+SS_SPEC.loader.exec_module(super_subagent)
+
 
 def turn(uuid, parent, role, text, *, sidechain=False, agent=None, **extra):
     record = {
@@ -793,10 +799,9 @@ class FramingTests(unittest.TestCase):
         self.assertEqual([r["t"] for r in turns(rendered)],
                          ["[[fork boilerplate stripped]]", "checked"])
 
-    # super-subagent's texts as super_subagent.py writes them (FORK_BOILERPLATE and
-    # WORKER_CHILD_BOOTSTRAP), line breaks included.
-    SS_FORK_BOILERPLATE = '<fork-boilerplate>\nYou are a worker fork. The transcript above is the parent\'s history: inherited reference, not your situation. You are NOT a continuation of that agent. Execute ONE directive, then stop.\n\nHard rules:\n- Do NOT spawn subagents with the Agent tool. The "default to forking" guidance is for the parent; you ARE the fork, execute directly.\n- One shot: report once and stop. No follow-up questions, no proposed next steps, no waiting for the user.\n\nGuidelines (your directive may override any of these):\n- Stay in scope. Other forks may be handling adjacent work; if you spot something outside your directive, note it in a sentence and move on.\n- Open with one line restating your task, so the parent can spot scope drift at a glance.\n- Be concise: as short as the answer allows, no shorter. Plain text, no preamble, no meta-commentary.\n- If you committed changes, list the paths and commit hashes in your report.\n</fork-boilerplate>'
-    SS_CHILD_BOOTSTRAP = "You are the child created by the parent's completed execution of the\nsuper-subagent workflow.\n\nEverything before this message is inherited reference.\nExecute the following directive from the parent yourself."
+    # super-subagent's texts as super_subagent.py writes them, line breaks included.
+    SS_FORK_BOILERPLATE = super_subagent.FORK_BOILERPLATE
+    SS_CHILD_BOOTSTRAP = super_subagent.WORKER_CHILD_BOOTSTRAP
 
     def child(self, seed):
         objects = [
