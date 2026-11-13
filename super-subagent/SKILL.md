@@ -117,9 +117,28 @@ It tells the child that the copied `super-subagent` skill instructions were the 
 
 `--parent-last-uuid UUID` selects an earlier complete boundary when the source is the main conversation. It is invalid when the source is a worker.
 
+### The child's agent type
+
+The child's first request reads the source's prompt prefix from the prompt cache when it sends the same tools, system prompt and model as the source's request whose response called the helper, followed by the same copied history. Claude Code 2.1.323 builds these differently for a resumed fork and for a resumed agent of another type:
+
+- A resumed fork takes its tool list, its model (`inherit`) and whether its requests count as non-interactive from the agent that resumes it. The last of these picks the identity line at the head of the system prompt when the copied prompt snapshot does not record one: "You are a Claude agent, built on Anthropic's Claude Agent SDK." for a non-interactive request, "You are Claude Code, Anthropic's official CLI for Claude." otherwise.
+- A resumed agent of another type takes its tools from its agent definition, applied to the resumer's tool pool, and its model, effort and `requestNonInteractive` from its metadata.
+
+The helper therefore writes the source's agent type into the child's metadata. A child of a fork is a built-in fork with `model: inherit`. A child of a general-purpose, specialized or workflow worker takes the source's `agentType`, `isBuiltIn`, `model`, `pickedEffortModel`, `effort`, `requestShape` and `requestNonInteractive`. With `--fork-another-model`, the requested model replaces the source's and `pickedEffortModel` is left out; a child of a fork on another model is a general-purpose agent. A source without readable metadata gets a fork child. The system prompt comes from the copied prompt snapshot in every case.
+
+### Starting a child so that it reads the cache
+
+Start the child with `SendMessage` from the source worker or from the main conversation. The directive is appended after the copied history, so its text does not change the prefix. The child reads the source's prefix when:
+
+- it starts while the source's cache entries live: five minutes after the source's last request, or one hour where Claude Code requests the one-hour cache for that agent type, which the source's assistant records name in `promptCacheRequested`;
+- for a child of a fork, the resumer sends the source's tools and model: the source itself, or the conversation the source was forked from, without a model switch or a change of its MCP servers since then;
+- for a child of another agent type, the resumer's tool pool and permissions give the agent definition the tools the source had. A general-purpose agent has the Agent tool only below the subagent spawn depth limit (3 unless `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` sets another value), and a resumed agent's tools are chosen at the resumer's depth; when the source is at that limit, start the child from the source.
+
+To check, compare the child's first assistant record with the source's request that made the helper call: the child's `cache_read_input_tokens` should equal that request's `cache_read_input_tokens` plus `cache_creation_input_tokens`.
+
 ## Model selection
 
-The default is a built-in fork with `model: inherit`:
+The default for a child of the main conversation or of a fork is a built-in fork with `model: inherit`; a child of a worker of another type keeps that worker's model, as described in "The child's agent type":
 
 ```bash
 SUPER_SUBAGENT_INVOCATION_ID=REPLACE_WITH_FRESH_32_HEX_DIGITS \

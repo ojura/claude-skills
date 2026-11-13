@@ -390,28 +390,79 @@ def agent_identity(args: argparse.Namespace) -> tuple[str, str, str]:
     return description, agent_name, agent_id
 
 
-def spawn_depth(args: argparse.Namespace, source_path: Path | None = None) -> int:
+def read_agent_metadata(transcript_path: Path) -> dict[str, Any] | None:
+    """The metadata file beside an agent transcript, or None when it is missing or unreadable."""
+    metadata_path = transcript_path.with_name(
+        transcript_path.name.removesuffix(".jsonl") + ".meta.json"
+    )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return metadata if isinstance(metadata, dict) else None
+
+
+def spawn_depth(
+    args: argparse.Namespace, source_metadata: dict[str, Any] | None = None,
+    *, from_worker: bool = False,
+) -> int:
     requested = args.spawn_depth
     if requested is not None:
         if requested < 0:
             raise UsageError("--spawn-depth must be non-negative")
         return requested
-    if source_path is None:
+    if not from_worker:
         return 1
-
-    metadata_path = source_path.with_name(
-        source_path.name.removesuffix(".jsonl") + ".meta.json"
-    )
     source_depth = 1
-    try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        metadata = None
-    if isinstance(metadata, dict):
-        value = metadata.get("spawnDepth")
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            source_depth = value
+    value = (source_metadata or {}).get("spawnDepth")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        source_depth = value
     return source_depth + 1
+
+
+# Metadata keys that Claude Code reads when it resumes an agent that is not a fork: whether the
+# agent type is built in, the model and effort, and the request shape. A resumed agent's requests
+# count as non-interactive when requestNonInteractive is true, and that picks the identity line
+# at the head of its system prompt when the copied prompt snapshot does not record one.
+RESUME_SETTINGS = (
+    "isBuiltIn", "model", "pickedEffortModel", "effort", "requestShape", "requestNonInteractive",
+)
+
+
+def is_fork_metadata(metadata: dict[str, Any]) -> bool:
+    return metadata.get("isFork") is True or metadata.get("agentType") == "fork"
+
+
+def worker_child_settings(
+    source_metadata: dict[str, Any] | None, model: str, fork_another_model: bool,
+) -> dict[str, Any]:
+    """The agent type and resume settings of a child copied from a worker.
+
+    The child's first request reads the source's prefix from the prompt cache only when its
+    tools, system prompt and model equal those of the source's requests. A resumed fork takes
+    its tools, its model and whether its requests count as non-interactive, which picks the
+    identity line, from whoever resumes it; these match the source's only when the source is a
+    fork too, or when the source itself resumes the child. A child of a worker of another type
+    therefore takes the source's type and settings, so that Claude Code resolves its tools from
+    the same agent definition and its identity line from the same requestNonInteractive value,
+    whoever starts it.
+    """
+    agent_type = (source_metadata or {}).get("agentType")
+    if source_metadata is None or is_fork_metadata(source_metadata) or not (
+        isinstance(agent_type, str) and agent_type
+    ):
+        if fork_another_model:
+            return {"agentType": "general-purpose", "model": model}
+        return {"agentType": "fork", "isFork": True, "model": "inherit"}
+    settings: dict[str, Any] = {"agentType": agent_type}
+    for key in RESUME_SETTINGS:
+        if key in source_metadata:
+            settings[key] = source_metadata[key]
+    if fork_another_model:
+        settings["model"] = model
+        # It names the model that the source's effort was picked for.
+        settings.pop("pickedEffortModel", None)
+    return settings
 
 
 def make_fork_seed(
@@ -1150,13 +1201,13 @@ def prepare_worker_agent(
     ]
     target_records = copied + boundary_records
     transcript_bytes = b"".join(json_line(record) for record in target_records)
+    source_metadata = read_agent_metadata(source_path)
+    settings = worker_child_settings(source_metadata, model, fork_another_model)
     metadata = {
-        "agentType": "general-purpose" if fork_another_model else "fork",
-        **({} if fork_another_model else {"isFork": True}),
+        **settings,
         "description": description,
         "name": agent_name,
-        "spawnDepth": spawn_depth(args, source_path),
-        "model": model,
+        "spawnDepth": spawn_depth(args, source_metadata, from_worker=True),
         "parentAgentId": source_id,
     }
     jsonl_path, meta_path = publish_agent_files(
@@ -1167,7 +1218,8 @@ def prepare_worker_agent(
         "name": agent_name,
         "description": description,
         "mode": "fork-another-model" if fork_another_model else "fork",
-        "model": model,
+        "agent_type": settings["agentType"],
+        "model": settings.get("model", model),
         **({"cache_warning": cache_warning} if cache_warning else {}),
         "source_agent_id": source_id,
         "copied_sidechain_records": sum(record.get("type") != "fork-context-ref" for record in copied),

@@ -2103,6 +2103,86 @@ class SuperSubagentTest(unittest.TestCase):
         )
         metadata = json.loads(Path(result["meta"]).read_text())
         self.assertEqual(metadata["spawnDepth"], 3)
+        self.assertEqual(metadata["agentType"], "general-purpose")
+        self.assertNotIn("isFork", metadata)
+
+    def general_worker_metadata(self, **changes):
+        # What Claude Code 2.1.323 writes for a general-purpose worker started in the
+        # background by the Agent tool with model haiku.
+        return {
+            "agentType": "general-purpose", "isBuiltIn": True, "description": "worker",
+            "toolUseId": "toolu_01Kjq4tiR38RBE4wa9yPp439", "spawnDepth": 1,
+            "requestShape": "background", "requestNonInteractive": True, "model": "haiku",
+            "pickedEffortModel": "claude-haiku-5-5", "effort": "low",
+            "launchedWithDefaults": True, "finished": True, **changes,
+        }
+
+    def prepare_child_of(self, metadata, **changes):
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        source_id = "ageneral-worker-0123456789abcdef"
+        records = [r for r in self.source_fork_records(source_id) if r.get("type") != "fork-context-ref"]
+        self.write_source_agent(source_id, records, metadata=metadata)
+        result = super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=source_id, **changes))
+        return result, json.loads(Path(result["meta"]).read_text())
+
+    def test_child_of_a_general_worker_resumes_as_its_agent_type(self):
+        # A resumed fork takes its tools, model and identity line from whoever resumes it, so a
+        # child of a general-purpose worker that the main conversation starts would not send the
+        # worker's prefix. The child takes the source's type and resume settings instead.
+        result, metadata = self.prepare_child_of(self.general_worker_metadata())
+        self.assertEqual(metadata, {
+            "agentType": "general-purpose", "isBuiltIn": True, "model": "haiku",
+            "pickedEffortModel": "claude-haiku-5-5", "effort": "low",
+            "requestShape": "background", "requestNonInteractive": True,
+            "description": "Continue the source fork", "name": "continue-source-fork",
+            "spawnDepth": 2, "parentAgentId": "ageneral-worker-0123456789abcdef",
+        })
+        self.assertEqual(result["mode"], "fork")
+        self.assertEqual(result["agent_type"], "general-purpose")
+        self.assertEqual(result["model"], "haiku")
+
+    def test_child_of_a_specialized_worker_keeps_the_type_and_omits_absent_settings(self):
+        result, metadata = self.prepare_child_of({"agentType": "Explore", "spawnDepth": 2})
+        self.assertEqual(
+            {key: metadata.get(key) for key in ("agentType", "isFork", "model", "spawnDepth")},
+            {"agentType": "Explore", "isFork": None, "model": None, "spawnDepth": 3},
+        )
+        self.assertEqual(result["model"], "inherit")
+
+    def test_child_of_a_general_worker_on_another_model(self):
+        result, metadata = self.prepare_child_of(
+            self.general_worker_metadata(), model="gpt-6.1-sol", fork_another_model=True,
+        )
+        self.assertEqual(metadata["agentType"], "general-purpose")
+        self.assertEqual(metadata["model"], "gpt-6.1-sol")
+        self.assertNotIn("pickedEffortModel", metadata)
+        self.assertEqual(metadata["requestNonInteractive"], True)
+        self.assertEqual(result["mode"], "fork-another-model")
+
+    def test_child_of_a_fork_or_of_a_worker_without_metadata_is_a_fork(self):
+        for number, metadata in enumerate((
+            {"agentType": "fork", "isFork": True, "requestNonInteractive": False, "model": "inherit"},
+            {"agentType": "general-purpose", "isFork": True},
+            {"spawnDepth": 1},
+            None,
+        )):
+            with self.subTest(metadata=metadata):
+                self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+                source_id = "ageneral-worker-0123456789abcdef"
+                source = self.write_source_agent(
+                    source_id, self.source_fork_records(source_id), metadata=metadata or {},
+                )
+                if metadata is None:
+                    source.with_name(f"agent-{source_id}.meta.json").unlink()
+                result = super_subagent.prepare_agent(self.worker_prepare_args(
+                    from_agent_id=source_id, agent_id=f"achild-{number:016x}",
+                ))
+                child = json.loads(Path(result["meta"]).read_text())
+                self.assertEqual(
+                    {key: child.get(key) for key in ("agentType", "isFork", "model")},
+                    {"agentType": "fork", "isFork": True, "model": "inherit"},
+                )
+                self.assertNotIn("requestNonInteractive", child)
 
     def test_prepare_finds_worker_inside_workflow_directory(self):
         self.write_parent(
