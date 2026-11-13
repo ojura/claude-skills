@@ -10,8 +10,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 // The first characters of every summary pseudocompact.py writes (MARKER in extract.py).
 const MARKER = '[pseudocompact] '
-const OPTIONS = '[--truncate] [--topics LIST] [--intervals LIST] [--last N] [--cap N] [--meta stub|drop|keep] [--dry-run]'
-// The options that take a value. Each of them shapes the rendering, which --truncate skips.
+const OPTIONS = '[--agent ID [--keep-fork-point]] [--truncate] [--topics LIST] [--intervals LIST] [--last N] [--cap N] [--meta stub|drop|keep] [--dry-run]'
+// The options that take a value and shape the rendering, which --truncate skips.
 const VALUED = ['--topics', '--intervals', '--last', '--cap', '--meta']
 // A long transcript takes seconds to render; the ten minutes a process run may take at most.
 const RENDER_TIMEOUT_MS = 600_000
@@ -20,18 +20,25 @@ type Report = { ok: boolean; dry_run?: boolean; message: string }
 
 // The command's words as pseudocompact.py's options, or what is wrong with them. Values
 // themselves are checked by pseudocompact.py.
-function helperArgs(args: string): { argv: string[]; truncate: boolean } | { error: string } {
+function helperArgs(args: string): { argv: string[]; truncate: boolean; agent?: string } | { error: string } {
   const words = args.split(/\s+/).filter(word => word !== '')
   const argv: string[] = []
   let truncate = false
+  let agent: string | undefined
   for (let n = 0; n < words.length; n++) {
     const word = words[n] ?? ''
     const eq = word.indexOf('=')
     const flag = eq < 0 ? word : word.slice(0, eq)
-    if (flag === '--truncate' || flag === '--dry-run') {
+    if (flag === '--truncate' || flag === '--dry-run' || flag === '--keep-fork-point') {
       if (eq >= 0) return { error: `${flag} takes no value.` }
       argv.push(flag)
       truncate ||= flag === '--truncate'
+      continue
+    }
+    if (flag === '--agent') {
+      const value = eq >= 0 ? word.slice(eq + 1) : words[++n]
+      if (value === undefined || value === '' || value.startsWith('--')) return { error: '--agent needs an agent id.' }
+      agent = value
       continue
     }
     if (VALUED.includes(flag)) {
@@ -47,7 +54,8 @@ function helperArgs(args: string): { argv: string[]; truncate: boolean } | { err
   if (truncate && argv.some(arg => VALUED.includes(arg))) {
     return { error: '--truncate renders nothing, so it takes no --topics, --intervals, --last, --cap or --meta.' }
   }
-  return { argv, truncate }
+  if (agent === undefined && argv.includes('--keep-fork-point')) return { error: '--keep-fork-point goes with --agent.' }
+  return agent === undefined ? { argv, truncate } : { argv, truncate, agent }
 }
 
 // The tokens the rendering may take: the auto-compaction threshold (the window when
@@ -104,6 +112,28 @@ async function compact($: EngineInterface, summary: string, message: string): Pr
     .catch(() => $.ui.toast(outcome))
 }
 
+// A subagent of this session that is not running: pseudocompact.py writes the pseudocompaction
+// into its sidechain transcript, and the next SendMessage to it resumes it from there, with
+// the same agent id.
+async function pseudocompactAgent($: EngineInterface, agent: string, options: string[]): Promise<{ text: string }> {
+  const argv = ['python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, await $.session.id(), '--write', '--json', '--agent', agent, ...options]
+  $.ui.status(`pseudocompact: rendering agent ${agent}`)
+  let run
+  try {
+    run = await $.process.run(argv, { timeoutMs: RENDER_TIMEOUT_MS })
+  } catch (error) {
+    return { text: `Not pseudocompacted: pseudocompact.py did not run (${reason(error)}).` }
+  } finally {
+    $.ui.status(undefined)
+  }
+  try {
+    const report = JSON.parse(run.stdout.split('\n', 1)[0] ?? '') as Report
+    return { text: report.ok ? (report.dry_run === true ? `Dry run, nothing written. ${report.message}` : `Pseudocompacted agent ${agent}. ${report.message}`) : `Not pseudocompacted. ${report.message}` }
+  } catch {
+    return { text: `Not pseudocompacted: pseudocompact.py exited with ${run.exitCode} and printed no report.\n${run.stderr.trim()}` }
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -118,6 +148,7 @@ export const register: Register = on => {
   on('command.run', { command: 'pseudocompact' }, async ($, e) => {
     const parsed = helperArgs(e.args)
     if ('error' in parsed) return { text: `${parsed.error}\nUsage: /pseudocompact ${OPTIONS}` }
+    if (parsed.agent !== undefined) return pseudocompactAgent($, parsed.agent, parsed.argv)
     const dryRun = parsed.argv.includes('--dry-run')
     if (!dryRun && !(await answererLoaded($))) {
       return {

@@ -582,8 +582,12 @@ MID_TURN_TAILS = ("\n\nThis is how Claude Code surfaces messages the user sends 
 FORK_BOILERPLATE_RE = re.compile(r"\A<fork-boilerplate>.*?</fork-boilerplate>\s*", re.S)
 DIRECTIVE_FOLLOWS = "Your directive is the following user message."
 DIRECTIVE_PREFIX = "Your directive:"
+# super-subagent's WORKER_CHILD_BOOTSTRAP (super_subagent.py), which it writes with line
+# breaks; matched with any whitespace between its words.
 CHILD_BOOTSTRAP = ("You are the child created by the parent's completed execution of the "
-                   "super-subagent workflow.")
+                   "super-subagent workflow.\n\nEverything before this message is inherited "
+                   "reference.\nExecute the following directive from the parent yourself.")
+CHILD_BOOTSTRAP_RE = re.compile(r"\A" + r"\s+".join(map(re.escape, CHILD_BOOTSTRAP.split())) + r"\s*")
 LOCAL_COMMAND_RE = re.compile(
     r"\A\s*<command-name>(.*?)</command-name>\s*(?:<command-message>.*?</command-message>\s*)?"
     r"(?:<command-args>(.*?)</command-args>\s*)?\Z", re.S)
@@ -615,13 +619,19 @@ def unwrap(text):
     m = FORK_BOILERPLATE_RE.match(text)
     if m:
         rest = text[m.end():].strip()
+        # super-subagent's seed for a child of a worker without a fork-context-ref puts its
+        # bootstrap after the boilerplate, where a directive would otherwise be.
+        boot = CHILD_BOOTSTRAP_RE.match(rest)
+        if boot:
+            return rest[boot.end():].strip(), "bootstrap"
         if rest == DIRECTIVE_FOLLOWS:
             rest = ""
         elif rest.startswith(DIRECTIVE_PREFIX):
             rest = rest[len(DIRECTIVE_PREFIX):].strip()
         return rest, "fork"
-    if text.startswith(CHILD_BOOTSTRAP):
-        return "", "bootstrap"
+    boot = CHILD_BOOTSTRAP_RE.match(text)
+    if boot:
+        return text[boot.end():].strip(), "bootstrap"
     # A slash command the person ran, its output, and the caveat the harness puts before them.
     m = LOCAL_COMMAND_RE.match(text)
     if m:
@@ -740,15 +750,17 @@ def tool_results(path):
 
 def starts_interval(rec):
     """Whether a record on the walked chain begins an interval: a compact_boundary, the marker
-    that stands in for a boundary whose cycle the walk repaired, or a compaction summary written
-    with no boundary record before it (a null parentUuid; the logicalParentUuid, when present,
-    is what the walk follows back)."""
+    that stands in for a boundary whose cycle the walk repaired, or a summary written with no
+    boundary record before it: a user record with a null parentUuid that is a compaction summary
+    or names the record before it in logicalParentUuid, which the walk follows back. The CLI
+    writes a fork's pseudocompaction that way, since a boundary would cut off the fork's
+    inherited prefix."""
     if is_boundary(rec):
         return True
     if rec.get("type") == "system" and rec.get("subtype") == "preserved-tail-repair":
         return True
-    return (rec.get("type") == "user" and bool(rec.get("isCompactSummary"))
-            and rec.get("parentUuid") is None)
+    return (rec.get("type") == "user" and rec.get("parentUuid") is None
+            and bool(rec.get("isCompactSummary") or rec.get("logicalParentUuid")))
 
 
 def pseudo_summary(rec):
@@ -790,6 +802,11 @@ def split_intervals(path, by_uuid):
             continue
         if first.get("type") == "user":
             iv["head"], iv["head_pos"], iv["opened"] = first, 0, "compaction"
+            carrier = pseudo_summary(first)
+            if carrier is not None:
+                iv["carrier"] = carrier
+                iv["opened"] = ("pseudocompaction" if carrier["head"]["pseudocompact"] == "reingest"
+                                else "pseudocompaction --truncate")
             continue
         if first.get("subtype") == "preserved-tail-repair":
             boundary = by_uuid.get(first["repair"]["boundary"]) or {}

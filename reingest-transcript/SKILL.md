@@ -1,15 +1,15 @@
 ---
 name: reingest-transcript
-description: Render the active main conversation or one worker's local sidechain from a Claude Code JSONL transcript, by compaction interval and topic, and read back what the context lacks. Use after a compaction, for a light resume of a stale fork or worker, or to understand /pseudocompact, the command that replaces the context with such a rendering.
+description: Render the active main conversation or one worker's local sidechain from a Claude Code JSONL transcript, by compaction interval and topic, and read back what the context lacks; pseudocompact a running session with /pseudocompact, or a stopped session or subagent with the pseudocompact.py CLI. Use after a compaction, to shrink or light-resume a stale or full subagent before resuming it with SendMessage, or to understand what /pseudocompact did.
 ---
 
 # Reingest transcript
 
-`extract.py` renders a transcript's active conversation, cut into compaction intervals, and reports what each interval is and where it sits in the output. The `pseudocompact` plugin in this folder adds `/pseudocompact`, which replaces the live context with such a rendering through the engine's own compaction.
+`extract.py` renders a transcript's active conversation, cut into compaction intervals, and reports what each interval is and where it sits in the output. The `pseudocompact` plugin in this folder adds `/pseudocompact`, which replaces the live context with such a rendering through the engine's own compaction, and its `pseudocompact.py` writes the same pseudocompaction into the transcript of a session or subagent that is not running.
 
 ## When to use
 - After a compaction, when you need exact prior content such as strings, code, decisions, or action order.
-- For a light resume: a successor of a stale fork or worker reads its predecessor's own records instead of resuming it uncached (see Light resume of a fork).
+- To shrink a stale or full subagent, or light-resume a stale fork, before resuming it with SendMessage under the same agent id (see Pseudocompacting a subagent).
 - The compaction note "read the full transcript at: `<path>.jsonl`" points straight at a main-session file. Worker transcripts live under `<session-id>/subagents/agent-<id>.jsonl`.
 
 ## Rendering a transcript
@@ -54,7 +54,7 @@ One JSON record per line:
 The head record names the scope, the topics and the rendered intervals. In sidechain mode it also names the worker and the `fork-context-ref` boundary: `parentLastUuid`, and, found in the parent's transcript, `at` (that record's time) and `after` (its text or tool calls, cut to 100 characters).
 
 ## Intervals
-The walk cuts the conversation at its compaction boundaries: interval 1 runs from the root to the first boundary, the live interval from the last boundary to the newest entry. `opened` says what began each one: `session start`, `compaction (auto)` or `compaction (manual)` (the engine's summarizer; a `/pseudocompact` compaction is recorded with trigger `manual` too), `pseudocompaction`, or `pseudocompaction --truncate`.
+The walk cuts the conversation at its compaction boundaries: interval 1 runs from the root to the first boundary, the live interval from the last boundary to the newest entry. `opened` says what began each one: `session start`, `compaction (auto)` or `compaction (manual)` (the engine's summarizer; a `/pseudocompact` compaction is recorded with trigger `manual` too), `pseudocompaction`, or `pseudocompaction --truncate`. A fork's pseudocompaction, which has no boundary, opens its interval at the summary itself.
 
 A summary that `/pseudocompact` wrote holds the intervals it rendered, and its head record lists them by the uuid each interval starts at. A rendering that includes an interval opened by such a summary carries the summary's records along, under their own interval markers, instead of rendering those intervals again from the transcript. `missing` therefore adds, newest first, every interval that nothing held yet holds: not the live interval when the reader holds it, not a rendered interval, and not an interval that a carried summary holds. After a row of pseudocompactions the live interval alone covers everything, since each summary lists what it carried itself.
 
@@ -66,8 +66,9 @@ A reingest-transcript run in the conversation (this skill used by hand) does not
 `/pseudocompact` replaces the context with a rendering of the transcript, made by `pseudocompact/pseudocompact.py`, and keeps the session running: the engine writes a `compact_boundary` whose `logicalParentUuid` names the last message before it, so the whole history stays walkable behind the summary. The summary is one user message. Its first line starts with `[pseudocompact] ` and says what it holds, and the transcript view shows only that line and the number of records after it; the model reads all of it.
 
 ```
-/pseudocompact [--truncate] [--topics LIST] [--intervals LIST] [--last N] [--cap N] [--meta stub|drop|keep] [--dry-run]
+/pseudocompact [--agent ID [--keep-fork-point]] [--truncate] [--topics LIST] [--intervals LIST] [--last N] [--cap N] [--meta stub|drop|keep] [--dry-run]
 ```
+- `--agent ID` writes the pseudocompaction into that subagent's transcript instead, for its next resume (see Pseudocompacting a subagent).
 - With no options it renders `missing,live`: the live interval, which the compaction takes out of the context, and every interval no carried summary holds. It keeps the newest of them that fit in half of the room the context has, so the conversation has the other half to go on in. The room is the auto-compaction threshold (the window when auto-compaction is off) less what stays when the messages go: the system prompt, tools, memory files and the rest. Each interval is measured as it renders under the chosen topics, so `--topics user` fits more of them. The live interval stays whatever its size.
 - `--last N` keeps the newest N intervals instead, and an explicit `--intervals` keeps what it names; a rendering larger than the whole room is then refused, and the report names the `--last` that fits.
 - `--truncate` replaces the context with a notice alone.
@@ -90,16 +91,26 @@ A worker's transcript keeps the framing the harness and super-subagent put aroun
 - "The user sent a new message while you were working:" and its closing paragraph: a `user` record, `queued`.
 - "The coordinator sent a message while you were working:" and "Address this before completing your current task.": a `team` record from `coordinator`, `queued`.
 - `<fork-boilerplate>`: a one-line `meta` stub; a directive after it in the same message ("Your directive: ...") is a `team` record from `parent`. super-subagent's seed ("Your directive is the following user message.") is the stub alone.
-- super-subagent's child bootstrap ("You are the child created by the parent's completed execution of the super-subagent workflow."): a `meta` stub saying that the records above it are the child's inherited reference.
+- super-subagent's child bootstrap ("You are the child created by the parent's completed execution of the super-subagent workflow.", with its line breaks, alone or after the fork boilerplate of a child whose source had no `fork-context-ref`): a `meta` stub saying that the records above it are the child's inherited reference.
 - A task notification's "[SYSTEM NOTIFICATION - NOT USER INPUT]" preamble: dropped; the notification is a `task` record.
 
-## Light resume of a fork
-A fork shares its parent's prefix. Once its own cache has expired, a successor forked from the parent now starts on the parent's current prefix, which the parent's own requests keep cached, and needs only the predecessor's local records:
-1. Render the predecessor's own records: `extract.py <session>/subagents/agent-<id>.jsonl /tmp/<name>/seed.jsonl --scope sidechain`. The head names where its view of the parent ended (`fork.at`); the parent's turns after that came after the predecessor started.
-2. Prepare a fork of the parent with super-subagent (`prepare` from the main conversation, which writes a `fork-context-ref` on the parent's current tip).
-3. Start it with `SendMessage` and a short directive: read `/tmp/<name>/seed.jsonl` in full first (the INTERVALS table gives its line ranges and sizes), then continue the predecessor's work. The rendering goes into the successor's context, not the lead's.
+## Pseudocompacting a transcript that is not running
+```
+python3 -P -B ~/.claude/skills/pseudocompact/pseudocompact.py <session id | SESSION.jsonl> --write [--agent ID] [--keep-fork-point] [--truncate] [--topics LIST] [--intervals LIST] [--last N] [--budget TOKENS] [--dry-run] [--json]
+```
+`--write` appends the pseudocompaction that `/pseudocompact` would make to the transcript itself, for a session or subagent whose context nothing holds in memory. A main session is resumed with `claude --resume <id>` afterwards; a subagent, named with `--agent ID` (its file is `<session>/subagents/agent-<ID>.jsonl`, or under a workflow folder), is resumed by the next `SendMessage` to it, with the same agent id. The options and the defaults are `/pseudocompact`'s. Without `--budget`, the room is the largest context the transcript's own records show: an auto-compaction's `preTokens`, or else the largest request one of its responses reports. Only records are appended, so the report's `truncate -s <bytes> <file>` line undoes the write.
 
-For a general-purpose worker, which inherits no parent prefix, start a fresh agent the same way.
+What it appends is what the engine reads on a resume:
+- A main session: a `compact_boundary` whose `logicalParentUuid` names the leaf, the summary as a user message under it, and a `last-prompt` naming the summary, from which a resume takes its leaf.
+- A general-purpose worker: the same boundary and summary, with its `isSidechain` and `agentId`. A resume starts from the newest of the agent's records that none of them names as parent, and walks `parentUuid` back to the boundary.
+- A fork: the summary as a user message with a null `parentUuid` and a `logicalParentUuid` naming the leaf, and no boundary. On a resume the engine puts the parent's prefix from the fork's `fork-context-ref` in front of the agent's records and then cuts the request at its last `compact_boundary`, so a boundary would leave the fork without its inherited history. Unless `--keep-fork-point`, a new `fork-context-ref` also points the fork at its parent's current tip: the newest user or assistant record, or, while the parent's newest response waits on a tool call (as when the parent runs this command), the newest one before that response. The last `fork-context-ref` of a file is the one a resume uses.
+
+It refuses a main session that a running process holds (its `~/.claude/sessions/<pid>.json`), and a subagent whose last tool call has no result while its transcript changed within the last ten minutes, the longest a foreground tool call runs. It cannot tell an in-process agent that waits for messages, such as a teammate, from a stopped one: run it on a subagent that has stopped.
+
+## Pseudocompacting a subagent
+A parent shrinks a stale or full subagent, or light-resumes a stale fork, in two steps: `pseudocompact.py <session> --write --agent <id>`, then `SendMessage` to `<id>`. `/pseudocompact --agent <id>` does the first step from the main prompt. The subagent keeps its id, so its teammates and the coordinator need no new name.
+
+For a fork this is the light resume: the resumed request reads the parent's current prefix from the prompt cache, which the parent's own requests keep warm, and adds only the rendering of the fork's own records. In a test of 2026-11-13, a resumed fork's request read 55,012 tokens from the cache and wrote 870, and it held the parent's turns made after it forked. A general-purpose worker resumes on its own system prompt and the rendering. The summary's first line says, for a retargeted fork, where its parent's conversation now ends and where the fork had forked.
 
 ## What the walk does
 For `--scope main`, the walk goes from the most recent non-sidechain entry towards the root along the active lead path; abandoned retries and worker sidechains are left out. For `--scope sidechain`, it selects one `agentId`, walks only that worker's `isSidechain` records and stops at the local root. Both prefer `logicalParentUuid` over `parentUuid`, which carries the walk through compaction boundaries; subagents can compact independently of the lead, and the sidechain walk follows those boundaries the same way. `<system-reminder>` blocks are stripped.

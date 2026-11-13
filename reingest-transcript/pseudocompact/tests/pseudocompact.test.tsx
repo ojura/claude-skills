@@ -161,3 +161,22 @@ test('the rendering draws as its first line and the number of records after it',
     }
   }
 })
+
+test('--agent writes into a subagent transcript and compacts nothing here', async ($, on) => {
+  const runs: string[][] = []
+  const written = { ok: true, dry_run: false, message: 'The context now holds interval 1 of 1. Written: 2 records.' }
+  engine(on, `${JSON.stringify(written)}\n`, runs, false)
+  let coreRan = 0
+  on('session.compact', () => {
+    coreRan++
+    return { skip: 'test' }
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const { text } = await $.command.run(typed('--agent a1234 --keep-fork-point'))
+  expect(text).toBe(`Pseudocompacted agent a1234. ${written.message}`)
+  expect(runs[0]?.slice(4)).toEqual(['session-1', '--write', '--json', '--agent', 'a1234', '--keep-fork-point'])
+  expect(coreRan).toBe(0)
+  const lone = await $.command.run(typed('--keep-fork-point'))
+  expect(lone.text).toContain('--keep-fork-point goes with --agent.')
+})

@@ -190,3 +190,143 @@ class LimitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WriteTests(unittest.TestCase):
+    """--write appends a pseudocompaction to a transcript that is not running, in a HOME of its
+    own so that the session lookups and the running-session check see only the fixture."""
+
+    SESSION = "11111111-2222-4333-8444-555555555555"
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.project = Path(self.home.name) / ".claude" / "projects" / "-tmp"
+        self.project.mkdir(parents=True)
+
+    def write_file(self, path, objects):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in objects))
+        return path
+
+    def run_cli(self, *args):
+        completed = subprocess.run([sys.executable, str(SCRIPT), *args, "--write"],
+                                   text=True, capture_output=True,
+                                   env={**__import__("os").environ, "HOME": self.home.name})
+        return completed.returncode, completed.stdout + completed.stderr
+
+    def records(self, path):
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def main_session(self, tail=()):
+        return self.write_file(self.project / ("%s.jsonl" % self.SESSION), [
+            turn("u1", None, "user", "main prompt", sessionId=self.SESSION, origin={"kind": "human"}),
+            turn("a1", "u1", "assistant", "main answer", sessionId=self.SESSION),
+            *tail,
+            {"type": "last-prompt", "lastPrompt": "main prompt", "leafUuid": "a1",
+             "sessionId": self.SESSION},
+        ])
+
+    def test_a_main_session_gets_a_boundary_the_summary_and_a_last_prompt(self):
+        path = self.main_session()
+        code, out = self.run_cli(str(path))
+        self.assertEqual(code, 0, out)
+        boundary, summary, last = self.records(path)[-3:]
+        self.assertEqual((boundary["subtype"], boundary["parentUuid"], boundary["logicalParentUuid"]),
+                         ("compact_boundary", None, "a1"))
+        self.assertEqual(summary["parentUuid"], boundary["uuid"])
+        self.assertTrue(summary["message"]["content"].startswith(extract.MARKER))
+        self.assertEqual((last["type"], last["leafUuid"], last["lastPrompt"]),
+                         ("last-prompt", summary["uuid"], "main prompt"))
+        self.assertIn("truncate -s", out)
+        # A second write carries the first.
+        code, out = self.run_cli(str(path))
+        self.assertEqual(code, 0, out)
+        self.assertIn("interval 2 of 2", out)
+        self.assertIn("interval 1 through the pseudocompaction summaries it carries", out)
+
+    def test_a_running_session_is_refused(self):
+        path = self.main_session()
+        sessions = Path(self.home.name) / ".claude" / "sessions"
+        sessions.mkdir(parents=True)
+        pid = __import__("os").getpid()
+        (sessions / ("%d.json" % pid)).write_text(json.dumps({"pid": pid, "sessionId": self.SESSION}))
+        size = path.stat().st_size
+        code, out = self.run_cli(str(path))
+        self.assertEqual(code, 1)
+        self.assertIn("runs in process %d" % pid, out)
+        self.assertEqual(path.stat().st_size, size)
+
+    def test_truncate_writes_the_notice(self):
+        path = self.main_session()
+        code, out = self.run_cli(str(path), "--truncate")
+        self.assertEqual(code, 0, out)
+        summary = self.records(path)[-2]
+        self.assertIn("--truncate cleared the context", summary["message"]["content"])
+
+    def agent_file(self, name, objects):
+        return self.write_file(self.project / self.SESSION / "subagents" / name, objects)
+
+    def test_a_worker_gets_the_boundary_and_summary_with_its_fields(self):
+        self.main_session()
+        path = self.agent_file("agent-aw1.jsonl", [
+            turn("w1", None, "user", "brief", isSidechain=True, agentId="aw1", sessionId=self.SESSION),
+            turn("w2", "w1", "assistant", "done", isSidechain=True, agentId="aw1", sessionId=self.SESSION),
+        ])
+        code, out = self.run_cli(self.SESSION, "--agent", "aw1")
+        self.assertEqual(code, 0, out)
+        boundary, summary = self.records(path)[-2:]
+        self.assertEqual((boundary["subtype"], boundary["agentId"], boundary["isSidechain"]),
+                         ("compact_boundary", "aw1", True))
+        self.assertEqual((summary["parentUuid"], summary["agentId"]), (boundary["uuid"], "aw1"))
+        self.assertIn("Resume the agent with SendMessage to aw1", out)
+
+    def test_a_fork_is_retargeted_onto_its_parents_tip_without_a_boundary(self):
+        # The parent's newest response waits on a tool call, as when the parent runs this: the
+        # fork's prefix ends before that response, at a2.
+        waiting = [turn("u2", "a1", "user", "second prompt", sessionId=self.SESSION,
+                        origin={"kind": "human"}),
+                   turn("a2", "u2", "assistant", "second answer", sessionId=self.SESSION),
+                   turn("u3", "a2", "user", "third prompt", sessionId=self.SESSION,
+                        origin={"kind": "human"}),
+                   {"uuid": "a3", "parentUuid": "u3", "type": "assistant", "isSidechain": False,
+                    "sessionId": self.SESSION,
+                    "message": {"role": "assistant", "id": "m3", "content": [
+                        {"type": "tool_use", "id": "c9", "name": "Bash", "input": {"command": "x"}}]}}]
+        self.main_session(waiting)
+        path = self.agent_file("agent-fork-af1.jsonl", [
+            {"type": "fork-context-ref", "agentId": "af1", "parentSessionId": self.SESSION,
+             "parentLastUuid": "a1"},
+            turn("f1", None, "user", "<fork-boilerplate>\nx\n</fork-boilerplate>\n\nYour directive: go",
+                 isSidechain=True, agentId="af1", sessionId=self.SESSION),
+            turn("f2", "f1", "assistant", "fork work", isSidechain=True, agentId="af1",
+                 sessionId=self.SESSION),
+        ])
+        code, out = self.run_cli(self.SESSION, "--agent", "af1")
+        self.assertEqual(code, 0, out)
+        ref, summary = self.records(path)[-2:]
+        self.assertEqual((ref["type"], ref["parentLastUuid"]), ("fork-context-ref", "u3"))
+        self.assertEqual((summary["type"], summary["parentUuid"], summary["logicalParentUuid"]),
+                         ("user", None, "f2"))
+        self.assertNotIn("compact_boundary", [r.get("subtype") for r in self.records(path)])
+        self.assertIn("parent's conversation before this message runs to", summary["message"]["content"])
+        # --keep-fork-point leaves the fork-context-ref alone.
+        code, out = self.run_cli(self.SESSION, "--agent", "af1", "--keep-fork-point")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r["parentLastUuid"] for r in self.records(path)
+                          if r.get("type") == "fork-context-ref"], ["a1", "u3"])
+
+    def test_a_worker_in_a_tool_call_is_refused(self):
+        self.main_session()
+        path = self.agent_file("agent-aw2.jsonl", [
+            turn("w1", None, "user", "brief", isSidechain=True, agentId="aw2", sessionId=self.SESSION),
+            {"uuid": "w2", "parentUuid": "w1", "type": "assistant", "isSidechain": True,
+             "agentId": "aw2", "sessionId": self.SESSION,
+             "message": {"role": "assistant", "id": "m1", "content": [
+                 {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "sleep 99"}}]}},
+        ])
+        size = path.stat().st_size
+        code, out = self.run_cli(self.SESSION, "--agent", "aw2")
+        self.assertEqual(code, 1)
+        self.assertIn("may still be running", out)
+        self.assertEqual(path.stat().st_size, size)
