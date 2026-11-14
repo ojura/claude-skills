@@ -1,16 +1,12 @@
 ---
 name: reingest-transcript
-description: Render the main conversation or one worker's own records from a Claude Code JSONL transcript, by compaction interval and topic, and read back what the context lacks; pseudocompact a running session with /pseudocompact, or a stopped session or subagent with the pseudocompact.py CLI. Use it after a compaction, to read back what the context lacks; to shrink a stale or full subagent before resuming it with SendMessage, which for a stale fork is the light resume; to give a fresh agent its stale predecessor's own records; or to understand what /pseudocompact did.
+description: Read back what the context lacks from a session's or a subagent's transcript, by compaction interval and topic
+when_to_use: Use it after a compaction, when you need exact earlier content such as strings, code, decisions or the order of actions. Use it for the light resume of an agent whose prompt cache has expired, in which a fresh agent reads the transcript of the agent it replaces, or pseudocompact.py shrinks the stopped agent's transcript before SendMessage resumes it. The same script shrinks a stopped subagent whose context is full. Load the skill before running pseudocompact.py and to find out what /pseudocompact did.
 ---
 
 # Reingest transcript
 
-`extract.py` renders the conversation in a transcript, cut into compaction intervals, and reports what each interval is and where it is in the output. The `pseudocompact` plugin in this folder adds `/pseudocompact`, which replaces the live context with such a rendering through Claude Code's own compaction, and its `pseudocompact.py` writes the same pseudocompaction into the transcript of a session or subagent that is not running.
-
-## When to use
-- After a compaction, when you need exact earlier content such as strings, code, decisions, or the order of actions.
-- To shrink a stale or full subagent, or light-resume a stale fork, before resuming it with SendMessage under the same agent id (see Pseudocompacting a subagent).
-- To give a fresh agent the records of a stale predecessor, rendered with `--scope sidechain`.
+`extract.py` renders the conversation in a transcript, cut into compaction intervals, and reports what each interval is and where it is in the output. The `pseudocompact` plugin in this folder adds `/pseudocompact`, which replaces the live context with such a rendering through Claude Code's own compaction, or with `--no-cut` adds the rendering to the context. Its `pseudocompact.py` does the same to the transcript of a session or subagent that is not running.
 
 ## Rendering a transcript
 The compaction note "read the full transcript at: `<path>.jsonl`" names the main session's transcript. A worker's transcript is `<session-id>/subagents/agent-<id>.jsonl` beside it, or `<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` for a workflow's agent.
