@@ -1,14 +1,15 @@
 // /pseudocompact replaces the context with what pseudocompact.py renders from the transcript, or
 // with a short notice when given --truncate. It does this through the engine's own compaction, so
 // the session keeps running and the transcript keeps the whole history before the
-// compact_boundary that the engine writes. With --agent, pseudocompact.py writes into a
-// subagent's transcript instead, and this session is not compacted.
+// compact_boundary that the engine writes. With --no-cut the rendering is added to the context
+// as a message the model reads, and nothing is compacted. With --agent, pseudocompact.py writes
+// into a subagent's transcript instead, and this session is not compacted.
 //
 // A plugin's hooks never answer an event its own code raised, so the compaction this plugin
 // starts is answered by its companion plugin, pseudocompact-compaction (the folder beside this
 // one in the reingest-transcript skill), which takes the summary from the compaction's
 // instructions.
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, PromptAutocompleteInput, PromptAutocompleteSuggestion, Register } from 'claude-code'
 
 // The first characters of every summary pseudocompact.py writes (MARKER in extract.py).
 const MARKER = '[pseudocompact] '
@@ -19,13 +20,20 @@ const RENDER_TIMEOUT_MS = 600_000
 // pseudocompact.py's answer to the command; its `kind` says what this module does with it.
 // pseudocompact.py parses the user's words and defines the options and their help; this module
 // passes the words on unchanged.
-type Report = { ok: boolean; kind: 'help' | 'refused' | 'dry-run' | 'agent' | 'compact'; message: string; done?: string }
+type Report = {
+  ok: boolean
+  kind: 'help' | 'refused' | 'nothing' | 'dry-run' | 'agent' | 'compact' | 'reingest'
+  message: string
+  done?: string
+}
 
-// The room: the most tokens the rendering may take. It is the auto-compaction threshold (the
-// context window when auto-compaction is off) less what stays when the messages go: the system
-// prompt, tools, memory files and the rest. Undefined when the session's usage does not include
-// a breakdown.
-async function room($: EngineInterface): Promise<number | undefined> {
+// The context's sizes in tokens, which pseudocompact.py measures the rendering against. `limit`
+// is the auto-compaction threshold (the context window when auto-compaction is off); `room` is
+// the limit less what stays when the messages go (the system prompt, tools, memory files and the
+// rest), what a rendering that replaces the messages may take; `free` is the limit less what the
+// context holds now, what a rendering added by --no-cut may take. Undefined when the session's
+// usage does not include a breakdown.
+async function sizes($: EngineInterface): Promise<{ limit: number; room: number; free: number } | undefined> {
   const { context } = await $.session.usage({ breakdown: 'summary' })
   const breakdown = context.breakdown
   if (breakdown === undefined) return undefined
@@ -36,7 +44,104 @@ async function room($: EngineInterface): Promise<number | undefined> {
   const stays = breakdown.categories
     .filter(row => row.kind === 'used' && row.name !== 'Messages')
     .reduce((sum, row) => sum + row.tokens, 0)
-  return Math.max(0, limit - stays)
+  return { limit, room: Math.max(0, limit - stays), free: Math.max(0, limit - breakdown.totalTokens) }
+}
+
+// The option table that pseudocompact.py owns (COMMAND_OPTIONS), as `pseudocompact.py
+// --options-json` prints it: each option's flag, value, help text and how its value completes.
+type OptionRow = {
+  flag: string
+  value: string | null
+  what: string
+  complete: { kind: 'words' | 'list' | 'agents'; words: string[] } | null
+}
+type OptionTable = { options: OptionRow[]; help: string[] }
+
+// The table, read when the session starts and again when this module reloads; the completion
+// does not wait on a process.
+let table: OptionTable | undefined
+
+async function readTable($: EngineInterface): Promise<OptionTable | undefined> {
+  try {
+    const run = await $.process.run(['python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, '--options-json'], { timeoutMs: 30_000 })
+    return run.exitCode === 0 ? (JSON.parse(run.stdout) as OptionTable) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// The session's stopped agents, the ones --agent can write into, as `pseudocompact.py
+// --agents-json` lists them from the session's subagents folder. $.agent.list() does not serve
+// here: Claude Code drops a subagent from it some time after the subagent finishes.
+type AgentRow = { id: string; name: string | null; description: string }
+// How long a read of the list serves the completion, so that typing an --agent value runs
+// pseudocompact.py once and not at every key.
+const AGENTS_FOR_MS = 5000
+let agents: { at: number; rows: AgentRow[] } | undefined
+
+async function stoppedAgents($: EngineInterface): Promise<AgentRow[]> {
+  const now = await $.clock.now()
+  if (agents !== undefined && now - agents.at < AGENTS_FOR_MS) return agents.rows
+  try {
+    const run = await $.process.run(
+      ['python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, '--agents-json', await $.session.id()],
+      { timeoutMs: 30_000 },
+    )
+    const rows = run.exitCode === 0 ? (JSON.parse(run.stdout) as AgentRow[]) : []
+    agents = { at: now, rows }
+    return rows
+  } catch {
+    return []
+  }
+}
+
+// The values that complete `typed`, the part of the word already typed, for an option.
+async function values($: EngineInterface, option: OptionRow, typed: string): Promise<PromptAutocompleteSuggestion[]> {
+  const complete = option.complete
+  if (complete === null) return []
+  if (complete.kind === 'agents') {
+    return (await stoppedAgents($))
+      .filter(agent => agent.id.startsWith(typed) || (agent.name ?? '').startsWith(typed))
+      .map(agent => ({
+        text: agent.id,
+        label: agent.name === null ? agent.id : `${agent.id} (${agent.name})`,
+        description: agent.description,
+      }))
+  }
+  if (complete.kind === 'words') return complete.words.filter(word => word.startsWith(typed)).map(word => ({ text: word }))
+  // A comma-separated list completes its last item, after the items already typed.
+  const cut = typed.lastIndexOf(',') + 1
+  const done = typed.slice(0, cut)
+  const have = new Set(done.split(',').filter(word => word !== ''))
+  return complete.words
+    .filter(word => word.startsWith(typed.slice(cut)) && !have.has(word))
+    .map(word => ({ text: done + word, label: word }))
+}
+
+// The rows the typeahead offers for the word at the cursor of a /pseudocompact draft: the
+// options not yet given, and the values of the option before the word or before its `=`.
+async function completions($: EngineInterface, e: PromptAutocompleteInput): Promise<PromptAutocompleteSuggestion[]> {
+  const head = /^\s*\/pseudocompact\s+/.exec(e.text)
+  if (head === null || table === undefined || e.start < head[0].length) return []
+  const before = e.text.slice(head[0].length, e.start).split(/\s+/).filter(word => word !== '')
+  const byFlag = new Map(table.options.map(option => [option.flag, option]))
+  const eq = e.token.startsWith('--') ? e.token.indexOf('=') : -1
+  if (eq > 0) {
+    const option = byFlag.get(e.token.slice(0, eq))
+    if (option === undefined) return []
+    const prefix = e.token.slice(0, eq + 1)
+    return (await values($, option, e.token.slice(eq + 1))).map(row => ({ ...row, text: prefix + row.text }))
+  }
+  const previous = byFlag.get(before.at(-1) ?? '')
+  if (previous !== undefined && previous.value !== null && !e.token.startsWith('-')) return values($, previous, e.token)
+  if (!e.token.startsWith('-')) return []
+  const given = new Set(before.map(word => word.split('=')[0]))
+  const rows: PromptAutocompleteSuggestion[] = table.options
+    .filter(option => option.flag.startsWith(e.token) && !given.has(option.flag))
+    .map(option => ({ text: option.flag, label: option.value === null ? option.flag : `${option.flag} ${option.value}`, description: option.what }))
+  const help = table.help.find(word => word.startsWith('--'))
+  if (help !== undefined && help.startsWith(e.token)) rows.push({ text: help, description: 'what /pseudocompact does, and its options' })
+  return rows
 }
 
 // The noun the companion plugin adds to `$` (its type is declared in
@@ -81,18 +186,28 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pseudocompact',
-      description: 'Replace the context with a rendering of this conversation; --help lists the options',
-      argumentHint: '[--dry-run] [--truncate] [--agent ID] [--help]',
+      description: 'Replace the context with a rendering of this conversation, or add one with --no-cut; --help lists the options',
+      argumentHint: '[--dry-run] [--no-cut] [--truncate] [--agent ID] [--help]',
     })
+    table = await readTable($)
     return next(e)
   })
 
+  on('prompt.autocomplete', { text: /^\s*\/pseudocompact\s/ }, async ($, e, next) => {
+    const own = await completions($, e)
+    if (own.length === 0) return next(e)
+    const beneath = await next(e)
+    return { suggestions: [...beneath.suggestions, ...own] }
+  })
+
   on('command.run', { command: 'pseudocompact' }, async ($, e) => {
-    const budget = await room($)
+    const measured = await sizes($)
     const argv = [
       'python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, await $.session.id(),
       `--command=${e.args}`, `--answerer=${(await answererLoaded($)) ? 'yes' : 'no'}`,
-      ...(budget === undefined ? [] : ['--budget', String(budget)]),
+      ...(measured === undefined
+        ? []
+        : ['--budget', String(measured.room), '--free', String(measured.free), '--limit', String(measured.limit)]),
     ]
     $.ui.status('pseudocompact: rendering the transcript')
     let run
@@ -112,10 +227,15 @@ export const register: Register = on => {
         text: `Not pseudocompacted: pseudocompact.py exited with code ${run.exitCode} and did not print a report.\n${run.stderr.trim()}`,
       }
     }
-    if (report.kind !== 'compact' || !report.ok) return { text: report.message }
+    if ((report.kind !== 'compact' && report.kind !== 'reingest') || !report.ok) return { text: report.message }
     if (run.isStdoutTruncated) {
-      return { text: 'Not pseudocompacted: the rendering is longer than the 4 MiB of output that Claude Code returns from a process run.' }
+      return {
+        text: `${report.kind === 'reingest' ? 'Not reingested' : 'Not pseudocompacted'}: the rendering is longer than the 4 MiB of output that Claude Code returns from a process run.`,
+      }
     }
+    // --no-cut: the rendering goes into the context as a message the model reads after the
+    // command's output, and the user does not see it.
+    if (report.kind === 'reingest') return { text: report.message, context: [run.stdout.slice(cut + 1).trimEnd()] }
     // The engine compacts between turns only, and the command holds the turn until it answers,
     // so a timer starts the compaction after the command has answered.
     const summary = run.stdout.slice(cut + 1).trimEnd()

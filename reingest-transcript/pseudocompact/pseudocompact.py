@@ -98,28 +98,37 @@ LEGEND = ("Each line after this one is one JSON record, and r says what it is: u
           "a turn was running.")
 
 
+# The words --meta takes: what to do with the text the harness adds.
+META_MODES = ("stub", "drop", "keep")
 # The options of the /pseudocompact command, in the order its help lists them: (flag, value,
-# what it does). The command's parser and its help are both built from this table.
+# what it does, how its value completes). The command's parser, its help and the plugin's
+# completion are built from this table. A value completes as one of a set of words
+# (("words", words)), as a comma-separated list of them (("list", words)), as the id of one of
+# the session's agents (("agents", ())), or not at all (None).
 COMMAND_OPTIONS = (
-    ("--dry-run", None, "show what the context would hold, and change nothing"),
-    ("--truncate", None, "replace the context with a short notice instead of a rendering"),
+    ("--dry-run", None, "show what the context would hold, and change nothing", None),
+    ("--no-cut", None, "add the rendering to the context instead of replacing the context with "
+                       "it; by default the rendering holds the intervals the context lacks, as "
+                       "many as fit in half of the context's free space", None),
+    ("--truncate", None, "replace the context with a short notice instead of a rendering", None),
     ("--agent", "ID", "pseudocompact ID, a subagent of this session that has stopped, instead of "
-                      "this conversation; the next SendMessage to it resumes it"),
+                      "this conversation; the next SendMessage to it resumes it", ("agents", ())),
     ("--keep-fork-point", None, "with --agent, for a fork: leave the end of its inherited "
                                 "conversation where it is, instead of moving it to the parent's "
-                                "newest message"),
+                                "newest message", None),
     ("--topics", "LIST", "what to render, comma-separated: user, assistant, thinking, tool-calls, "
                          "tool-call-descr, tool-results, or all (default: user,assistant,"
-                         "tool-call-descr)"),
+                         "tool-call-descr)", ("list", extract.TOPICS + ("all",))),
     ("--intervals", "LIST", "which intervals to render: live (the one since the last "
                             "compaction), missing (every interval that the rendering does not "
                             "already include through an earlier /pseudocompact summary), all, or "
-                            "numbers and ranges such as 2-4 (default: missing,live)"),
-    ("--last", "N", "keep only the newest N intervals"),
+                            "numbers and ranges such as 2-4 (default: missing,live; with "
+                            "--no-cut, missing)", ("list", extract.INTERVAL_WORDS)),
+    ("--last", "N", "keep only the newest N intervals", None),
     ("--cap", "N", "with --topics tool-calls or tool-results: cut each string in a tool input, "
-                   "and each result, to N characters; 0 keeps them whole (default: 300)"),
+                   "and each result, to N characters; 0 keeps them whole (default: 300)", None),
     ("--meta", "MODE", "text the harness adds, such as a skill's contents: stub (shortened to "
-                       "its first line, the default), drop, or keep"),
+                       "its first line, the default), drop, or keep", ("words", META_MODES)),
 )
 HELP_WORDS = ("--help", "-h", "help")
 HELP_POINTER = "/pseudocompact --help lists the options."
@@ -143,9 +152,9 @@ def command_help():
     for paragraph in intro:
         lines += textwrap.wrap(paragraph, HELP_WIDTH, break_on_hyphens=False) + [""]
     lines.append("Options:")
-    names = {flag: flag + (" " + value if value else "") for flag, value, _ in COMMAND_OPTIONS}
+    names = {flag: flag + (" " + value if value else "") for flag, value, _, _ in COMMAND_OPTIONS}
     width = max(len(n) for n in names.values()) + 3
-    for flag, _, what in COMMAND_OPTIONS:
+    for flag, _, what, _ in COMMAND_OPTIONS:
         wrapped = textwrap.wrap(what, HELP_WIDTH - width - 2, break_on_hyphens=False)
         lines.append("  " + names[flag].ljust(width) + wrapped[0])
         lines += [" " * (width + 2) + rest for rest in wrapped[1:]]
@@ -230,6 +239,28 @@ def agent_transcript(session_arg, agent_id):
     raise ValueError("agent %s has several transcripts: %s" % (agent_id, ", ".join(found)))
 
 
+def stopped_agents(session_arg):
+    """The session's agents that have stopped, newest first, for the plugin's --agent
+    completion: each one's id (what --agent takes), its name and its description, from its
+    metadata. An agent has stopped when its metadata says it finished, or when its transcript
+    has not changed for TOOL_CALL_LIMIT_S seconds, the longest a tool call runs."""
+    base = extract.resolve_transcript(session_arg)[:-len(".jsonl")]
+    now, rows = time.time(), []
+    for path in glob.glob(os.path.join(glob.escape(base), "subagents", "**", "agent-*.jsonl"),
+                          recursive=True):
+        try:
+            with open(path[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            meta = {}
+        mtime = os.path.getmtime(path)
+        if meta.get("finished") is True or now - mtime >= TOOL_CALL_LIMIT_S:
+            rows.append({"id": os.path.basename(path)[len("agent-"):-len(".jsonl")],
+                         "name": meta.get("name"), "description": meta.get("description") or "",
+                         "mtime": mtime})
+    return sorted(rows, key=lambda row: -row["mtime"])
+
+
 def running_sessions(session_id):
     """The pids of running Claude Code processes whose session is `session_id`, from their
     ~/.claude/sessions/<pid>.json records."""
@@ -296,6 +327,17 @@ def room_of(objs, belongs):
     return max(seen) if seen and max(seen) > 0 else None
 
 
+def context_now(objs, belongs):
+    """The tokens the context held at the end of the transcript's newest response: that request's
+    input and the response itself; 0 when no response reports its usage."""
+    for o in reversed(objs):
+        usage = (o.get("message") or {}).get("usage") if o.get("type") == "assistant" else None
+        if belongs(o) and isinstance(usage, dict):
+            return sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens",
+                                                   "cache_creation_input_tokens", "output_tokens"))
+    return 0
+
+
 # ---- the summary -----------------------------------------------------------------------------
 
 def truncate_summary(source, line_tail=""):
@@ -307,20 +349,42 @@ def truncate_summary(source, line_tail=""):
 
 # What a report's first line says the summary goes into, as (after a write, in a dry run).
 CONTEXT_HOLDS = ("the context now holds", "the context would hold")
+# The same for a rendering that --no-cut adds to the context.
+ADDED_HOLDS = ("the context now also holds", "the context would also hold")
 
 
 def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped, belongs,
-         budget, line_tail="", room_note="", holds=CONTEXT_HOLDS):
+         budget, line_tail="", room_note="", holds=CONTEXT_HOLDS, added=False):
     """What the summary contains and its text, as (report, summary or None). `line_tail` ends
     the summary's first line (a fork's note on where its inherited conversation now ends);
     `room_note` follows the room's size in the report and says where the size came from, when it
-    is not the room that /pseudocompact computed. `holds` starts the report's first line."""
+    is not the room that /pseudocompact computed. `holds` starts the report's first line.
+
+    With `added` (--no-cut) the rendering is added to a context that keeps what it holds, so
+    `budget` is the context's free space, the live interval counts as in the context, and so do
+    the intervals that the live interval's summary contains. The report then has `nothing` when
+    the context lacks no interval."""
     intervals = extract.split_intervals(path, by_uuid)
     if not intervals:
         return {"ok": False, "message": "%s does not contain a user or assistant message to "
                                         "render." % source}, None
     n = len(intervals)
-    rendered, contained_in = extract.select_intervals(intervals, words, ranges, False)
+    rendered, contained_in = extract.select_intervals(intervals, words, ranges, added)
+    # The intervals that the live interval's summary contains are in the context through it, so
+    # an added rendering neither renders nor copies them, unless it renders the live interval.
+    in_context = {}
+    if added and n not in rendered:
+        in_context = {k: v for k, v in contained_in.items() if v == n}
+        contained_in = {k: v for k, v in contained_in.items() if v != n}
+    # The intervals that earlier --no-cut renderings in the live interval contain are in the
+    # context too; select_intervals() covered them.
+    added_before = (extract.added_intervals(intervals[-1], {iv["start"]: iv["k"] for iv in intervals})
+                    - rendered if added else set())
+    if added and not rendered and not contained_in:
+        # holds[0] reads "<whose context> now also holds"; its subject names the context.
+        return {"ok": True, "nothing": True, "message": (
+            "%s already holds every interval of this conversation (%d)."
+            % (holds[0].split(" now ")[0], n))}, None
     renderer = extract.Renderer(path, breaks, by_uuid, topics, a.cap, a.meta)
     live = {n} & rendered
     selected_all = (set(rendered), dict(contained_in))
@@ -342,15 +406,23 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
             how = ", " + copied
         else:
             how = ", rendered from the transcript"
+        everything = set(selected) | set(contained)
+        if added:
+            return ("%sAt %s /pseudocompact --no-cut added %s of %d to the context%s. Topics: %s. "
+                    "Transcript: %s.%s"
+                    % (extract.MARKER, now_local(), counted("interval", everything), n, how,
+                       ", ".join(topics), tilde(source), line_tail))
         return ("%sAt %s the context was replaced with %s of %d%s. Topics: %s. Transcript: %s.%s"
-                % (extract.MARKER, now_local(), counted("interval", set(selected) | set(contained)),
+                % (extract.MARKER, now_local(), counted("interval", everything),
                    n, how, ", ".join(topics), tilde(source), line_tail))
 
     def summary_of(selected, contained, kept):
         records, _ = renderer.assemble(intervals, selected, kept)
         starts = [iv["start"] for iv in intervals if iv["k"] in selected or iv["k"] in contained]
-        head = {"r": "head", "pseudocompact": "reingest", "src": source, "topics": list(topics),
-                "holds": starts, "at": stamp(), "legend": LEGEND}
+        # An added rendering does not start an interval, so its head says "added", which
+        # extract.py does not read as a pseudocompaction that contains intervals.
+        head = {"r": "head", "pseudocompact": "added" if added else "reingest", "src": source,
+                "topics": list(topics), "holds": starts, "at": stamp(), "legend": LEGEND}
         return (first_line(selected, contained) + "\n" + jline(head) + "\n"
                 + "".join(extract.jsonl(r) for r in records))
 
@@ -362,15 +434,24 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
     elif budget is not None and a.intervals is None:
         share = int(budget * DEFAULT_SHARE)
         rendered, contained_in, kept = limit(cap_tokens=share)
-        why = ("to keep half of the room free for the conversation; --last or --intervals can "
-               "include them")
+        why = ("%s; --last or --intervals can include them"
+               % ("to keep half of the free space for the conversation" if added
+                  else "to keep half of the room free for the conversation"))
     limited = before - kept if kept is not None else set()
+    if added and before and kept is not None and not kept:
+        newest = max(before)
+        size = renderer.size(intervals[newest - 1]) // extract.BYTES_PER_TOKEN
+        return {"ok": False, "message": (
+            "interval %d, the newest one the context lacks, comes to %s tokens, more than half "
+            "of the context's free space (%s tokens). --intervals %d adds it when it fits in the "
+            "free space." % (newest, extract.ktok(size * extract.BYTES_PER_TOKEN),
+                             extract.ktok(budget * extract.BYTES_PER_TOKEN), newest))}, None
 
     summary = summary_of(rendered, contained_in, kept).rstrip("\n")
     nbytes = len(summary.encode("utf-8"))
     tokens = nbytes // extract.BYTES_PER_TOKEN
-    table = extract.interval_table(intervals, renderer, rendered, contained_in, False,
-                                   limited=limited)
+    table = extract.interval_table(intervals, renderer, rendered, {**contained_in, **in_context},
+                                   added, limited=limited)
     notes = ["note: skipped line %d of the transcript, which is not valid JSON" % k
              for k in skipped]
     # The gaps say what the rendering lacks. The repairs stay out of the answer: the rendering
@@ -381,12 +462,15 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
               "intervals": [
                   {"k": iv["k"], "opened": iv["opened"], "from": iv["from"], "to": iv["to"],
                    "tokens": renderer.size(iv) // extract.BYTES_PER_TOKEN,
-                   "status": extract.status_of(iv["k"], n, rendered, contained_in, False, limited)}
+                   "status": extract.status_of(iv["k"], n, rendered,
+                                               {**contained_in, **in_context}, added, limited,
+                                               added_before)}
                   for iv in intervals]}
 
     # What the report says. run_command() puts "Pseudocompacted:", "Dry run, nothing changed:"
     # or "Not pseudocompacted:" in front of its first line, and write() puts "Pseudocompacted:",
     # "Dry run, nothing written:" or "Not written:".
+    room_label = "free space" if added else "room"
     room_value = (None if budget is None else
                   "%s tokens%s" % (extract.ktok(budget * extract.BYTES_PER_TOKEN), room_note))
     if budget is not None and tokens > budget:
@@ -400,10 +484,11 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
                 break
         named = "--intervals %s " % a.intervals if a.intervals else ""
         report["message"] = "\n".join(
-            ["%s of %d come to %s tokens, more than the context has room for."
-             % (counted("interval", rendered | set(contained_in)), n, extract.ktok(nbytes))]
+            ["%s of %d come to %s tokens, more than the context has %s for."
+             % (counted("interval", rendered | set(contained_in)), n, extract.ktok(nbytes),
+                "free space" if added else "room")]
             + field_lines([
-                ("room", room_value),
+                (room_label, room_value),
                 ("fits", "%s--last %d, at %s tokens" % (named, fit[0], extract.ktok(fit[1])) if fit
                  else "not even the newest interval alone; narrower --topics, or a smaller --cap "
                       "with tool-calls or tool-results, make the rendering smaller"),
@@ -411,7 +496,8 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
         return report, None
 
     others = [k for k in range(1, n + 1)
-              if k not in rendered and k not in contained_in and k not in limited]
+              if k not in rendered and k not in contained_in and k not in limited
+              and k not in in_context and k not in added_before and not (added and k == n)]
     left_out = []
     if limited:
         left_out.append("%s, %s" % (counted("interval", limited), why))
@@ -428,7 +514,7 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
             "summary of the pseudocompaction" if len(openers) == 1
             else "summaries of the pseudocompactions", counted("interval", openers))
          if contained_in else None),
-        ("room", room_value),
+        (room_label, room_value),
         ("left out", "; ".join(left_out)),
         ("transcript", tilde(source)),
     ])
@@ -480,7 +566,7 @@ def write(a, topics, words, ranges, target):
 
     # A fork resumes on its parent's conversation; by default up to the parent's newest message.
     retarget, line_tail = None, ""
-    if ref is not None and not a.keep_fork_point:
+    if ref is not None and not a.keep_fork_point and not a.no_cut:
         parent_file = extract.resolve_transcript(ref.get("parentSessionId") or "")
         pobjs, _ = extract.load(parent_file)
         ppath, _ = extract.active_path(pobjs)
@@ -498,19 +584,35 @@ def write(a, topics, words, ranges, target):
                         "; before this pseudocompaction it ended at %s"
                         % extract.localtime(point.get("timestamp") or "") if point else ""))
 
-    budget = a.budget if a.budget is not None else room_of(objs, belongs)
-    room_note = "" if a.budget is not None else ", the largest context recorded in the transcript"
     who = "agent %s" % agent if sidechain else "the session"
-    holds = ("%s resumes with" % who, "%s would resume with" % who)
+    if a.no_cut:
+        # The free space: the context's limit less what the context held at the newest response.
+        # /pseudocompact passes the limit of its own session, whose model the agent shares unless
+        # it was started on another one; without it, the largest context the transcript records.
+        limit = a.limit if a.limit is not None else room_of(objs, belongs)
+        now = context_now(objs, belongs)
+        budget = a.budget if a.budget is not None else (None if limit is None else max(0, limit - now))
+        room_note = "" if a.budget is not None else (
+            ", %s less the %s tokens the context held at its newest response"
+            % ("the session's limit" if a.limit is not None else "the largest context recorded in "
+               "the transcript", extract.ktok(now * extract.BYTES_PER_TOKEN)))
+        holds = ("%s's context now also holds" % who, "%s's context would also hold" % who)
+    else:
+        budget = a.budget if a.budget is not None else room_of(objs, belongs)
+        room_note = "" if a.budget is not None else ", the largest context recorded in the transcript"
+        holds = ("%s resumes with" % who, "%s would resume with" % who)
     if a.truncate:
         report, summary = ({"ok": True, "dry_run": a.dry_run,
                             "message": "%s only a notice." % holds[1 if a.dry_run else 0]},
                            truncate_summary(target, line_tail))
     else:
         report, summary = plan(a, topics, words, ranges, target, path, breaks, by_uuid, objs,
-                               skipped, belongs, budget, line_tail, room_note, holds)
+                               skipped, belongs, budget, line_tail, room_note, holds,
+                               added=a.no_cut)
     if not report["ok"]:
         return {**report, "message": "Not written: " + report["message"]}
+    if report.get("nothing"):
+        return {**report, "message": "Nothing written: " + report["message"]}
     if a.dry_run:
         return {**report, "message": "Dry run, nothing written: " + report["message"]}
 
@@ -519,7 +621,13 @@ def write(a, topics, words, ranges, target):
         fields.update(isSidechain=True, agentId=agent)
     summary_uuid = str(uuidlib.uuid4())
     records = []
-    if ref is not None:
+    if a.no_cut:
+        # The rendering follows the newest record, so the agent resumes with its whole context
+        # and the rendering after it. isMeta keeps it from showing as a message the user typed.
+        records.append({"parentUuid": leaf.get("uuid"), **fields, "type": "user", "isMeta": True,
+                        "message": {"role": "user", "content": summary},
+                        "uuid": summary_uuid, "timestamp": stamp(1)})
+    elif ref is not None:
         if retarget is not None:
             records.append(retarget)
         records.append({"parentUuid": None, "logicalParentUuid": leaf.get("uuid"), **fields,
@@ -548,13 +656,15 @@ def write(a, topics, words, ranges, target):
     with open(target, "a", encoding="utf-8") as fh:
         fh.write(("" if ends_line else "\n") + "".join(jline(r) + "\n" for r in records))
 
-    problem = check_written(target, sidechain, summary_uuid)
+    problem = check_written(target, sidechain, summary_uuid, a.no_cut)
     if problem is not None:
         os.truncate(target, old_size)
         return {"ok": False, "message": "Not written: %s. The appended records were removed; the "
                                         "file is back to its %d bytes." % (problem, old_size)}
     if not sidechain:
         resume = "claude --resume %s" % session_id
+    elif a.no_cut:
+        resume = "SendMessage to %s; it resumes with its context and the rendering after it" % agent
     elif retarget is not None:
         resume = ("SendMessage to %s; it resumes with its parent's conversation up to %s"
                   % (agent, extract.localtime(by_uuid_get(retarget, pobjs).get("timestamp") or "")))
@@ -564,7 +674,7 @@ def write(a, topics, words, ranges, target):
             else "it starts from the summary")
     first, rest = (report["message"].split("\n", 1) + [""])[:2]
     report["message"] = "\n".join(
-        ["Pseudocompacted: " + first] + ([rest] if rest else [])
+        [("Reingested: " if a.no_cut else "Pseudocompacted: ") + first] + ([rest] if rest else [])
         + field_lines([("written", "%d records at the end of %s" % (len(records), tilde(target))),
                        ("undo", "truncate -s %d %s" % (old_size, tilde(target))),
                        ("resume", resume)]))
@@ -575,9 +685,10 @@ def by_uuid_get(ref, objs):
     return next((o for o in objs if o.get("uuid") == ref["parentLastUuid"]), {})
 
 
-def check_written(target, sidechain, summary_uuid):
+def check_written(target, sidechain, summary_uuid, added=False):
     """What is wrong with the written file, or None: a resume must start from the summary, and
-    extract.py must read the summary as a pseudocompaction."""
+    extract.py must read the summary as a pseudocompaction. An added rendering (`added`) is not
+    a pseudocompaction: the walk must end at it, inside the interval it follows."""
     objs, _ = extract.load(target)
     if sidechain:
         # Where Claude Code's resume starts: the agent's newest record that is not the parent of
@@ -593,17 +704,31 @@ def check_written(target, sidechain, summary_uuid):
         path = extract.active_path(objs)[0]
     if leaf is None or leaf.get("uuid") != summary_uuid:
         return "a resume would start from %s, not from the summary" % (leaf or {}).get("uuid")
+    if added:
+        if not path or path[-1].get("uuid") != summary_uuid:
+            return "the walk of the transcript does not end at the added rendering"
+        return None
     intervals = extract.split_intervals(path, {o["uuid"]: o for o in objs if "uuid" in o})
     if not intervals or intervals[-1]["pseudocompact"] is None:
         return "extract.py does not read the summary as a pseudocompaction"
     return None
 
 
+def options_table():
+    """The option table as the plugin's completion reads it: each option's flag, value, what it
+    does and how its value completes, and the words that ask for the help."""
+    return {"options": [{"flag": flag, "value": value, "what": what,
+                         "complete": None if completion is None else
+                         {"kind": completion[0], "words": list(completion[1])}}
+                        for flag, value, what, completion in COMMAND_OPTIONS],
+            "help": list(HELP_WORDS)}
+
+
 def command_options(words):
     """The /pseudocompact words as the options plan() and write() take, or a Refusal saying what
     is wrong with them."""
     cp = Parser(prog="/pseudocompact", add_help=False, allow_abbrev=False)
-    for flag, value, _ in COMMAND_OPTIONS:
+    for flag, value, _, _ in COMMAND_OPTIONS:
         if value is None:
             cp.add_argument(flag, action="store_true")
         else:
@@ -619,8 +744,15 @@ def command_options(words):
                       "--last, --cap or --meta")
     if c.keep_fork_point and c.agent is None:
         raise Refusal("--keep-fork-point goes with --agent")
-    if c.meta is not None and c.meta not in ("stub", "drop", "keep"):
-        raise Refusal("--meta takes stub, drop or keep, not %s" % c.meta)
+    if c.no_cut and c.truncate:
+        raise Refusal("--no-cut adds a rendering to the context, and --truncate replaces the "
+                      "context with a notice, so they do not go together")
+    if c.no_cut and c.keep_fork_point:
+        raise Refusal("--keep-fork-point goes with a cut: --no-cut leaves a fork's inherited "
+                      "conversation where it is")
+    if c.meta is not None and c.meta not in META_MODES:
+        raise Refusal("--meta takes %s or %s, not %s" % (", ".join(META_MODES[:-1]),
+                                                         META_MODES[-1], c.meta))
     for flag in ("last", "cap"):
         value = getattr(c, flag)
         if value is not None:
@@ -647,23 +779,31 @@ def refusal(error):
     return "%s%s. %s" % (text[:1].upper(), text[1:], HELP_POINTER)
 
 
-def run_command(session, words, budget, answerer):
-    """The /pseudocompact command's answer, as (report, summary or None). The report's `kind`
-    says what the plugin does with it. It shows "help", "refused", "dry-run" and "agent" (the
-    report of a write into a subagent's transcript) as they are. "compact" comes with the
-    summary, which the plugin passes as the compaction's instructions, and with `message` to show
-    at once and `done` to show in the notice after the compaction."""
+def run_command(session, words, budget, answerer, free=None, limit=None):
+    """The /pseudocompact command's answer, as (report, summary or None). `budget` is the room
+    the context has for messages after a cut, `free` its free space now and `limit` the tokens
+    at which it compacts; the plugin measures all three in its session.
+
+    The report's `kind` says what the plugin does with it. It shows "help", "refused", "nothing",
+    "dry-run" and "agent" (the report of a write into a subagent's transcript) as they are.
+    "compact" comes with the summary, which the plugin passes as the compaction's instructions,
+    and with `message` to show at once and `done` to show in the notice after the compaction.
+    "reingest" (--no-cut) comes with the rendering, which the plugin adds to the context as a
+    message the model reads, and with `message` to show."""
     if any(w in HELP_WORDS for w in words):
         return {"ok": True, "kind": "help", "message": command_help()}, None
     try:
         c = command_options(words)
         a = argparse.Namespace(
             agent=c.agent, keep_fork_point=c.keep_fork_point, truncate=c.truncate,
-            dry_run=c.dry_run, intervals=c.intervals, last=c.last,
+            no_cut=c.no_cut, dry_run=c.dry_run, intervals=c.intervals, last=c.last,
             cap=300 if c.cap is None else c.cap, meta=c.meta or "stub", budget=budget,
-            write=c.agent is not None, json=True)
+            limit=limit, write=c.agent is not None, json=True)
         topics = extract.parse_topics(c.topics or ",".join(extract.DEFAULT_TOPICS))
-        words_, ranges = extract.parse_intervals(c.intervals or "missing,live")
+        # A cut takes the live interval out of the context, so by default it is rendered too;
+        # with --no-cut the context keeps it.
+        words_, ranges = extract.parse_intervals(
+            c.intervals or ("missing" if c.no_cut else "missing,live"))
         if a.last is not None and a.last < 1:
             raise ValueError("--last takes a number of intervals from 1 up")
     except (Refusal, ValueError) as error:
@@ -676,6 +816,8 @@ def run_command(session, words, budget, answerer):
         except ValueError as error:
             report = {"ok": False, "message": "Not written: %s." % str(error).rstrip(".")}
         return {**report, "kind": "dry-run" if a.dry_run and report["ok"] else "agent"}, None
+    if a.no_cut:
+        return reingest(a, topics, words_, ranges, extract.resolve_transcript(session), free)
     if not a.dry_run and not answerer:
         return {"ok": False, "kind": "refused", "message": (
             "Not pseudocompacted: the pseudocompact-compaction plugin, which hands the rendering "
@@ -709,7 +851,39 @@ def run_command(session, words, budget, answerer):
             "done": "Pseudocompacted: " + report["message"]}, summary
 
 
+def reingest(a, topics, words, ranges, source, free):
+    """The answer to /pseudocompact --no-cut in the running session, as run_command() returns
+    it: the rendering of what the context lacks, which the plugin adds to the context."""
+    objs, skipped = extract.load(source)
+    path, breaks = extract.active_path(objs)
+    by_uuid = {o["uuid"]: o for o in objs if "uuid" in o}
+    try:
+        report, summary = plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs,
+                               skipped, extract.in_main, free, holds=ADDED_HOLDS, added=True)
+    except ValueError as error:
+        report, summary = {"ok": False, "message": refusal(error)}, None
+    if not report["ok"]:
+        return {**report, "kind": "refused", "message": "Not reingested: " + report["message"]}, None
+    if report.get("nothing"):
+        return {**report, "kind": "nothing", "message": "Nothing added: " + report["message"]}, None
+    if a.dry_run:
+        return {**report, "kind": "dry-run", "message": "Dry run, nothing changed: " + report["message"]}, None
+    return {**report, "kind": "reingest", "message": "Reingested: " + report["message"]}, summary
+
+
 def main():
+    if sys.argv[1:] == ["--options-json"]:
+        # The plugin reads the option table once a session, for its completion.
+        print(json.dumps(options_table(), ensure_ascii=False))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--agents-json":
+        # The plugin's completion of an --agent value: the session's stopped agents.
+        try:
+            rows = stopped_agents(sys.argv[2])
+        except ValueError:
+            rows = []
+        print(json.dumps(rows, ensure_ascii=False))
+        return
     ap = Parser(prog="pseudocompact", add_help=False)
     ap.add_argument("session")
     ap.add_argument("--agent")
@@ -717,12 +891,15 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--keep-fork-point", action="store_true")
     ap.add_argument("--truncate", action="store_true")
+    ap.add_argument("--no-cut", action="store_true")
     ap.add_argument("--topics", default=",".join(extract.DEFAULT_TOPICS))
     ap.add_argument("--intervals")
     ap.add_argument("--last", type=int)
     ap.add_argument("--cap", type=int, default=300)
-    ap.add_argument("--meta", choices=("stub", "drop", "keep"), default="stub")
+    ap.add_argument("--meta", choices=META_MODES, default="stub")
     ap.add_argument("--budget", type=int)
+    ap.add_argument("--free", type=int)
+    ap.add_argument("--limit", type=int)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--command")
     ap.add_argument("--answerer", choices=("yes", "no"))
@@ -733,7 +910,7 @@ def main():
         try:
             a = ap.parse_args()
             report, summary = run_command(a.session, (a.command or "").split(), a.budget,
-                                          a.answerer == "yes")
+                                          a.answerer == "yes", a.free, a.limit)
         except (Refusal, ValueError) as error:
             report, summary = {"ok": False, "kind": "refused", "message": str(error)}, None
         emit(report, None if summary is None else summary + "\n")
@@ -741,11 +918,14 @@ def main():
     try:
         a = ap.parse_args()
         topics = extract.parse_topics(a.topics)
-        words, ranges = extract.parse_intervals(a.intervals or "missing,live")
+        words, ranges = extract.parse_intervals(
+            a.intervals or ("missing" if a.no_cut else "missing,live"))
         if a.last is not None and a.last < 1:
             raise ValueError("--last takes a number of intervals from 1 up")
-        if (a.agent or a.keep_fork_point or a.json) and not a.write:
-            raise ValueError("--agent, --keep-fork-point and --json go with --write")
+        if (a.agent or a.keep_fork_point or a.json or a.no_cut) and not a.write:
+            raise ValueError("--agent, --keep-fork-point, --no-cut and --json go with --write")
+        if a.no_cut and (a.truncate or a.keep_fork_point):
+            raise ValueError("--no-cut does not go with --truncate or --keep-fork-point")
         if a.write:
             target = (agent_transcript(a.session, a.agent) if a.agent
                       else extract.resolve_transcript(a.session))

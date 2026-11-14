@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { On, PromptAutocompleteInput, PromptAutocompleteResult } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 const SUMMARY = '[pseudocompact] At 2026-11-13 22:35 the context was replaced with interval 1 of 1, rendered from the transcript.\n{"r":"head","pseudocompact":"reingest","holds":["u1"]}\n{"r":"user","t":"hello"}'
@@ -12,9 +12,31 @@ const typed = (args: string) => ({
   presentation: { isFullscreen: false, columns: 120 },
 })
 
+// An option table in the form `pseudocompact.py --options-json` prints, with one option of each
+// kind of completion.
+const TABLE = {
+  options: [
+    { flag: '--dry-run', value: null, what: 'show what the context would hold', complete: null },
+    { flag: '--no-cut', value: null, what: 'add the rendering to the context', complete: null },
+    { flag: '--agent', value: 'ID', what: 'pseudocompact ID', complete: { kind: 'agents', words: [] } },
+    { flag: '--topics', value: 'LIST', what: 'what to render', complete: { kind: 'list', words: ['user', 'assistant', 'tool-calls', 'all'] } },
+    { flag: '--intervals', value: 'LIST', what: 'which intervals', complete: { kind: 'list', words: ['missing', 'live', 'all'] } },
+    { flag: '--last', value: 'N', what: 'keep only the newest N intervals', complete: null },
+    { flag: '--meta', value: 'MODE', what: 'harness text', complete: { kind: 'words', words: ['stub', 'drop', 'keep'] } },
+  ],
+  help: ['--help', '-h', 'help'],
+}
+
+// The session's stopped agents, as `pseudocompact.py --agents-json` lists them.
+const AGENTS = [
+  { id: 'a1111111111111111', name: 'reviewer', description: 'review the parser' },
+  { id: 'b2222222222222222', name: null, description: 'an agent whose id starts otherwise' },
+]
+
 // What the engine answers beneath the plugin: the session, a usage breakdown with an
-// auto-compaction threshold of 200k tokens, of which the system prompt and tools take 30k, and a
-// pseudocompact.py run that prints `stdout`.
+// auto-compaction threshold of 200k tokens, of which the system prompt and tools take 30k and the
+// whole context 180k, two agents, and a pseudocompact.py run that prints `stdout` (and the option
+// table for --options-json, which is not recorded in `runs`).
 function engine(on: On, stdout: string, runs: string[][], answerer = true) {
   // The companion plugin's noun, which /pseudocompact checks for.
   if (answerer) {
@@ -57,11 +79,30 @@ function engine(on: On, stdout: string, runs: string[][], answerer = true) {
       },
     },
   }))
+  // The engine's own typeahead rows are not on this event, so beneath the plugins it answers none.
+  on('prompt.autocomplete', () => ({ suggestions: [] }))
   on('process.run', (_, e) => {
-    runs.push([...e.argv])
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const listing = e.argv.includes('--options-json') || e.argv.includes('--agents-json')
+    const out = e.argv.includes('--options-json')
+      ? `${JSON.stringify(TABLE)}\n`
+      : e.argv.includes('--agents-json')
+        ? `${JSON.stringify(AGENTS)}\n`
+        : stdout
+    if (!listing) runs.push([...e.argv])
+    return { value: { exitCode: 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 }
+
+// The draft `text` with the caret at its end, as the prompt box hands it to the typeahead.
+function draft(text: string): PromptAutocompleteInput {
+  const token = /\S+$/.exec(text)?.[0] ?? ''
+  return { text, cursor: text.length, token, start: text.length - token.length }
+}
+
+// Raises prompt.autocomplete as the prompt box does. The test kit has this call on its `$`, and
+// its type file (2.1.323) does not declare it on the prompt noun.
+type Autocomplete = { autocomplete: (input: PromptAutocompleteInput) => Promise<PromptAutocompleteResult> }
+const autocomplete = (prompt: unknown, text: string) => (prompt as Autocomplete).autocomplete(draft(text))
 
 for (const answerer of [true, false]) {
   test(`the words, the room and --answerer=${answerer ? 'yes' : 'no'} go to pseudocompact.py when the companion is ${answerer ? 'loaded' : 'missing'}`, async ($, on) => {
@@ -73,12 +114,13 @@ for (const answerer of [true, false]) {
     const argv = runs[0] ?? []
     expect(argv[3]).toMatch(/\/pseudocompact\.py$/)
     expect(argv.slice(4)).toEqual([
-      'session-1', '--command=--topics=user,assistant --last 2', `--answerer=${answerer ? 'yes' : 'no'}`, '--budget', '170000',
+      'session-1', '--command=--topics=user,assistant --last 2', `--answerer=${answerer ? 'yes' : 'no'}`,
+      '--budget', '170000', '--free', '20000', '--limit', '200000',
     ])
   })
 }
 
-for (const kind of ['help', 'refused', 'dry-run', 'agent']) {
+for (const kind of ['help', 'refused', 'nothing', 'dry-run', 'agent']) {
   test(`${kind === 'agent' ? 'an' : 'a'} ${kind} answer is shown as pseudocompact.py words it, and does not start a compaction`, async ($, on) => {
     const answer = { ok: kind !== 'refused', kind, message: `the ${kind} text` }
     engine(on, `${JSON.stringify(answer)}\n`, [])
@@ -117,6 +159,51 @@ test('an answer of kind compact starts the compaction with the rendering once th
   await clock.advance(1)
   expect(asked).toEqual([SUMMARY])
   expect(notices).toEqual([COMPACT.done])
+})
+
+test('an answer of kind reingest adds the rendering to the context and compacts nothing', async ($, on) => {
+  const answer = { ok: true, kind: 'reingest', message: 'Reingested: the context now also holds interval 1 of 2, ~1k tokens.' }
+  const added = SUMMARY.replace('the context was replaced with interval 1 of 1', '/pseudocompact --no-cut added interval 1 of 2 to the context')
+  engine(on, `${JSON.stringify(answer)}\n${added}\n`, [])
+  let compacted = 0
+  on('session.compact', () => {
+    compacted++
+    return { skip: 'test' }
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const result = await $.command.run(typed('--no-cut'))
+  expect(result.text).toBe(answer.message)
+  expect(result.context).toEqual([added])
+  expect(compacted).toBe(0)
+})
+
+test('the typeahead completes every option and the values that have a known set', async ($, on) => {
+  engine(on, `${JSON.stringify({ ok: true, kind: 'help', message: 'the help' })}\n`, [])
+  mock.clock(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const texts = async (text: string) => (await autocomplete($.prompt, text)).suggestions.map(row => row.text)
+
+  // Every option starts with "--", and an option already given is not offered again.
+  expect(await texts('/pseudocompact --')).toEqual([...TABLE.options.map(option => option.flag), '--help'])
+  expect(await texts('/pseudocompact --d')).toEqual(['--dry-run'])
+  expect(await texts('/pseudocompact --no-cut --n')).toEqual([])
+  expect(await texts('/pseudocompact --h')).toEqual(['--help'])
+  // A value after the option, or after its "=".
+  expect(await texts('/pseudocompact --meta s')).toEqual(['stub'])
+  expect(await texts('/pseudocompact --meta=k')).toEqual(['--meta=keep'])
+  expect(await texts('/pseudocompact --intervals m')).toEqual(['missing'])
+  // A list completes its last item and leaves out the items already in it.
+  expect(await texts('/pseudocompact --topics user,a')).toEqual(['user,assistant', 'user,all'])
+  expect(await texts('/pseudocompact --topics=user,t')).toEqual(['--topics=user,tool-calls'])
+  // --agent offers the session's stopped agents whose id or name starts with what is typed.
+  const agents = (await autocomplete($.prompt, '/pseudocompact --agent a')).suggestions
+  expect(agents.map(row => [row.text, row.label])).toEqual([['a1111111111111111', 'a1111111111111111 (reviewer)']])
+  expect(await texts('/pseudocompact --agent=r')).toEqual(['--agent=a1111111111111111'])
+  // A value without a known set, and any other draft, get no rows of this plugin.
+  expect(await texts('/pseudocompact --last 2')).toEqual([])
+  expect(await texts('/model --d')).toEqual([])
+  expect(await texts('/pseudocompacted --d')).toEqual([])
 })
 
 test('a skipped compaction says so in the notice', async ($, on) => {

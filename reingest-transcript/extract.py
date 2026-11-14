@@ -105,6 +105,8 @@ PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
 
 TOPICS = ("user", "assistant", "thinking", "tool-calls", "tool-call-descr", "tool-results")
 DEFAULT_TOPICS = ("user", "assistant", "tool-call-descr")
+# The words --intervals takes besides interval numbers and ranges.
+INTERVAL_WORDS = ("missing", "live", "all")
 TOOL_TOPICS = ("tool-calls", "tool-call-descr", "tool-results")
 # The topic that selects each kind of turn record. Any of the tool topics selects a calls record,
 # and the records that structure the rendering (head, interval, copied, summary, break) always stay.
@@ -149,7 +151,7 @@ def parse_intervals(text):
     for item in (t.strip() for t in text.split(",")):
         if not item:
             continue
-        if item in ("missing", "live", "all"):
+        if item in INTERVAL_WORDS:
             words.add(item)
             continue
         m = re.fullmatch(r"(\d+)(?:-(\d+))?", item)
@@ -778,9 +780,10 @@ def starts_interval(rec):
             and pseudo_summary(rec) is not None)
 
 
-def pseudo_summary(rec):
-    """A summary /pseudocompact wrote, as {"line", "head", "body"}, or None. It is a user
-    message whose text starts with MARKER and whose second line is a head record."""
+def pseudo_text(rec, kinds):
+    """A text /pseudocompact wrote whose head record's `pseudocompact` is one of `kinds`, as
+    {"line", "head", "body"}, or None. It is a user message whose text starts with MARKER and
+    whose second line is a head record."""
     if rec is None or rec.get("type") != "user":
         return None
     text = content_text(rec)
@@ -792,9 +795,26 @@ def pseudo_summary(rec):
     except ValueError:
         return None
     if not (isinstance(head, dict) and head.get("r") == "head"
-            and head.get("pseudocompact") in ("reingest", "truncate")):
+            and head.get("pseudocompact") in kinds):
         return None
     return {"line": lines[0], "head": head, "body": lines[2:]}
+
+
+def pseudo_summary(rec):
+    """A summary /pseudocompact wrote, which replaced the context, or None."""
+    return pseudo_text(rec, ("reingest", "truncate"))
+
+
+def added_intervals(iv, k_of):
+    """The numbers of the intervals that the renderings /pseudocompact --no-cut added inside `iv`
+    contain, read from their `holds` lists. Such a rendering is in the context as long as `iv`
+    is."""
+    found = set()
+    for rec in iv["records"]:
+        written = pseudo_text(rec, ("added",))
+        if written is not None:
+            found |= {k_of[s] for s in written["head"].get("holds", []) if s in k_of}
+    return found
 
 
 def split_intervals(path, by_uuid):
@@ -861,8 +881,9 @@ def select_intervals(intervals, words, ranges, live_in_context):
     pseudocompaction at the start of a covered interval. A summary's `holds` also lists what it
     copied from earlier summaries, so the newest pseudocompaction of a series contains the
     intervals of all the pseudocompactions before it. The reader's context is the live interval
-    when
-    `live_in_context` (a conversation reading itself back), and empty otherwise."""
+    when `live_in_context` (a conversation reading itself back), and empty otherwise; the
+    intervals that renderings added by /pseudocompact --no-cut in the live interval contain are
+    then covered too (added_intervals)."""
     n = len(intervals)
     k_of = {iv["start"]: iv["k"] for iv in intervals}
     for first, last in ranges:
@@ -877,8 +898,9 @@ def select_intervals(intervals, words, ranges, live_in_context):
     if "live" in words:
         rendered.add(n)
     in_context = {n} if live_in_context else set()
+    added = added_intervals(intervals[n - 1], k_of) if live_in_context else set()
     if "missing" in words:
-        covered = rendered | in_context
+        covered = rendered | in_context | added
         for k in list(covered):
             covered |= contained_intervals(intervals[k - 1], k_of)
         for k in range(n, 0, -1):
@@ -1446,13 +1468,15 @@ def plural(n, noun):
     return "%d %s%s" % (n, noun, "" if n == 1 else "s")
 
 
-def status_of(k, n, rendered, contained_in, live_in_context, limited=()):
+def status_of(k, n, rendered, contained_in, live_in_context, limited=(), added=()):
     if k in rendered:
         return "rendered"
     if k in contained_in:
         return "contained in the pseudocompaction that opened interval %d" % contained_in[k]
     if live_in_context and k == n:
         return "live: already in your context"
+    if k in added:
+        return "in your context, added by /pseudocompact --no-cut"
     if k in limited:
         return "left out by the limit"
     return "left out"
@@ -1462,13 +1486,16 @@ def interval_table(intervals, renderer, rendered, contained_in, live_in_context,
                    limited=()):
     """The INTERVALS table, one line per interval; `where` maps a rendered interval to the
     place in the output it occupies, and `limited` names the intervals that --last, --budget or
-    another limit left out."""
+    another limit left out. With `live_in_context`, the intervals that renderings added by
+    /pseudocompact --no-cut in the live interval contain are in the reader's context too."""
+    k_of = {iv["start"]: iv["k"] for iv in intervals}
+    added = added_intervals(intervals[-1], k_of) if live_in_context and intervals else set()
     n = len(intervals)
     rows = ["  %2s  %-28s  %-11s  %-11s  %9s  %s" % ("k", "opened by", "from", "to", "own size",
                                                     "status")]
     for iv in intervals:
         k = iv["k"]
-        status = status_of(k, n, rendered, contained_in, live_in_context, limited)
+        status = status_of(k, n, rendered, contained_in, live_in_context, limited, added)
         if where and k in where:
             status += ": " + where[k]
         rows.append("  %2d  %-28s  %-11s  %-11s  %9s  %s"

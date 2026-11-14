@@ -132,7 +132,7 @@ class CommandTests(unittest.TestCase):
         for words in ("--help", "-h", "help", "--dry-run --help"):
             report, summary = self.command(words)
             self.assertEqual((report["ok"], report["kind"], summary), (True, "help", None))
-            for flag, _, _ in module.COMMAND_OPTIONS:
+            for flag, _, _, _ in module.COMMAND_OPTIONS:
                 self.assertIn(flag, report["message"])
 
     def test_invalid_options_and_values_are_refused_with_a_pointer_to_the_help(self):
@@ -171,6 +171,109 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report["kind"], "compact")
         self.assertIn("the context was cleared and replaced with this notice", summary)
         self.assertTrue(report["message"].startswith("The notice is ready."))
+
+
+class NoCutTests(unittest.TestCase):
+    """/pseudocompact --no-cut renders what the context lacks and adds it, without a compaction."""
+
+    def after_compaction(self):
+        # Interval 1, an automatic compaction whose summary does not contain it, and interval 2.
+        return [
+            turn("u1", None, "user", "the code word is HERON", origin={"kind": "human"}),
+            turn("a1", "u1", "assistant", "noted"),
+            boundary("B1", "a1", "auto"),
+            turn("S1", "B1", "user", "This session is being continued from a previous "
+                 "conversation.", isCompactSummary=True),
+            turn("u2", "S1", "user", "second prompt", origin={"kind": "human"}),
+            turn("a2", "u2", "assistant", "second answer"),
+        ]
+
+    def command(self, objects, words, *args):
+        return run(objects, "--command=" + words, "--answerer=no", *args)
+
+    def test_it_renders_the_intervals_the_context_lacks_and_leaves_out_the_live_one(self):
+        report, summary = self.command(self.after_compaction(), "--no-cut", "--free=100000")
+        self.assertEqual((report["ok"], report["kind"]), (True, "reingest"))
+        self.assertTrue(report["message"].startswith(
+            "Reingested: the context now also holds interval 1 of 2"), report["message"])
+        self.assertIn("  free space  ~100k tokens", report["message"])
+        lines = summary.splitlines()
+        self.assertIn("/pseudocompact --no-cut added interval 1 of 2 to the context, rendered "
+                      "from the transcript", lines[0])
+        head = json.loads(lines[1])
+        self.assertEqual((head["pseudocompact"], head["holds"]), ("added", ["u1"]))
+        self.assertIn("the code word is HERON", summary)
+        self.assertNotIn("second prompt", summary)
+
+    def test_an_added_rendering_does_not_start_an_interval(self):
+        report, summary = self.command(self.after_compaction(), "--no-cut")
+        objects = self.after_compaction() + [
+            turn("X1", "a2", "user", summary.rstrip("\n"), isMeta=True)]
+        path, _ = extract.active_path(objects)
+        intervals = extract.split_intervals(path, {o["uuid"]: o for o in objects})
+        self.assertEqual([iv["opened"] for iv in intervals], ["session start", "compaction (auto)"])
+
+    def test_a_second_no_cut_does_not_add_what_the_first_added(self):
+        _, summary = self.command(self.after_compaction(), "--no-cut")
+        objects = self.after_compaction() + [
+            turn("X1", "a2", "user", summary.rstrip("\n"), isMeta=True),
+            turn("u3", "X1", "user", "third prompt", origin={"kind": "human"})]
+        report, again = self.command(objects, "--no-cut --dry-run")
+        self.assertEqual((report["kind"], again), ("nothing", None))
+        report, _ = self.command(objects, "--dry-run --intervals 1")
+        self.assertIn("rendered", report["message"])
+
+    def test_nothing_is_added_when_the_context_lacks_no_interval(self):
+        session = [turn("u1", None, "user", "only prompt", origin={"kind": "human"}),
+                   turn("a1", "u1", "assistant", "only answer")]
+        report, summary = self.command(session, "--no-cut")
+        self.assertEqual((report["kind"], summary), ("nothing", None))
+        self.assertEqual(report["message"],
+                         "Nothing added: the context already holds every interval of this "
+                         "conversation (1).")
+
+    def test_intervals_the_live_summary_contains_are_in_the_context_already(self):
+        first = [turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
+                 turn("a1", "u1", "assistant", "first answer")]
+        _, summary = run(first)
+        objects = compacted(first, summary, "B1", "P1") + [
+            turn("u2", "P1", "user", "second prompt", origin={"kind": "human"})]
+        report, added = self.command(objects, "--no-cut")
+        self.assertEqual((report["kind"], added), ("nothing", None))
+
+    def test_it_fits_in_half_of_the_free_space_and_says_when_nothing_fits(self):
+        report, _ = self.command(self.after_compaction(), "--no-cut", "--free=40")
+        self.assertEqual(report["kind"], "refused")
+        self.assertIn("Not reingested: interval 1, the newest one the context lacks", report["message"])
+        self.assertIn("more than half of the context's free space", report["message"])
+
+    def test_a_dry_run_changes_nothing(self):
+        report, summary = self.command(self.after_compaction(), "--no-cut --dry-run")
+        self.assertEqual((report["kind"], summary), ("dry-run", None))
+        self.assertIn("Dry run, nothing changed: the context would also hold interval 1 of 2",
+                      report["message"])
+
+    def test_it_does_not_go_with_truncate_or_keep_fork_point(self):
+        for words, text in (("--no-cut --truncate", "do not go together"),
+                            ("--no-cut --agent a1 --keep-fork-point", "--keep-fork-point goes with a cut")):
+            report, _ = self.command(self.after_compaction(), words)
+            self.assertEqual(report["kind"], "refused", words)
+            self.assertIn(text, report["message"])
+
+
+class OptionsTableTests(unittest.TestCase):
+    def test_it_lists_every_option_with_its_completion(self):
+        completed = subprocess.run([sys.executable, str(SCRIPT), "--options-json"],
+                                   check=True, text=True, capture_output=True)
+        table = json.loads(completed.stdout)
+        by_flag = {o["flag"]: o for o in table["options"]}
+        self.assertEqual(list(by_flag)[:3], ["--dry-run", "--no-cut", "--truncate"])
+        self.assertEqual(by_flag["--meta"]["complete"], {"kind": "words", "words": ["stub", "drop", "keep"]})
+        self.assertEqual(by_flag["--topics"]["complete"]["words"], list(extract.TOPICS) + ["all"])
+        self.assertEqual(by_flag["--intervals"]["complete"]["words"], list(extract.INTERVAL_WORDS))
+        self.assertEqual(by_flag["--agent"]["complete"]["kind"], "agents")
+        self.assertIsNone(by_flag["--last"]["complete"])
+        self.assertIn("--help", table["help"])
 
 
 class SeriesTests(unittest.TestCase):
@@ -390,6 +493,46 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual([r["parentLastUuid"] for r in self.records(path)
                           if r.get("type") == "fork-context-ref"], ["a1", "u3"])
+
+    def test_no_cut_appends_the_rendering_after_a_workers_newest_record(self):
+        self.main_session()
+        path = self.agent_file("agent-aw3.jsonl", [
+            turn("w1", None, "user", "brief", isSidechain=True, agentId="aw3", sessionId=self.SESSION),
+            turn("w2", "w1", "assistant", "first answer", isSidechain=True, agentId="aw3", sessionId=self.SESSION),
+            {"uuid": "B1", "parentUuid": None, "logicalParentUuid": "w2", "type": "system",
+             "subtype": "compact_boundary", "isSidechain": True, "agentId": "aw3",
+             "sessionId": self.SESSION, "compactMetadata": {"trigger": "auto", "preTokens": 9000}},
+            turn("S1", "B1", "user", "This session is being continued from a previous conversation.",
+                 isSidechain=True, agentId="aw3", sessionId=self.SESSION, isCompactSummary=True),
+            turn("w3", "S1", "assistant", "after the compaction", isSidechain=True, agentId="aw3",
+                 sessionId=self.SESSION),
+        ])
+        code, out = self.run_cli(self.SESSION, "--agent", "aw3", "--no-cut")
+        self.assertEqual(code, 0, out)
+        added = self.records(path)[-1]
+        self.assertEqual((added["parentUuid"], added["agentId"], added["isMeta"], added["type"]),
+                         ("w3", "aw3", True, "user"))
+        self.assertIn("first answer", added["message"]["content"])
+        self.assertNotIn("after the compaction", added["message"]["content"])
+        self.assertIn("Reingested: agent aw3's context now also holds interval 1 of 2", out)
+        self.assertIn("  resume      SendMessage to aw3; it resumes with its context and the "
+                      "rendering after it", out)
+
+    def test_agents_json_lists_the_stopped_agents_with_their_metadata(self):
+        self.main_session()
+        done = self.agent_file("agent-adone1.jsonl", [
+            turn("w1", None, "user", "brief", isSidechain=True, agentId="adone1", sessionId=self.SESSION)])
+        (done.parent / "agent-adone1.meta.json").write_text(json.dumps(
+            {"agentType": "general-purpose", "description": "check the parser", "name": "parser",
+             "finished": True}))
+        self.agent_file("agent-abusy2.jsonl", [
+            turn("w1", None, "user", "brief", isSidechain=True, agentId="abusy2", sessionId=self.SESSION)])
+        completed = subprocess.run([sys.executable, str(SCRIPT), "--agents-json", self.SESSION],
+                                   check=True, text=True, capture_output=True,
+                                   env={**os.environ, "HOME": self.home.name})
+        rows = json.loads(completed.stdout)
+        self.assertEqual([(r["id"], r["name"], r["description"]) for r in rows],
+                         [("adone1", "parser", "check the parser")])
 
     def test_a_worker_waiting_on_a_tool_call_is_refused(self):
         self.main_session()
