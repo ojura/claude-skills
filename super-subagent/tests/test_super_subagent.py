@@ -21,6 +21,7 @@ SPEC.loader.exec_module(super_subagent)
 
 TEST_CALLER_INVOCATION_ID = "0123456789abcdef0123456789abcdef"
 TEST_STALE_INVOCATION_ID = "fedcba9876543210fedcba9876543210"
+TEST_DIRECTIVE = "Run the fixture directive and report its result."
 
 
 def invocation_command(command, invocation_id=TEST_CALLER_INVOCATION_ID):
@@ -63,6 +64,8 @@ class SuperSubagentTest(unittest.TestCase):
             "from_agent_id": None,
             "from_agent_name": None,
             "caller_discovery_timeout": 1.0,
+            "directive": TEST_DIRECTIVE,
+            "directive_file": None,
             "session_id": self.session_id,
             "parent_jsonl": None,
             "projects_root": str(self.projects),
@@ -72,8 +75,8 @@ class SuperSubagentTest(unittest.TestCase):
 
     def fresh_args(self, **changes):
         return self.prepare_args(**{
-            "fresh": True, "model": "gpt-6.1-sol",
-            "fork_another_model": False, "from_main": False, **changes,
+            "fresh": True, "model": "gpt-6.1-sol", "fork_another_model": False,
+            "from_main": False, "directive": None, **changes,
         })
 
     def test_fresh_preparation_does_not_read_or_inherit_history(self):
@@ -578,9 +581,9 @@ class SuperSubagentTest(unittest.TestCase):
         self.assertEqual(seed["type"], "user")
         self.assertEqual(
             seed["message"]["content"][0]["text"],
-            super_subagent.FORK_BOILERPLATE
-            + "\n\nYour directive is the following user message.",
+            super_subagent.FORK_BOILERPLATE + "\n\nYour directive: " + TEST_DIRECTIVE,
         )
+        self.assertEqual(result["send_message"], {"to": result["agent_id"], "message": super_subagent.START_MESSAGE})
         self.assertEqual(metadata["agentType"], "general-purpose")
         self.assertNotIn("isFork", metadata)
         self.assertEqual(metadata["name"], "review-proxy-retirement-tests")
@@ -694,6 +697,8 @@ class SuperSubagentTest(unittest.TestCase):
                     "acache-warning-0123456789abcdef",
                     "--parent-jsonl",
                     str(self.parent),
+                    "--directive",
+                    "Review the cache behavior and report it.",
                 ]
             )
 
@@ -1251,7 +1256,7 @@ class SuperSubagentTest(unittest.TestCase):
         self.assertEqual(bootstrap["message"]["role"], "user")
         self.assertEqual(
             bootstrap["message"]["content"][0]["text"],
-            super_subagent.WORKER_CHILD_BOOTSTRAP,
+            super_subagent.fork_message(TEST_DIRECTIVE),
         )
         source_uuids = {
             record["uuid"]
@@ -1323,7 +1328,7 @@ class SuperSubagentTest(unittest.TestCase):
         self.assertEqual(target_sidechain[-1]["message"]["role"], "user")
         self.assertEqual(
             target_sidechain[-1]["message"]["content"][0]["text"],
-            super_subagent.WORKER_CHILD_BOOTSTRAP,
+            super_subagent.fork_message(TEST_DIRECTIVE),
         )
 
     def active_response_records(self, source_id, calls, results, helper_parent):
@@ -1378,7 +1383,7 @@ class SuperSubagentTest(unittest.TestCase):
         for before, after in zip(new, new[1:]):
             self.assertEqual(after["parentUuid"], before["uuid"])
         self.assertTrue(new[-1]["message"]["content"][0]["text"].endswith(
-            super_subagent.WORKER_CHILD_BOOTSTRAP))
+            super_subagent.fork_message(TEST_DIRECTIVE)))
 
     def test_prepare_from_worker_keeps_the_helper_call_after_completed_calls(self):
         # The response ran a Read, wrote its result, then called the helper: the layout
@@ -1484,72 +1489,6 @@ class SuperSubagentTest(unittest.TestCase):
                          ["source-active-tool", "helper-progress", "call-after"])
         self.assert_one_new_leaf(sidechain, 3)
         self.assertEqual(result["answered_tool_use_ids"], ["call_active", "call_after"])
-
-    def prepare_call(self, uuid_, parent, call_id, agent_id, description="Continue the source fork"):
-        return {
-            "type": "assistant", "uuid": uuid_, "parentUuid": parent, "isSidechain": True,
-            "agentId": agent_id, "timestamp": time.time(),
-            "message": {"id": "response-" + uuid_, "role": "assistant", "stop_reason": "tool_use",
-                        "content": [{"type": "tool_use", "id": call_id, "name": "Bash", "input": {
-                            "command": invocation_command(
-                                f"python3 super_subagent.py prepare '{description}'"),
-                        }}]},
-        }
-
-    def test_prepare_refuses_the_invocation_id_of_a_finished_call(self):
-        source_id = "asource-fork-0123456789abcdef"
-        records = self.source_fork_records(source_id)
-        records.append({
-            "type": "user", "uuid": "helper-result", "parentUuid": "source-active-tool",
-            "isSidechain": True, "agentId": source_id, "sourceToolAssistantUUID": "source-active-tool",
-            "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "call_active", "content": "{}"}]},
-        })
-        records.append(self.prepare_call("repeated-call", "helper-result", "call_repeated", source_id))
-        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
-        source = self.write_source_agent(source_id, records)
-        for changes in ({"from_agent_id": None}, {}):
-            with self.subTest(changes=changes), self.caller_environment():
-                with self.assertRaisesRegex(super_subagent.UsageError,
-                                            "copied from a transcript must not be repeated") as caught:
-                    super_subagent.prepare_agent(self.worker_prepare_args(**changes))
-                self.assertIn(TEST_CALLER_INVOCATION_ID, str(caught.exception))
-                self.assertIn(str(source), str(caught.exception))
-        self.assertEqual(sorted(p.name for p in source.parent.glob("agent-*.jsonl")), [source.name])
-
-    def test_a_child_that_reruns_the_copied_prepare_command_is_refused(self):
-        source_id = "asource-fork-0123456789abcdef"
-        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
-        self.write_source_agent(source_id, self.source_fork_records(source_id))
-        with self.caller_environment():
-            child = super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=None))
-        child_path = Path(child["jsonl"])
-        bootstrap = json.loads(child_path.read_text().splitlines()[-1])
-        # The child runs the command it sees in its copy of the source's response.
-        with child_path.open("a") as handle:
-            handle.write(json.dumps(self.prepare_call(
-                "child-rerun", bootstrap["uuid"], "call_child_rerun", child["agent_id"])) + "\n")
-        with self.caller_environment(), self.assertRaisesRegex(
-                super_subagent.UsageError, "must not be repeated"):
-            super_subagent.prepare_agent(self.worker_prepare_args(
-                from_agent_id=None, agent_id="agrandchild-0123456789abcdef"))
-        self.assertFalse(child_path.with_name("agent-agrandchild-0123456789abcdef.jsonl").exists())
-
-    def test_prepare_refuses_an_invocation_id_finished_in_the_main_transcript(self):
-        self.write_parent([
-            {"type": "user", "uuid": "parent-root-uuid", "parentUuid": None},
-            {**self.main_prepare_record(invocation_command(
-                "python3 super_subagent.py prepare 'Continue the source fork'")),
-             "parentUuid": "parent-root-uuid"},
-            {"type": "user", "uuid": "main-result", "parentUuid": "prepare-call",
-             "message": {"role": "user", "content": [
-                 {"type": "tool_result", "tool_use_id": "call_prepare", "content": "{}"}]}},
-        ])
-        source_id = "asource-fork-0123456789abcdef"
-        self.write_source_agent(source_id, self.source_fork_records(source_id))
-        with self.caller_environment(), self.assertRaisesRegex(
-                super_subagent.UsageError, "must not be repeated"):
-            super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=None))
 
     IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
     SHAPE_TOOLS = [
@@ -1683,6 +1622,70 @@ class SuperSubagentTest(unittest.TestCase):
                     sum(record.get("type") == "attachment" for record in copied),
                     sum(record.get("type") == "attachment" for record in records),
                 )
+
+    def test_main_fork_copies_the_helper_response_and_answers_the_call(self):
+        # The main conversation ran a command and then called the helper in one response, as
+        # Claude Code 2.1.323 writes it: each block its own record, each result after its call.
+        def record(uuid_, parent, kind, **fields):
+            return {"type": kind, "uuid": uuid_, "parentUuid": parent, "isSidechain": False,
+                    "sessionId": self.session_id, "cwd": "/tmp/main-cwd", "version": "2.1.323",
+                    "timestamp": time.time(), **fields}
+        response = {"id": "main-response", "role": "assistant", "stop_reason": "tool_use"}
+        main = [
+            record("brief", None, "user", message={"role": "user", "content": "Echo, then prepare."}),
+            record("echo-call", "brief", "assistant", message={**response, "content": [
+                {"type": "tool_use", "id": "call_echo", "name": "Bash", "input": {"command": "echo hi"}}]}),
+            record("echo-result", "echo-call", "user", sourceToolAssistantUUID="echo-call",
+                   message={"role": "user", "content": [
+                       {"type": "tool_result", "tool_use_id": "call_echo", "content": "hi"}]}),
+            record("helper-call", "echo-result", "assistant", message={**response, "content": [
+                {"type": "tool_use", "id": "call_prepare", "name": "Bash", "input": {
+                    "command": invocation_command("python3 super_subagent.py prepare 'Main child'")}}]}),
+        ]
+        self.write_parent(main)
+        before = self.parent.read_bytes()
+        with self.caller_environment():
+            result = super_subagent.prepare_agent(self.prepare_args(
+                description="Main child", model="inherit", fork_another_model=False, from_main=False))
+        records = [json.loads(line) for line in Path(result["jsonl"]).read_text().splitlines()]
+        self.assertEqual(self.parent.read_bytes(), before)
+        reference, *copied, call_result, seed = records
+        self.assertEqual(reference, {"type": "fork-context-ref", "agentId": result["agent_id"],
+                                     "parentSessionId": self.session_id, "parentLastUuid": "brief"})
+        self.assertEqual(copied, [{**entry, "isSidechain": True, "agentId": result["agent_id"]}
+                                  for entry in main[1:]])
+        self.assertEqual(call_result["parentUuid"], "helper-call")
+        self.assertEqual(call_result["message"]["content"], [{
+            "type": "tool_result", "tool_use_id": "call_prepare",
+            "content": [{"type": "text", "text": super_subagent.FORK_STARTED_RESULT}]}])
+        self.assertEqual(seed["parentUuid"], call_result["uuid"])
+        self.assertEqual(seed["message"]["content"][0]["text"], super_subagent.fork_message(TEST_DIRECTIVE))
+        self.assertEqual(result["copied_response_records"], 3)
+        self.assertEqual(result["answered_tool_use_ids"], ["call_prepare"])
+        self.assertEqual(result["send_message"]["message"], super_subagent.START_MESSAGE)
+
+    def test_the_directive_comes_from_an_option_or_a_file(self):
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        directive_file = self.root / "directive.txt"
+        directive_file.write_text("Check the cache numbers.\nReport them.\n", encoding="utf-8")
+        result = super_subagent.prepare_agent(self.prepare_args(
+            directive=None, directive_file=str(directive_file), agent_id="afile-0123456789abcdef"))
+        seed = json.loads(Path(result["jsonl"]).read_text().splitlines()[-1])
+        self.assertEqual(seed["message"]["content"][0]["text"],
+                         super_subagent.fork_message("Check the cache numbers.\nReport them."))
+        cases = [
+            ({"directive": None}, "needs its directive"),
+            ({"directive": "  \n"}, "must not be empty"),
+            ({"directive": None, "directive_file": str(self.root / "missing.txt")}, "cannot read --directive-file"),
+        ]
+        for number, (changes, message) in enumerate(cases):
+            with self.subTest(changes=changes), self.assertRaisesRegex(super_subagent.UsageError, message):
+                super_subagent.prepare_agent(self.prepare_args(agent_id=f"afail-{number:016x}", **changes))
+        with self.assertRaisesRegex(super_subagent.UsageError, "--fresh takes its assignment"):
+            super_subagent.prepare_agent(self.fresh_args(directive="Do it."))
+        parser = super_subagent.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["prepare", "x", "--directive", "a", "--directive-file", "b"])
 
     def test_prepare_from_worker_rejects_main_uuid_boundary(self):
         self.write_parent(
@@ -1874,6 +1877,7 @@ class SuperSubagentTest(unittest.TestCase):
                 },
             ]
         )
+        data = self.parent.read_bytes()
         invocation = super_subagent.PrepareInvocation(
             None,
             self.parent,
@@ -1882,9 +1886,12 @@ class SuperSubagentTest(unittest.TestCase):
             "call_prepare",
             root_uuid,
             None,
+            source_bytes=data,
+            response_offset=data.rindex(b"\n", 0, data.index(active_uuid.encode())) + 1,
         )
 
         def discover_then_append(*_args):
+            selection = super_subagent.resolved_invocation(invocation)
             with self.parent.open("a", encoding="utf-8") as handle:
                 handle.write(
                     json.dumps(
@@ -1902,7 +1909,7 @@ class SuperSubagentTest(unittest.TestCase):
                     )
                     + "\n"
                 )
-            return super_subagent.CallerSelection(None, self.parent, invocation)
+            return selection
 
         with mock.patch.object(
             super_subagent,
@@ -1917,9 +1924,10 @@ class SuperSubagentTest(unittest.TestCase):
                     from_main=False,
                 )
             )
-        reference = json.loads(Path(result["jsonl"]).read_text().splitlines()[0])
-        self.assertEqual(reference["parentLastUuid"], root_uuid)
-        self.assertNotEqual(reference["parentLastUuid"], branch_uuid)
+        records = [json.loads(line) for line in Path(result["jsonl"]).read_text().splitlines()]
+        self.assertEqual(records[0]["parentLastUuid"], root_uuid)
+        self.assertEqual([record.get("uuid") for record in records[1:-1]], [active_uuid])
+        self.assertNotIn(branch_uuid, json.dumps(records))
 
     def test_prepare_main_handles_parallel_pending_tools(self):
         root_uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

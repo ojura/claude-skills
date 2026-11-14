@@ -47,7 +47,7 @@ FORK_BOILERPLATE = """<fork-boilerplate>
 You are a worker fork. The transcript above is the parent's history: inherited reference, not your situation. You are NOT a continuation of that agent. Execute ONE directive, then stop.
 
 Hard rules:
-- Do NOT spawn subagents with the Agent tool or with super_subagent.py prepare. The "default to forking" guidance is for the parent; you ARE the fork, execute directly.
+- Do NOT spawn subagents with the Agent tool. The "default to forking" guidance is for the parent; you ARE the fork, execute directly.
 - One shot: report once and stop. No follow-up questions, no proposed next steps, no waiting for the user.
 
 Guidelines (your directive may override any of these):
@@ -56,11 +56,14 @@ Guidelines (your directive may override any of these):
 - Be concise: as short as the answer allows, no shorter. Plain text, no preamble, no meta-commentary.
 - If you committed changes, list the paths and commit hashes in your report.
 </fork-boilerplate>"""
-WORKER_CHILD_BOOTSTRAP = """You are the child created by the parent's completed execution of the
-super-subagent workflow.
-
-Everything before this message is inherited reference.
-Execute the following directive from the parent yourself."""
+# Claude Code ends the history of one of its own forks with the boilerplate and the directive
+# after this prefix. A child's copy ends the same way, so that the directive is the child's
+# current task when the parent's start message arrives.
+DIRECTIVE_PREFIX = "Your directive: "
+# Claude Code delivers a SendMessage to a stopped agent as a message sent while the agent was
+# working, to be addressed before it completes its current task. The child's copy names that task
+# in its directive, and the message that starts the child says that the directive is all of it.
+START_MESSAGE = "Begin your directive. It is your only task."
 # The tool results that Claude Code 2.1.323 writes into the history of one of its own forks: the
 # call that started the fork is answered with the first text when it is not an Agent call, and
 # every other call of the same response with the second.
@@ -84,14 +87,16 @@ class UnansweredCall(NamedTuple):
     started_the_child: bool
 
 
-class WorkerSnapshot(NamedTuple):
+class CopiedHistory(NamedTuple):
+    """What a child's transcript takes from its source: the records to copy, the record that the
+    child's own records chain from, and the calls of the copied response to answer."""
     records: list[dict[str, Any]]
     boundary_uuid: str | None
     template_record: dict[str, Any]
     dropped_records: int
     unanswered_calls: list[UnansweredCall]
     # The prompt_snapshot attachment that the source writes after the copied response, when
-    # the copy lacks it, and the copied snapshot record it extends.
+    # the copy lacks it, and the snapshot record it extends.
     next_prompt_snapshot: tuple[dict[str, Any], dict[str, Any]] | None = None
 
 
@@ -112,7 +117,7 @@ class CallerSelection(NamedTuple):
     source_id: str | None
     transcript: Path
     invocation: PrepareInvocation | None
-    worker_snapshot: WorkerSnapshot | None = None
+    copy: CopiedHistory | None = None
     main_reference: tuple[str, dict[str, Any]] | None = None
 
 
@@ -519,16 +524,18 @@ def worker_child_settings(
     return settings
 
 
+def fork_message(directive: str) -> str:
+    return FORK_BOILERPLATE + "\n\n" + DIRECTIVE_PREFIX + directive
+
+
 def make_fork_seed(
     agent_id: str,
     session_id: str,
     parent_uuid: str | None,
     template_record: dict[str, Any],
+    directive: str,
 ) -> dict[str, Any]:
-    return make_agent_seed(
-        agent_id, session_id, parent_uuid, template_record,
-        FORK_BOILERPLATE + "\n\nYour directive is the following user message.",
-    )
+    return make_agent_seed(agent_id, session_id, parent_uuid, template_record, fork_message(directive))
 
 
 def make_agent_seed(
@@ -619,24 +626,31 @@ def make_user_record(
     return seed
 
 
-def make_worker_child_seed(
-    agent_id: str,
-    session_id: str,
-    parent_uuid: str | None,
-    template_record: dict[str, Any],
-    *,
-    include_fork_boilerplate: bool,
-) -> dict[str, Any]:
-    text = (
-        FORK_BOILERPLATE + "\n\n" + WORKER_CHILD_BOOTSTRAP
-        if include_fork_boilerplate
-        else WORKER_CHILD_BOOTSTRAP
-    )
-    return make_agent_seed(agent_id, session_id, parent_uuid, template_record, text)
+def child_records(
+    agent_id: str, session_id: str, history: CopiedHistory, directive: str,
+) -> list[dict[str, Any]]:
+    """The records a child's transcript gets after the copied history.
+
+    Resuming drops an assistant record whose calls lack results, so every unanswered call of the
+    copied response gets a result, followed by the prompt snapshot that the source writes after
+    those results and by the fork message with the directive. The new records chain one after
+    another, which leaves the fork message as the only one that is not the parent of another.
+    """
+    records: list[dict[str, Any]] = []
+    parent_uuid = history.boundary_uuid
+    for call in history.unanswered_calls:
+        records.append(make_call_result(agent_id, session_id, parent_uuid, history.template_record, call))
+        parent_uuid = records[-1]["uuid"]
+    if history.next_prompt_snapshot is not None:
+        attachment, snapshot = history.next_prompt_snapshot
+        records.append(make_prompt_snapshot(agent_id, parent_uuid, snapshot, attachment))
+        parent_uuid = records[-1]["uuid"]
+    records.append(make_fork_seed(agent_id, session_id, parent_uuid, history.template_record, directive))
+    return records
 
 
 def prepare_main_agent(
-    args: argparse.Namespace, selection: CallerSelection
+    args: argparse.Namespace, selection: CallerSelection, directive: str,
 ) -> dict[str, Any]:
     description, agent_name, agent_id = agent_identity(args)
     model, fork_another_model, cache_warning = fork_model_settings(args)
@@ -649,28 +663,31 @@ def prepare_main_agent(
     )
     if selection.main_reference is not None:
         parent_uuid, parent_record = selection.main_reference
-    elif selection.invocation is not None:
+        history = CopiedHistory([], None, parent_record, 0, [])
+    elif selection.invocation is not None and selection.copy is not None:
         parent_uuid = selection.invocation.boundary_uuid
         if parent_uuid is None:
             raise UsageError("the active main prepare invocation has no parent boundary")
-        parent_record = selection.invocation.template_record or {}
+        history = selection.copy
     else:
         raise UsageError("caller discovery did not provide the main boundary")
 
     session_directory = parent_jsonl.parent / session_id
     subagents_directory = session_directory / "subagents"
 
+    # Claude Code loads the main conversation through `parentLastUuid` up to the record before
+    # the helper's response, as for its own forks, and the child's transcript holds that
+    # response as the child's records, the way a fork's transcript holds the response with the
+    # call that started it.
     reference = {
         "type": "fork-context-ref",
         "agentId": agent_id,
         "parentSessionId": session_id,
         "parentLastUuid": parent_uuid,
     }
-    seed = make_fork_seed(agent_id, session_id, None, parent_record)
-
-    # A resumable transcript needs at least one sidechain message. The reference alone
-    # is context metadata and getAgentTranscript reports `no_agent_messages` for it.
-    transcript_bytes = json_line(reference) + json_line(seed)
+    copied = [{**record, "isSidechain": True, "agentId": agent_id} for record in history.records]
+    added = child_records(agent_id, session_id, history, directive)
+    transcript_bytes = b"".join(json_line(record) for record in [reference, *copied, *added])
     metadata = {
         "agentType": "general-purpose" if fork_another_model else "fork",
         **({} if fork_another_model else {"isFork": True}),
@@ -692,9 +709,11 @@ def prepare_main_agent(
         **({"cache_warning": cache_warning} if cache_warning else {}),
         "parent_session_id": session_id,
         "parent_last_uuid": parent_uuid,
+        "copied_response_records": len(copied),
+        "answered_tool_use_ids": [call.tool_use_id for call in history.unanswered_calls],
         "jsonl": str(jsonl_path),
         "meta": str(meta_path),
-        "send_message": {"to": agent_id, "message": "<directive>"},
+        "send_message": {"to": agent_id, "message": START_MESSAGE},
     }
 
 
@@ -888,6 +907,13 @@ def command_invokes_prepare(
 CONVERSATION_ROW = re.compile(rb'"type"\s*:\s*"(?:user|assistant)"')
 
 
+def caller_owns(record: dict[str, Any], source_id: str | None) -> bool:
+    """Whether a record belongs to the caller: the main conversation when source_id is None."""
+    if source_id is None:
+        return record.get("isSidechain") is not True
+    return record.get("agentId") == source_id and record.get("isSidechain") is True
+
+
 def active_prepare_invocations(
     path: Path,
     source_id: str | None,
@@ -898,9 +924,7 @@ def active_prepare_invocations(
     data = path.read_bytes()
 
     def belongs(record: dict[str, Any]) -> bool:
-        if source_id is None:
-            return record.get("isSidechain") is not True
-        return record.get("agentId") == source_id and record.get("isSidechain") is True
+        return caller_owns(record, source_id)
 
     invocations = []
     for offset, record in matching_records(data, invocation_id or "super_subagent.py", path):
@@ -964,7 +988,7 @@ def active_prepare_invocations(
             invocations.append(PrepareInvocation(
                 source_id, path, assistant_uuid, response_id, tool_id, boundary_uuid,
                 None if timestamp == float("-inf") else timestamp,
-                first, data if source_id is not None else None, group_start,
+                first, data, group_start,
             ))
     return invocations
 
@@ -1004,7 +1028,7 @@ def helper_response_copy(
         return [], []
 
     def belongs(record: dict[str, Any]) -> bool:
-        return record.get("agentId") == invocation.source_id and record.get("isSidechain") is True
+        return caller_owns(record, invocation.source_id)
 
     def in_response(record: dict[str, Any]) -> bool:
         message = record.get("message")
@@ -1045,10 +1069,11 @@ def helper_response_copy(
 
 
 def next_prompt_snapshot(
-    records: list[dict[str, Any]], helper: dict[str, Any], source_id: str,
+    data: bytes, path: Path, end: int, helper: dict[str, Any], source_id: str | None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The prompt_snapshot attachment that the source writes after the response that called the
-    helper, with the copied snapshot record it extends; None when the copy already holds it.
+    helper, with the snapshot record it extends; None when the source's latest snapshot already
+    holds it. `end` is where that response starts in `data`.
 
     Claude Code takes the system prompt, the identity line at its head and the declared tools of
     an agent's requests from the latest prompt_snapshot attachment in the agent's history. An
@@ -1060,26 +1085,29 @@ def next_prompt_snapshot(
     and the tools as sent. The snapshot records the tools that have an input schema and are not
     deferred, in the order sent, each with its description and its definition as the schema.
     Claude Code checks the identity line against the ones it knows when it reads the snapshot.
+    Only the rows holding these records are decoded.
     """
-    snapshot = next(
-        (record for record in reversed(records)
-         if record.get("type") == "attachment" and record.get("agentId") == source_id
-         and isinstance(record.get("attachment"), dict)
-         and record["attachment"].get("type") == "prompt_snapshot"),
-        None,
-    )
+    def last(token: str, keep: Any) -> dict[str, Any] | None:
+        found = None
+        for offset, record in matching_records(data, token, path):
+            if offset >= end:
+                break
+            if keep(record):
+                found = record
+        return found
+
+    snapshot = last("prompt_snapshot", lambda record: (
+        record.get("type") == "attachment" and caller_owns(record, source_id)
+        and isinstance(record.get("attachment"), dict)
+        and record["attachment"].get("type") == "prompt_snapshot"))
     request_id = helper.get("requestRef")
-    request = next(
-        (record for record in reversed(records)
-         if record.get("type") == "api-request" and record.get("id") == request_id),
-        None,
-    ) if isinstance(request_id, str) else None
+    request = last(request_id, lambda record: (
+        record.get("type") == "api-request" and record.get("id") == request_id
+    )) if isinstance(request_id, str) and request_id else None
     shape_hash = request.get("shapeHash") if request is not None else None
-    shape_record = next(
-        (record for record in reversed(records)
-         if record.get("type") == "api-request-shape" and record.get("shapeHash") == shape_hash),
-        None,
-    ) if isinstance(shape_hash, str) else None
+    shape_record = last(shape_hash, lambda record: (
+        record.get("type") == "api-request-shape" and record.get("shapeHash") == shape_hash
+    )) if isinstance(shape_hash, str) and shape_hash else None
     shape = shape_record.get("shape") if shape_record is not None else None
     if snapshot is None or not isinstance(shape, dict):
         return None
@@ -1110,26 +1138,34 @@ def next_prompt_snapshot(
 
 
 def resolved_invocation(invocation: PrepareInvocation) -> CallerSelection:
-    snapshot = None
-    if invocation.source_id is not None:
-        assert invocation.source_bytes is not None
-        data = invocation.source_bytes
-        offset = invocation.response_offset
-        prefix = decode_transcript_records(data[:offset], invocation.transcript)
-        tail = decode_transcript_records(data[offset:], invocation.transcript, data.count(b"\n", 0, offset) + 1)
-        kept, unanswered = helper_response_copy(tail, invocation)
-        chained = [record for record in kept if isinstance(record.get("uuid"), str)]
-        boundary_uuid = chained[-1]["uuid"] if chained else invocation.boundary_uuid
-        helper = next(
-            (record for record in kept if record.get("uuid") == invocation.assistant_uuid), None,
-        )
-        template = helper if helper is not None else invocation.template_record or {}
-        snapshot = WorkerSnapshot(
-            prefix + kept, boundary_uuid, template, len(tail) - len(kept), unanswered,
-            next_prompt_snapshot(prefix + kept, helper, invocation.source_id)
-            if helper is not None else None,
-        )
-    return CallerSelection(invocation.source_id, invocation.transcript, invocation, snapshot)
+    """The history a child of the invocation's caller copies.
+
+    A child of a worker copies the worker's records before the helper's response and the
+    response itself. A child of the main conversation loads the main records before the response
+    through its fork-context-ref and copies the response. Either way the response is kept through
+    the helper call, as Claude Code keeps the response with the call that starts one of its forks.
+    """
+    assert invocation.source_bytes is not None
+    data = invocation.source_bytes
+    offset = invocation.response_offset
+    tail = decode_transcript_records(data[offset:], invocation.transcript, data.count(b"\n", 0, offset) + 1)
+    kept, unanswered = helper_response_copy(tail, invocation)
+    prefix = (
+        decode_transcript_records(data[:offset], invocation.transcript)
+        if invocation.source_id is not None else []
+    )
+    chained = [record for record in kept if isinstance(record.get("uuid"), str)]
+    boundary_uuid = chained[-1]["uuid"] if chained else invocation.boundary_uuid
+    helper = next(
+        (record for record in kept if record.get("uuid") == invocation.assistant_uuid), None,
+    )
+    template = helper if helper is not None else invocation.template_record or {}
+    history = CopiedHistory(
+        prefix + kept, boundary_uuid, template, len(tail) - len(kept), unanswered,
+        next_prompt_snapshot(data, invocation.transcript, offset, helper, invocation.source_id)
+        if helper is not None else None,
+    )
+    return CallerSelection(invocation.source_id, invocation.transcript, invocation, history)
 
 
 def agent_id_from_filename(path: Path) -> str:
@@ -1219,50 +1255,6 @@ def caller_invocation_id(required: bool = False) -> str | None:
     return value
 
 
-def has_finished_prepare_call(path: Path, invocation_id: str) -> bool:
-    """Whether the transcript holds a Bash call that assigns the invocation id to a prepare
-    command and has its result."""
-    data = path.read_bytes()
-    for _, record in matching_records(data, invocation_id, path):
-        message = record.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        if record.get("type") != "assistant" or not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") != "Bash":
-                continue
-            tool_input = block.get("input")
-            command = tool_input.get("command") if isinstance(tool_input, dict) else None
-            tool_id = block.get("id")
-            if (
-                not isinstance(tool_id, str) or not tool_id or not isinstance(command, str)
-                or not command_invokes_prepare(command, None, invocation_id)
-            ):
-                continue
-            if any(tool_id in message_tool_result_ids(result)
-                   for _, result in matching_records(data, tool_id, path)):
-                return True
-    return False
-
-
-def refuse_reused_invocation(invocation_id: str, transcripts: Iterable[Path]) -> None:
-    """A child's copy keeps the prepare call that created it, with the command and its
-    invocation id. Running that command again would prepare another child from the child."""
-    for path in transcripts:
-        try:
-            finished = has_finished_prepare_call(path, invocation_id)
-        except (OSError, UsageError):
-            # Caller discovery reads the same transcripts and reports these failures.
-            continue
-        if finished:
-            raise UsageError(
-                f"invocation id {invocation_id} belongs to a prepare call that has already "
-                f"finished, in {path}. A prepare command copied from a transcript must not be "
-                "repeated: that call has prepared its agent, and if you are that agent, your "
-                "task is the directive you were sent."
-            )
-
-
 def discover_prepare_caller(
     args: argparse.Namespace,
     parent_jsonl: Path,
@@ -1280,10 +1272,6 @@ def discover_prepare_caller(
         source_id, source_path = selected
         source_is_explicit = bool(args.from_agent_id or args.from_agent_name)
         invocation_id = caller_invocation_id(required=not source_is_explicit)
-        if invocation_id is not None:
-            refuse_reused_invocation(
-                invocation_id, [parent_jsonl, *(path for _, path in transcript_candidates)],
-            )
         invocations = active_prepare_invocations(
             source_path, source_id, args.description, invocation_id,
             None if source_is_explicit else time.time() - CALLER_INVOCATION_MAX_AGE_SECONDS,
@@ -1307,8 +1295,8 @@ def discover_prepare_caller(
             )
             if last_message is None:
                 raise UsageError(f"source agent {source_id} has no sidechain messages")
-            snapshot = WorkerSnapshot(records, last_message["uuid"], last_message, 0, [])
-        return CallerSelection(source_id, source_path, invocation, snapshot)
+            history = CopiedHistory(records, last_message["uuid"], last_message, 0, [])
+        return CallerSelection(source_id, source_path, invocation, history)
 
     invocation_id = caller_invocation_id(required=True)
     timeout = float(args.caller_discovery_timeout)
@@ -1320,9 +1308,6 @@ def discover_prepare_caller(
     deadline = time.monotonic() + timeout
     started_wall = time.time()
     read_errors: dict[Path, str] = {}
-    refuse_reused_invocation(
-        invocation_id, [parent_jsonl, *(path for _, path in transcript_candidates)],
-    )
 
     def scan_transcript(path: Path, source_id: str | None) -> list[PrepareInvocation]:
         try:
@@ -1422,7 +1407,8 @@ def prepare_worker_agent(
     args: argparse.Namespace,
     source_id: str,
     source_path: Path,
-    snapshot: WorkerSnapshot,
+    history: CopiedHistory,
+    directive: str,
 ) -> dict[str, Any]:
     description, agent_name, agent_id = agent_identity(args)
     model, fork_another_model, cache_warning = fork_model_settings(args)
@@ -1436,36 +1422,13 @@ def prepare_worker_agent(
     if source_id == agent_id:
         raise UsageError("source and target agent ids must differ")
 
-    copied = copy_worker_records(snapshot.records, source_id, agent_id)
+    copied = copy_worker_records(history.records, source_id, agent_id)
     reference = next(
         (record for record in reversed(copied)
          if record.get("type") == "fork-context-ref" and record.get("agentId") == agent_id),
         None,
     )
-    # Resuming drops an assistant record whose calls lack results, so every call of the copied
-    # response gets one before the bootstrap, and the prompt snapshot that the source writes
-    # after those results follows them. The new records chain one after another, which leaves
-    # the bootstrap as the only one that is not the parent of another record.
-    boundary_records: list[dict[str, Any]] = []
-    parent_uuid = snapshot.boundary_uuid
-    for call in snapshot.unanswered_calls:
-        boundary_records.append(make_call_result(
-            agent_id, session_id, parent_uuid, snapshot.template_record, call,
-        ))
-        parent_uuid = boundary_records[-1]["uuid"]
-    if snapshot.next_prompt_snapshot is not None:
-        attachment, copied_snapshot = snapshot.next_prompt_snapshot
-        boundary_records.append(make_prompt_snapshot(
-            agent_id, parent_uuid, copied_snapshot, attachment,
-        ))
-        parent_uuid = boundary_records[-1]["uuid"]
-    boundary_records.append(make_worker_child_seed(
-        agent_id,
-        session_id,
-        parent_uuid,
-        snapshot.template_record,
-        include_fork_boilerplate=reference is None,
-    ))
+    boundary_records = child_records(agent_id, session_id, history, directive)
     target_records = copied + boundary_records
     transcript_bytes = b"".join(json_line(record) for record in target_records)
     source_metadata = read_agent_metadata(source_path)
@@ -1491,15 +1454,15 @@ def prepare_worker_agent(
         "source_agent_id": source_id,
         "copied_sidechain_records": sum(record.get("type") != "fork-context-ref" for record in copied),
         "snapshot_boundary_records": len(boundary_records),
-        "dropped_active_records": snapshot.dropped_records,
-        "answered_tool_use_ids": [call.tool_use_id for call in snapshot.unanswered_calls],
+        "dropped_active_records": history.dropped_records,
+        "answered_tool_use_ids": [call.tool_use_id for call in history.unanswered_calls],
         "parent_session_id": session_id,
         "parent_last_uuid": (
             reference.get("parentLastUuid") if reference is not None else None
         ),
         "jsonl": str(jsonl_path),
         "meta": str(meta_path),
-        "send_message": {"to": agent_id, "message": "<directive>"},
+        "send_message": {"to": agent_id, "message": START_MESSAGE},
     }
 
 
@@ -1550,21 +1513,44 @@ def prepare_agent(args: argparse.Namespace) -> dict[str, Any]:
         projects_root=projects_root,
     )
     if args.fresh:
+        if args.directive is not None or args.directive_file is not None:
+            raise UsageError("--fresh takes its assignment by SendMessage, not --directive")
         return prepare_fresh_agent(args, parent_jsonl, session_id)
+    directive = read_directive(args)
     subagents_directory = parent_jsonl.parent / session_id / "subagents"
     selection = discover_prepare_caller(args, parent_jsonl, subagents_directory)
     if selection.source_id is None:
-        return prepare_main_agent(args, selection)
+        return prepare_main_agent(args, selection, directive)
     if args.parent_last_uuid:
         raise UsageError("--parent-last-uuid is valid only when preparing from main")
-    if selection.worker_snapshot is None:
+    if selection.copy is None:
         raise UsageError("caller discovery did not provide the worker's history")
     return prepare_worker_agent(
         args,
         selection.source_id,
         selection.transcript,
-        selection.worker_snapshot,
+        selection.copy,
+        directive,
     )
+
+
+def read_directive(args: argparse.Namespace) -> str:
+    """The child's directive, from --directive or from the file --directive-file names."""
+    if args.directive is not None:
+        directive = args.directive
+    elif args.directive_file is not None:
+        try:
+            directive = Path(args.directive_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            raise UsageError(f"cannot read --directive-file {args.directive_file}: {error}") from error
+    else:
+        raise UsageError(
+            "a child needs its directive: pass --directive TEXT or --directive-file PATH; the "
+            "copy ends with it, and SendMessage only starts the child"
+        )
+    if not directive.strip():
+        raise UsageError("the directive must not be empty")
+    return directive.strip("\n")
 
 
 def workflow_directory(
@@ -1924,6 +1910,15 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument(
         "--parent-last-uuid",
         help="explicit main transcript UUID; valid only when preparing from main",
+    )
+    directive = prepare.add_mutually_exclusive_group()
+    directive.add_argument(
+        "--directive",
+        help="the child's directive, which ends its copy as in Claude Code's own forks",
+    )
+    directive.add_argument(
+        "--directive-file",
+        help="read the child's directive from this file",
     )
     add_parent_options(prepare)
     prepare.set_defaults(handler=prepare_agent)
