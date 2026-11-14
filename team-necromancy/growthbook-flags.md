@@ -245,8 +245,6 @@ cache:
 `tengu_mossy_squid`, `tengu_toasty_beacon`, `tengu_plaid_kettle`,
 `tengu_mellow_kestrel`, `tengu_peaceful_origami`, `tengu_parallel_sunrise`.
 
-Compared with 2.1.314 (33 names), 2.1.323 adds 51 names and drops
-`tengu_cobalt_plinth_orpine`, `tengu_enchanted_nest` and `tengu_zippy_harbor`.
 The flags edited by hand in Juraj's cache that 2.1.323 still reads
 (`tengu_tidy_frost`, `tengu_compact_cache_prefix`,
 `tengu_saffron_credits_only_tiers`, `tengu_saffron_lattice`) are not in the set;
