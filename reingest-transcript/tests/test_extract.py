@@ -995,6 +995,22 @@ class IntervalTests(unittest.TestCase):
             {"r": "calls", "x": [{"i": 2, "n": "Read", "d": "file_path=/a"}]},
             {"i": 5, "r": "user", "t": "second prompt"}])
 
+    def test_an_interval_copied_from_a_pseudocompaction_counts_against_the_budget(self):
+        objects = self.chain()
+        path, breaks = extract.active_path([dict(o) for o in objects])
+        by_uuid = {o["uuid"]: o for o in objects}
+        intervals = extract.split_intervals(path, by_uuid)
+        renderer = extract.Renderer(path, breaks, by_uuid, extract.DEFAULT_TOPICS, 300, "stub")
+        k_of = {iv["start"]: iv["k"] for iv in intervals}
+        copied = renderer.summary_sizes(intervals[1], k_of)["u1"]
+        self.assertGreater(copied, extract.BYTES_PER_TOKEN)
+        # Interval 2's own records fit in the budget, and with interval 1, which interval 2's
+        # pseudocompaction contains, they do not.
+        budget = (renderer.size(intervals[1]) + copied) // extract.BYTES_PER_TOKEN - 1
+        rendered, contained_in, kept = extract.limit_intervals(intervals, renderer, {2}, {1: 2},
+                                                               budget=budget)
+        self.assertEqual((rendered, kept), ({2}, {2}))
+
     def test_last_1_keeps_the_newest_interval_and_budget_1_keeps_none(self):
         rendered, stdout = render(self.chain(), "--intervals", "all", "--last", "1")
         self.assertEqual(rendered[0]["intervals"], [3])

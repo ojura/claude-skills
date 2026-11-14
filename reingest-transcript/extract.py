@@ -926,11 +926,12 @@ def limit_intervals(intervals, renderer, rendered, contained_in, last=None, budg
     interval in `keep` is kept even past a limit."""
     copied = {k for k, c in contained_in.items() if c in rendered}
     included = sorted(set(rendered) | copied, reverse=True)
+    k_of = {iv["start"]: iv["k"] for iv in intervals}
     total, kept = 0, set()
     for k in included:
         iv = intervals[k - 1]
         size = (renderer.size(iv) if k in rendered else
-                renderer.summary_sizes(intervals[contained_in[k] - 1]).get(iv["start"], 0))
+                renderer.summary_sizes(intervals[contained_in[k] - 1], k_of).get(iv["start"], 0))
         over = ((last is not None and len(kept) >= last)
                 or (budget is not None and (total + size) // BYTES_PER_TOKEN > budget))
         if over and k not in keep:
@@ -1232,15 +1233,16 @@ class Renderer:
         return sum(len(jsonl(rec).encode("utf-8")) for rec in
                    [interval_marker(iv)] + [r for r in self.own(iv) if r is not SUMMARY_RECORDS])
 
-    def summary_sizes(self, iv):
+    def summary_sizes(self, iv, k_of):
         """For the /pseudocompact summary at the head of `iv`, the size in bytes of its records
-        for each interval they belong to, keyed by the interval's start (None for records before
-        the summary's first interval marker)."""
+        for each interval of the conversation they belong to, keyed by the interval's start
+        (None for records before the summary's first interval marker). `k_of` maps each
+        interval's start to its number."""
         sizes, start = collections.Counter(), None
         written = iv["pseudocompact"]
         if written is None or written["head"].get("pseudocompact") != "reingest":
             return sizes
-        for rec in self.summary_records(iv, set(), {}):
+        for rec in self.summary_records(iv, set(), k_of):
             if rec.get("r") == "copied":
                 continue
             if rec.get("r") == "interval":
