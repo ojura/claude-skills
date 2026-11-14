@@ -22,7 +22,7 @@ SendMessage({to: "<agent_id>", message: "<self-contained assignment>"})
 
 `--fresh` requires an explicit model ID and creates a regular `general-purpose` agent with one bootstrap message. It does not inherit conversation history, copy a worker transcript, or read the parent transcript's contents. Its model is stored in the agent metadata and remains selected on later `SendMessage` resumes. Prepare fresh workers through this command rather than calling the Python publisher functions yourself.
 
-The helper uses `CLAUDE_CODE_SESSION_ID` to locate the session that owns the new agent. `--session-id` and `--parent-jsonl` can select that session explicitly; they do not supply context in fresh mode. Fresh preparation does not use caller discovery, so it needs neither an invocation ID nor an active Bash tool call. `--from-main`, `--from-agent-id`, `--from-agent-name`, `--parent-last-uuid` and `--fork-another-model` do not apply to `--fresh`.
+The helper uses `CLAUDE_CODE_SESSION_ID` to locate the session that owns the new agent. `--session-id` and `--parent-jsonl` can select that session explicitly; they do not supply context in fresh mode. Fresh preparation does not use caller discovery, so it needs neither an invocation ID nor an active Bash tool call. `--from-main`, `--from-agent-id`, `--from-agent-name`, `--parent-last-uuid`, `--fork-another-model`, `--directive` and `--directive-file` do not apply to `--fresh`.
 
 ### Reuse project grounding
 
@@ -36,19 +36,48 @@ For Claude workers, another pattern to test is one-hour caching for the groundin
 
 Omit `--fresh` when the task needs inherited context. A fork keeps its parent's model. For a different model, prepare a fresh worker and provide its assignment explicitly.
 
-For every automatic fork call, choose a fresh 32-character lowercase hexadecimal invocation ID. Put its literal value in the environment assignment in the same Bash tool call. Choose the value yourself; never ask the user for it or reuse the example below. The helper refuses an ID that a finished prepare call in the session already used.
+For every automatic fork call, choose a fresh 32-character lowercase hexadecimal invocation ID. Put its literal value in the environment assignment in the same Bash tool call. Choose the value yourself; never ask the user for it or reuse the example below.
 
 ```bash
 SUPER_SUBAGENT_INVOCATION_ID=7c5e3f4918a2d6b04e9f1a7c3d8b2650 \
   python3 /home/juraj/claude-skills/super-subagent/scripts/super_subagent.py prepare \
-  "DESCRIPTION"
+  "DESCRIPTION" --directive "DIRECTIVE"
 ```
 
-Then start it:
+The directive is the child's whole task. Pass it with `--directive TEXT`, or write it to a file and pass `--directive-file PATH` when it is long or holds quotes. Then start the child:
 
 ```text
-SendMessage({to: "<agent_id>", message: "<directive>"})
+SendMessage({to: "<agent_id>", message: "Begin your directive. It is your only task."})
 ```
+
+The child's transcript ends as Claude Code ends one of its own forks: with the response that called the helper, the helper call answered "This call started a fork, and that fork is you. The call's other work and its result belong to the parent.", and then the fork boilerplate and "Your directive: " with the directive. The start message only starts the child; `prepare` prints it in `send_message`.
+
+### The directive and the start message
+
+Claude Code delivers a `SendMessage` to a stopped agent as a message sent while the agent was working. From the main conversation it reads "The coordinator sent a message while you were working: ... Address this before completing your current task."; from an agent, it is an agent-message envelope that ends "After completing your current task, decide whether/how to respond". The child's history starts with the parent's own instructions, the brief. When the directive arrived in that frame, children took the brief as the current task that the frame names, and after the directive they ran the brief's steps that their history showed as not done, the helper among them. With the directive in the transcript and a start message that names it as the only task, the frame's current task is the directive.
+
+Live runs on 2.1.323 with Haiku, each in a fresh session whose brief had a worker, or the main conversation for a fork of it, run a command and then the helper. The main conversation started the child unless noted, and the directive was a single command:
+
+- copy ending before the helper call, directive by `SendMessage`: 2 of 2 children ran the helper again; started by the worker, 0 of 2;
+- helper call kept and answered, directive by `SendMessage`: 0 of 8 ran the helper again, 4 of them started by the worker. When the brief had a step after the helper call, 3 of 6 ran that step; started by the worker, 0 of 2; with a bootstrap saying that the brief is the parent's and the next message is the task, 1 of 2;
+- directive in the copy: 0 of 19 ran a step of the brief. 17 of the briefs had a step after the helper call, 3 of the children were started by the worker, and 16 were started with "Begin.";
+- fork of the main conversation whose copy ends before the helper's response: with the directive by `SendMessage`, 1 of 2 ran the whole brief again, the helper included; with the directive in the copy and the start message "Begin.", 1 of 2 ran the brief's first step. In both of those runs, the main conversation had made its first command and the helper call in one response, which the copy left out;
+- fork of the main conversation with the response copied, the call answered and the directive in the copy: with the start message "Begin.", 2 of 5 ran the step after the helper call; with "Begin your directive. It is your only task.", 0 of 10, 4 of them with the first command and the helper call in one response;
+- fork of the main conversation prepared with `--from-main`, whose copy ends before the helper call, with the directive in the copy and "Begin your directive. It is your only task.": 0 of 3.
+
+The children said what they took as their task. A child whose copy ended before the helper call, in its thinking after the directive arrived by `SendMessage`:
+
+> I only ran `echo hello` so far, so that step is still outstanding.
+>
+> I'm going to run the echo command the user asked for, then the prepare command from the earlier directive, since the user's current message says to take care of both before finishing the task.
+
+A child with the call kept and answered, asked afterwards what it had taken as its task:
+
+> My task was therefore to run `echo child-ran`, report its output in one line, and then finish the original steps from the user's first message.
+
+A fork of the main conversation with its copy ending as described above, started with "Begin your directive. It is your only task.":
+
+> It sat in the user's turn, and the coordinator's follow-up said to begin that directive and treat it as my only task. That made me read the earlier instructions as superseded, though I did not verify that claim.
 
 The helper never edits the parent or source transcript. New files use mode `0600` and are published with atomic no-replace hard links, so a destination created concurrently is not overwritten. Ordinary errors and handled signals remove files published by the failed invocation. SIGKILL or power loss between the two file publications can still leave one file because the helper has no recovery journal.
 
@@ -56,7 +85,7 @@ The helper never edits the parent or source transcript. New files use mode `0600
 
 Without `--fresh`, `prepare` selects its source automatically:
 
-- From the main conversation, it writes `fork-context-ref` plus a seed sidechain message. Claude Code loads the main prefix from the session JSONL.
+- From the main conversation, it writes a `fork-context-ref` to the record before the helper's response, through which Claude Code loads the main prefix from the session JSONL, and then that response through the helper call as the child's records, the answered call and the fork message. With an explicit `--from-main` or `--parent-last-uuid` boundary, the fork message follows the reference directly.
 - From an existing worker, it copies the recorded history through the running helper call, answers that call, and retargets its `agentId` fields. It retains the original UUIDs, prompt IDs and root `fork-context-ref` when one exists. General-purpose and specialized workers without that record are also supported.
 
 The helper identifies the caller from the exact active assistant response containing the unresolved Bash invocation. It parses shell command positions rather than matching arbitrary argument text, checks the main transcript, top-level workers, and workflow workers, and requires the invocation ID from the helper's environment assignment to match the recorded command. A recent interrupted call therefore cannot be selected while the current tool call is still being written. Automatic selection also requires a parseable timestamp written no more than ten seconds before this helper process started. It waits up to five seconds by default for Claude Code to publish the current tool call, then requires exactly one caller.
@@ -83,7 +112,7 @@ Any caller can prepare a child from another worker's completed context:
 
 ```bash
 python3 /home/juraj/claude-skills/super-subagent/scripts/super_subagent.py prepare \
-  "Continue their investigation" \
+  "Continue their investigation" --directive "DIRECTIVE" \
   --from-agent-id aSOURCE_AGENT_ID
 ```
 
@@ -103,21 +132,9 @@ When the caller is a worker, `prepare` copies its recorded history in file order
 
 The loader reads each agent file separately and selects messages and fork references by `agentId`. The copy therefore keeps the original `uuid`, `promptId`, `parentUuid`, `logicalParentUuid`, `sourceToolAssistantUUID`, and compaction references. It also keeps non-message records, repeated records, historical interrupted exchanges, and the recorded order of blocks and results. It does not sort, repair, or relink historical turns.
 
-The helper copies a worker's history through its active invocation, so the child sees the call that created it. The copy holds every record from the start of the file through the helper call's record. Of the records written after it, the copy holds the rest of the same response, the results of that response's calls and any record that one of these names as its parent; records of the worker's next turn are left out. Each call of that response without a result in the copy gets one, in the words Claude Code 2.1.323 writes into the history of its own forks: the helper call's result is "This call started a fork, and that fork is you. The call's other work and its result belong to the parent.", and every other call's is "This is the parent's call, not yours. It may not have run yet, and its result goes to the parent." These results are required: when Claude Code resumes an agent, it drops an assistant record whose calls have no results. The added records chain one after another and end with the bootstrap, so the bootstrap is the record Claude Code resumes from. An explicitly selected source without a matched helper invocation is copied through the end of the file, and the child's instruction attaches to its last recorded user or assistant message. The source file stays unchanged.
+The helper copies a worker's history through its active invocation, so the child sees the call that created it. The copy holds every record from the start of the file through the helper call's record. Of the records written after it, the copy holds the rest of the same response, the results of that response's calls and any record that one of these names as its parent; records of the worker's next turn are left out. Each call of that response without a result in the copy gets one, in the words Claude Code 2.1.323 writes into the history of its own forks: the helper call's result is "This call started a fork, and that fork is you. The call's other work and its result belong to the parent.", and every other call's is "This is the parent's call, not yours. It may not have run yet, and its result goes to the parent." These results are required: when Claude Code resumes an agent, it drops an assistant record whose calls have no results. The added records chain one after another and end with the fork message, the boilerplate followed by "Your directive: " and the directive, so the fork message is the record Claude Code resumes from. An explicitly selected source without a matched helper invocation is copied through the end of the file, and the fork message attaches to its last recorded user or assistant message. The source file stays unchanged.
 
-Every child prepared from a worker receives a final user-role bootstrap after the copied history:
-
-> You are the child created by the parent's completed execution of the
-> super-subagent workflow.
->
-> Everything before this message is inherited reference.
-> Execute the following directive from the parent yourself.
-
-It tells the child that the helper call above it, answered as the call that started a fork, was the step that created it. A general-purpose or specialized worker without `fork-context-ref` receives the ordinary fork boilerplate in the same bootstrap; its rule against spawning names both the Agent tool and `super_subagent.py prepare`.
-
-The copy keeps the helper call because a child that sees its brief's helper step requested and not run takes that step as its own and runs the helper again, preparing another child. With the call and its result in the copy, no child ran the helper again in nineteen live runs on 2.1.323 with Haiku and Sonnet workers, eight started by the worker and eleven by the main conversation, with general-purpose and fork workers. The children still read the rest of the brief as their own: thirteen of the nineteen reported that the helper call printed no agent id. In one of the eight runs that the worker started, the child took the bootstrap and the worker's message, which follow the helper call's result in the same request message, for tool output and did not follow its directive.
-
-The helper also refuses an invocation ID that a finished prepare call in the session already used, wherever that call is recorded. A child's copy holds the helper call with its invocation ID, so a child that runs the copied command again gets an error saying that a prepare command copied from a transcript must not be repeated, and no agent is prepared. Historical parent links and compaction references are left for the Claude Code loader to interpret. Content that the running model has not written to the transcript cannot be copied.
+Historical parent links and compaction references are left for the Claude Code loader to interpret. Content that the running model has not written to the transcript cannot be copied.
 
 `--parent-last-uuid UUID` selects an earlier complete boundary when the source is the main conversation. It is invalid when the source is a worker.
 
@@ -129,19 +146,21 @@ Claude Code takes the system prompt, the identity line at its head and the decla
 
 With tool search on, a request declares the recorded tools that the agent's tool pool holds, in the recorded order, and defers the pool's other tools, except the ones Claude Code never defers, such as ToolSearch and, while forks are enabled, the Agent tool. Without tool search, it declares the whole pool.
 
-The snapshot does not record the model. A resumed fork runs on the model of the agent that resumes it (`model: inherit`), and its tool pool is that agent's tools. A resumed agent of another type runs on the model in its metadata, and its tool pool is its agent definition applied to the tools that the resumer's permissions and MCP connections allow. The helper therefore writes the source's agent type into the child's metadata. A child of a fork is a built-in fork with `model: inherit`. A child of a general-purpose, specialized or workflow worker takes the source's `agentType`, `isBuiltIn`, `model`, `pickedEffortModel`, `effort`, `requestShape` and `requestNonInteractive`. With `--fork-another-model`, the requested model replaces the source's and `pickedEffortModel` is left out; a child of a fork on another model is a general-purpose agent. A source without readable metadata gets a fork child.
+The snapshot does not record the model. A resumed fork runs on the model of the agent that resumes it (`model: inherit`), and its tool pool is that agent's tools. A resumed agent of another type runs on the model in its metadata, and its tool pool is its agent definition applied to the tools that the resumer's permissions and MCP connections allow. The helper therefore writes the source's agent type into the child's metadata. A child of a fork is a built-in fork with `model: inherit`. A child of a general-purpose, specialized or workflow worker takes the source's `agentType`, `isBuiltIn`, `model`, `pickedEffortModel`, `effort`, `requestShape` and `requestNonInteractive`. With `--fork-another-model`, the requested model replaces the source's and `pickedEffortModel` is left out; a child of a fork on another model is a general-purpose agent. Claude Code writes an agent type into every agent's metadata, and the helper refuses a source whose metadata it cannot read or that does not name an agent type.
+
+The child's `spawnDepth` is one more than the source's. Claude Code records `spawnDepth` for the agents that the Agent tool starts, but not for a skill or slash command that runs as a forked agent in the foreground or for an observer. It starts a forked skill one level deeper than whatever ran it: the agent that the metadata names in `parentAgentId`, or the main conversation, at depth 0, when `parentAgentId` is absent. The helper counts a source without a recorded depth the same way.
 
 In live runs on 2.1.323 with a Haiku main conversation, a child given the fork type in place of its general-purpose Haiku worker's type and started by the main conversation read none of the worker's 28,575-token prefix from the cache without the appended snapshot, because its request sent the main conversation's tools and identity line; with the snapshot, such a child read all of a 28,587-token prefix. With a Sonnet worker, such a child ran on Haiku and read 5,861 tokens of a 30,434-token prefix, and a child with the worker's agent type ran on Sonnet and read all of a 30,440-token prefix.
 
 ### Starting a child so that it reads the cache
 
-Start the child with `SendMessage` from the source worker or from the main conversation. The directive is appended after the copied history, so its text does not change the prefix. The child reads the source's prefix when:
+Start the child with `SendMessage` from the source worker or from the main conversation. The fork message with the directive and the start message follow the copied history, so their text does not change the prefix. The child reads the source's prefix when:
 
 - it starts while the source's cache entries live: five minutes after the source's last request, or one hour where Claude Code requests the one-hour cache for that agent type, which the source's assistant records name in `promptCacheRequested`;
 - for a child of a fork, the resumer runs on the source's model: the source itself, or the conversation the source was forked from, without a model switch since then;
 - the child's tool pool holds the recorded tools, and every tool in it that Claude Code never defers is among them. A general-purpose agent has the Agent tool only below the subagent spawn depth limit (3 unless `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` sets another value), and a resumed agent's tools are chosen at the resumer's depth; when the source is at that limit and forks are enabled, start the child from the source.
 
-To check, compare the child's first assistant record with the source's request that made the helper call: the child's `cache_read_input_tokens` should equal that request's `cache_read_input_tokens` plus `cache_creation_input_tokens`.
+To check, compare the child's first assistant record with the source's request that made the helper call: the child's `cache_read_input_tokens` should equal that request's `cache_read_input_tokens` plus `cache_creation_input_tokens`. In the live runs above, each of the 19 children of workers and 15 forks of the main conversation whose copy ends with the helper's response and the directive read that much. A fork prepared with `--from-main` has the fork message right after the main conversation's records, and in three runs it read the prompt of the main conversation's request before that one: 41,690 tokens each time, where the request that made the helper call had 41,813 to 41,822.
 
 Thinking blocks in the copied history can still cut the read short, and the helper cannot prevent it. The API can drop thinking blocks of the copied history from the child's request; it reports each drop in its response as `thinking_dropped` with reason `prefix_binding_mismatch`, and Claude Code writes a `thinking_drop` attachment before the next assistant record. In live runs on 2.1.323 with Haiku, the API kept the thinking block of the response that called the helper in every run, and it dropped thinking blocks of earlier responses in three runs: two of those children read only 17,309 of 30,639 and 17,728 of 91,132 tokens, and the third, whose only dropped block was the source's last earlier one, read 92,236 tokens. Claude Code's own forks and agents get such drops too: on 2.1.323, a fork's request with 68 of its 180 thinking blocks dropped read 18,516 tokens from the cache and wrote 719,394.
 
@@ -152,7 +171,7 @@ The default for a child of the main conversation or of a fork is a built-in fork
 ```bash
 SUPER_SUBAGENT_INVOCATION_ID=REPLACE_WITH_FRESH_32_HEX_DIGITS \
   python3 /home/juraj/claude-skills/super-subagent/scripts/super_subagent.py prepare \
-  "Review the proxy retirement tests"
+  "Review the proxy retirement tests" --directive "Review the proxy retirement tests and report the failures"
 ```
 
 For a non-Claude model, use the fresh-worker command above: `prepare --fresh --model gpt-6.1-sol`. The regular `Agent` tool accepts only Claude model choices; this helper stores the requested provider model ID in regular-agent metadata.
@@ -206,7 +225,7 @@ python3 /home/juraj/claude-skills/super-subagent/scripts/super_subagent.py \
   --model gpt-5.6-sol
 ```
 
-When the source metadata has `isFork: true` or `agentType: fork`, the top-level metadata copy removes `isFork`, uses `agentType: general-purpose`, and stores the selected model so Claude Code preserves it on later resumes. If publication fails partway through several agents, the helper removes every destination created by that invocation and leaves preexisting matching links unchanged.
+When the source metadata has `isFork: true`, the top-level metadata copy removes `isFork`, uses `agentType: general-purpose`, and stores the selected model so Claude Code preserves it on later resumes. If publication fails partway through several agents, the helper removes every destination created by that invocation and leaves preexisting matching links unchanged.
 
 Continue a linked agent with:
 

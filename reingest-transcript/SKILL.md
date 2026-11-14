@@ -108,8 +108,7 @@ A session started before the links were made loads them after `/reload-plugins`.
 A worker's transcript keeps the framing that the harness and super-subagent put around messages; the rendering keeps the words and drops the framing:
 - "The user sent a new message while you were working:" and its closing paragraph: a `user` record, `queued`.
 - "The coordinator sent a message while you were working:" and "Address this before completing your current task.": a `team` record from `coordinator`, `queued`.
-- `<fork-boilerplate>`: a one-line `meta` record; a directive after it in the same message ("Your directive: ...") is a `team` record from `parent`. super-subagent's seed ("Your directive is the following user message.") is the `meta` record alone.
-- super-subagent's child bootstrap ("You are the child created by the parent's completed execution of the super-subagent workflow.", with its line breaks, alone or after the fork boilerplate of a child whose source had no `fork-context-ref`): a one-line `meta` record saying that the records above it are a copy of the parent worker's history.
+- `<fork-boilerplate>`: a one-line `meta` record; a directive after it in the same message ("Your directive: ...") is a `team` record from `parent`. super-subagent ends each child's copy with the same message.
 - A task notification's "[SYSTEM NOTIFICATION - NOT USER INPUT]" preamble: dropped; the notification is a `task` record.
 
 ## Pseudocompacting a transcript that is not running
