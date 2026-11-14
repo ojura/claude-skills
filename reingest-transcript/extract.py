@@ -582,14 +582,7 @@ COORDINATOR_MID_TURN = "The coordinator sent a message while you were working:\n
 MID_TURN_TAILS = ("\n\nThis is how Claude Code surfaces messages the user sends mid-turn",
                   "\n\nAddress this before completing your current task.")
 FORK_BOILERPLATE_RE = re.compile(r"\A<fork-boilerplate>.*?</fork-boilerplate>\s*", re.S)
-DIRECTIVE_FOLLOWS = "Your directive is the following user message."
 DIRECTIVE_PREFIX = "Your directive:"
-# super-subagent's WORKER_CHILD_BOOTSTRAP (super_subagent.py), which it writes with line
-# breaks; matched with any whitespace between its words.
-CHILD_BOOTSTRAP = ("You are the child created by the parent's completed execution of the "
-                   "super-subagent workflow.\n\nEverything before this message is inherited "
-                   "reference.\nExecute the following directive from the parent yourself.")
-CHILD_BOOTSTRAP_RE = re.compile(r"\A" + r"\s+".join(map(re.escape, CHILD_BOOTSTRAP.split())) + r"\s*")
 LOCAL_COMMAND_RE = re.compile(
     r"\A\s*<command-name>(.*?)</command-name>\s*(?:<command-message>.*?</command-message>\s*)?"
     r"(?:<command-args>(.*?)</command-args>\s*)?\Z", re.S)
@@ -597,8 +590,6 @@ LOCAL_OUTPUT_RE = re.compile(r"\A\s*<local-command-(stdout|stderr)>(.*?)</local-
 LOCAL_CAVEAT_RE = re.compile(r"\A\s*<local-command-caveat>.*?</local-command-caveat>\s*\Z", re.S)
 FRAMING_STUBS = {
     "fork": "[[fork boilerplate left out]]",
-    "bootstrap": ("[[super-subagent's bootstrap message left out; the records above are a copy "
-                  "of the parent worker's history]]"),
 }
 
 
@@ -606,10 +597,8 @@ def unwrap(text):
     """A message's own words and the framing around them, as (words, framing). framing is
     "mid-turn" (the user's or the coordinator's message delivered while the worker ran), "fork"
     (a fork's boilerplate, with the parent's directive after it when the directive came in the
-    same message), "bootstrap" (super-subagent's bootstrap message for a child copied from a
-    worker, with the parent's directive after it when the directive came in the same message),
-    "command" (a slash command the user ran, as `/name args`, or its output), "caveat" (the
-    harness's note before a command's records; the whole text is framing) or None."""
+    same message), "command" (a slash command the user ran, as `/name args`, or its output),
+    "caveat" (the harness's note before a command's records; the whole text is framing) or None."""
     for prefix in (USER_MID_TURN, COORDINATOR_MID_TURN):
         if text.startswith(prefix):
             words = text[len(prefix):]
@@ -622,19 +611,9 @@ def unwrap(text):
     m = FORK_BOILERPLATE_RE.match(text)
     if m:
         rest = text[m.end():].strip()
-        # super-subagent's seed for a child of a worker without a fork-context-ref puts its
-        # bootstrap after the boilerplate, where a directive would otherwise be.
-        boot = CHILD_BOOTSTRAP_RE.match(rest)
-        if boot:
-            return rest[boot.end():].strip(), "bootstrap"
-        if rest == DIRECTIVE_FOLLOWS:
-            rest = ""
-        elif rest.startswith(DIRECTIVE_PREFIX):
+        if rest.startswith(DIRECTIVE_PREFIX):
             rest = rest[len(DIRECTIVE_PREFIX):].strip()
         return rest, "fork"
-    boot = CHILD_BOOTSTRAP_RE.match(text)
-    if boot:
-        return text[boot.end():].strip(), "bootstrap"
     # A slash command the user ran, its output, and the caveat the harness puts before them.
     m = LOCAL_COMMAND_RE.match(text)
     if m:
