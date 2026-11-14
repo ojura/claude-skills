@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -572,13 +573,18 @@ class MessageSourceTests(unittest.TestCase):
             turn("a2", "s1", "assistant", "continuing"),
         ]
         rendered = turns(run_cli(objects)[0])
-        self.assertEqual(rendered[2], {"i": 3, "r": "summary", "t": summary})
+        # The summary is the fourth line of the transcript, after the boundary.
+        self.assertEqual(rendered[2], {"i": 4, "r": "summary", "t": summary})
 
 
-def asst(uuid, parent, *blocks, **extra):
-    """An assistant record whose content is the given blocks."""
+def asst(uuid, parent, *blocks, message_id=None, **extra):
+    """An assistant record whose content is the given blocks. The records of one response share
+    its message id."""
+    message = {"role": "assistant", "content": list(blocks)}
+    if message_id is not None:
+        message["id"] = message_id
     return {"uuid": uuid, "parentUuid": parent, "type": "assistant", "isSidechain": False,
-            "message": {"role": "assistant", "content": list(blocks)}, **extra}
+            "message": message, **extra}
 
 
 def text(t):
@@ -638,27 +644,30 @@ class TopicTests(unittest.TestCase):
     LONG = "/home/juraj/src/a-worktree-with-a-long-name-20261113/reingest-transcript/extract.py"
 
     def objects(self):
+        # One response (M1) writes its thinking, its text and two calls, each block as its own
+        # record, as Claude Code writes them; a second response (M2) answers after the results.
         return [
             turn("u1", None, "user", "look at the files", origin={"kind": "human"}),
-            asst("a1", "u1", {"type": "thinking", "thinking": "list first", "signature": "s"}),
-            asst("a2", "a1", text("Listing them.")),
-            asst("a3", "a2", call("c1", "Bash", command="ls -la", description="List the files")),
-            asst("a4", "a3", call("c2", "Read", limit=40, file_path=self.LONG)),
+            asst("a1", "u1", {"type": "thinking", "thinking": "list first", "signature": "s"},
+                 message_id="M1"),
+            asst("a2", "a1", text("Listing them."), message_id="M1"),
+            asst("a3", "a2", call("c1", "Bash", command="ls -la", description="List the files"),
+                 message_id="M1"),
+            asst("a4", "a3", call("c2", "Read", limit=40, file_path=self.LONG), message_id="M1"),
             result("r1", "a4", "c1", "a.py\nb.py"),
             result("r2", "r1", "c2", "x" * 500, error=True),
-            asst("a5", "r2", text("Done.")),
+            asst("a5", "r2", text("Done."), message_id="M2"),
         ]
 
     def test_default_topics_show_each_calls_description_or_else_its_arguments(self):
         rendered, _ = render(self.objects(), "--intervals", "all")
-        body = [{k: v for k, v in r.items() if k != "i"} for r in turns(rendered)]
         read_args = "file_path=%s limit=40" % self.LONG
-        self.assertEqual(body, [
-            {"r": "user", "t": "look at the files"},
-            {"r": "asst", "t": "Listing them."},
-            {"r": "calls", "x": [{"n": "Bash", "d": "List the files"},
-                                 {"n": "Read", "d": read_args[:79] + "…"}]},
-            {"r": "asst", "t": "Done."},
+        self.assertEqual(turns(rendered), [
+            {"i": 1, "r": "user", "t": "look at the files"},
+            {"i": 3, "r": "asst", "t": "Listing them."},
+            {"r": "calls", "x": [{"i": 4, "n": "Bash", "d": "List the files"},
+                                 {"i": 5, "n": "Read", "d": read_args[:79] + "…"}]},
+            {"i": 8, "r": "asst", "t": "Done."},
         ])
         self.assertEqual(rendered[0]["topics"], ["user", "assistant", "tool-call-descr"])
 
@@ -666,7 +675,7 @@ class TopicTests(unittest.TestCase):
         rendered, _ = render(self.objects(), "--intervals", "all",
                              "--topics", "tool-calls,tool-results", "--cap", "20")
         [calls] = [r for r in rendered if r["r"] == "calls"]
-        self.assertEqual(calls["x"][0], {"n": "Bash", "id": "c1",
+        self.assertEqual(calls["x"][0], {"i": 4, "n": "Bash", "id": "c1",
                                          "in": {"command": "ls -la", "description": "List the files"},
                                          "out": "a.py\nb.py"})
         self.assertEqual(calls["x"][1]["in"]["file_path"],
@@ -726,6 +735,156 @@ class ParallelCallTests(unittest.TestCase):
         rendered, _ = render(self.objects(), "--intervals", "all", "--topics", "tool-results")
         [calls] = [r for r in rendered if r["r"] == "calls"]
         self.assertEqual([c["out"] for c in calls["x"]], ["A", "B", "C", "D"])
+
+
+class CallsRecordTests(unittest.TestCase):
+    """A calls record holds the tool calls of one response, the assistant records that share a
+    message id, under every set of topics. Each record and each call has as `i` the number of
+    the transcript line that holds it."""
+
+    TOPIC_SETS = ("user,assistant,tool-call-descr", "tool-calls", "tool-call-descr",
+                  "tool-results", "tool-calls,tool-results", "assistant,tool-calls", "all")
+
+    def objects(self):
+        # M1 writes text and two calls; M2 and M3 each make one call without text, so no text
+        # is rendered between M1's calls and theirs; a typed message comes before M4, which
+        # thinks before its call. M5 has text between its two calls, which responses do not
+        # write, since they write their text first; it shows that such text ends a calls record
+        # under every set of topics.
+        return [
+            turn("u1", None, "user", "look around", origin={"kind": "human"}),      # line 1
+            asst("t1", "u1", text("Looking."), message_id="M1"),                     # line 2
+            asst("c1", "t1", call("id1", "Read", file_path="/a"), message_id="M1"),  # line 3
+            asst("c2", "c1", call("id2", "Read", file_path="/b"), message_id="M1"),  # line 4
+            result("r1", "c1", "id1", "A"),                                          # line 5
+            result("r2", "c2", "id2", "B"),                                          # line 6
+            asst("c3", "r2", call("id3", "Bash", command="ls", description="List"),
+                 message_id="M2"),                                                   # line 7
+            result("r3", "c3", "id3", "C"),                                          # line 8
+            asst("c4", "r3", call("id4", "Read", file_path="/d"), message_id="M3"),  # line 9
+            result("r4", "c4", "id4", "D"),                                          # line 10
+            turn("u2", "r4", "user", "go on", origin={"kind": "human"}),             # line 11
+            asst("k5", "u2", {"type": "thinking", "thinking": "one more"},
+                 message_id="M4"),                                                   # line 12
+            asst("c5", "k5", call("id5", "Read", file_path="/e"), message_id="M4"),  # line 13
+            result("r5", "c5", "id5", "E"),                                          # line 14
+            asst("c6", "r5", call("id6", "Read", file_path="/f"), message_id="M5"),  # line 15
+            asst("t6", "c6", text("And one more."), message_id="M5"),                # line 16
+            asst("c7", "t6", call("id7", "Read", file_path="/g"), message_id="M5"),  # line 17
+            result("r6", "c6", "id6", "F"),                                          # line 18
+            result("r7", "c7", "id7", "G"),                                          # line 19
+            asst("a8", "r7", text("Done."), message_id="M6"),                        # line 20
+        ]
+
+    def test_each_response_has_its_own_calls_record_under_every_set_of_topics(self):
+        for topics in self.TOPIC_SETS:
+            rendered, _ = render(self.objects(), "--intervals", "all", "--topics", topics)
+            groups = [[c["i"] for c in r["x"]] for r in rendered if r["r"] == "calls"]
+            self.assertEqual(groups, [[3, 4], [7], [9], [13], [15], [17]], topics)
+
+    def test_each_record_has_the_line_that_holds_it(self):
+        objects = self.objects()
+        rendered, _ = render(objects, "--intervals", "all", "--topics", "all")
+        lines = {r.get("i") for r in rendered} | {c["i"] for r in rendered if r["r"] == "calls"
+                                                   for c in r["x"]}
+        self.assertEqual(sorted(i for i in lines if i is not None),
+                         [1, 2, 3, 4, 7, 9, 11, 12, 13, 15, 16, 17, 20])
+        for r in rendered:
+            for c in r.get("x", []):
+                self.assertEqual(objects[c["i"] - 1]["message"]["content"][0]["id"], c["id"])
+            if r["r"] in ("user", "asst"):
+                self.assertEqual(json.dumps(objects[r["i"] - 1]).count(r["t"]), 1)
+
+    def test_a_record_keeps_its_line_when_the_transcript_grows(self):
+        before, _ = render(self.objects()[:12], "--intervals", "all")
+        after, _ = render(self.objects(), "--intervals", "all")
+        numbered = lambda rendered: [(r["r"], r.get("i"), [c["i"] for c in r.get("x", [])])
+                                     for r in turns(rendered)]
+        self.assertEqual(numbered(after)[:len(numbered(before))], numbered(before))
+
+    def test_markdown_shows_each_records_line_and_each_calls_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "session.jsonl"
+            output = Path(directory) / "turns.md"
+            source.write_text("".join(json.dumps(r) + "\n" for r in self.objects()))
+            subprocess.run([sys.executable, str(SCRIPT), str(source), str(output),
+                            "--intervals", "all", "--format", "md"], check=True,
+                           capture_output=True)
+            markdown = output.read_text()
+        self.assertIn("--- [2] asst\nLooking.\n\n--- calls\n  [3] Read: file_path=/a\n"
+                      "  [4] Read: file_path=/b\n\n--- calls\n  [7] Bash: List\n", markdown)
+
+
+class PageTests(unittest.TestCase):
+    """The report cuts each rendered interval that is larger than a page into line ranges of at
+    most PAGE_TOKENS, for the Read tool's offset and limit."""
+
+    PAGE = extract.PAGE_TOKENS * extract.BYTES_PER_TOKEN
+
+    def run_report(self, objects, *args):
+        """(the output's lines as bytes, stdout) of a rendering of every interval."""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "session.jsonl"
+            output = Path(directory) / "turns.out"
+            source.write_text("".join(json.dumps(r) + "\n" for r in objects))
+            completed = subprocess.run([sys.executable, str(SCRIPT), str(source), str(output),
+                                        "--intervals", "all", *args],
+                                       check=True, text=True, capture_output=True)
+            return output.read_bytes().split(b"\n")[:-1], completed.stdout
+
+    def pages_of(self, stdout, k):
+        row = next(line for line in stdout.splitlines() if line.startswith("  %2d  " % k)
+                   and "~" in line and "opened" not in line and "tok" not in line)
+        return [(int(lo), int(hi or lo)) for lo, hi in re.findall(r"(\d+)(?:-(\d+))? ~", row[6:])]
+
+    def messages(self, count, size):
+        return [turn("u%d" % n, "u%d" % (n - 1) if n else None, "user", "%d " % n + "w" * size,
+                     origin={"kind": "human"}) for n in range(count)]
+
+    def test_pages_are_consecutive_line_ranges_and_a_line_larger_than_a_page_is_its_own(self):
+        page = self.PAGE
+        sizes = [page // 2, page // 2, 1, page // 3, 2 * page, 10]
+        self.assertEqual(extract.pages(sizes, 1, 6),
+                         [(1, 2, page // 2 * 2), (3, 4, 1 + page // 3), (5, 5, 2 * page),
+                          (6, 6, 10)])
+        self.assertEqual(extract.pages(sizes, 3, 4), [(3, 4, 1 + page // 3)])
+
+    def test_the_report_lists_the_pages_of_an_interval_larger_than_a_page(self):
+        lines, stdout = self.run_report(self.messages(12, self.PAGE // 5))
+        self.assertIn("rendered: lines 2-14, ", stdout)
+        self.assertIn(", 3 pages", stdout)
+        self.assertIn("PAGES of at most", stdout)
+        cut = self.pages_of(stdout, 1)
+        self.assertEqual(cut[0][0], 2)
+        self.assertEqual(cut[-1][1], 14)
+        for (lo, hi), (next_lo, _) in zip(cut, cut[1:]):
+            self.assertEqual(next_lo, hi + 1)
+        for lo, hi in cut:
+            self.assertLessEqual(sum(len(line) + 1 for line in lines[lo - 1:hi]), self.PAGE)
+        self.assertEqual(len(cut), 3)
+
+    def test_a_line_larger_than_a_page_is_named(self):
+        objects = self.messages(3, self.PAGE // 4)
+        objects[1]["message"]["content"] = "w" * (self.PAGE * 3 // 2)
+        _, stdout = self.run_report(objects)
+        # Line 2 is the interval marker, line 4 the large message.
+        self.assertEqual(self.pages_of(stdout, 1), [(2, 3), (4, 4), (5, 5)])
+        self.assertIn("  Line 4 is larger than a page, so the Read tool shows only its start",
+                      stdout)
+
+    def test_an_interval_that_fits_in_a_page_is_not_cut(self):
+        _, stdout = self.run_report(self.messages(3, 100))
+        self.assertNotIn("PAGES", stdout)
+        self.assertNotIn("pages", stdout)
+
+    def test_markdown_pages_cut_a_record_between_its_lines(self):
+        objects = self.messages(1, 0)
+        objects[0]["message"]["content"] = "\n".join(["w" * 99] * (self.PAGE * 2 // 100))
+        lines, stdout = self.run_report(objects, "--format", "md")
+        cut = self.pages_of(stdout, 1)
+        self.assertGreater(len(cut), 1)
+        for lo, hi in cut:
+            self.assertLessEqual(sum(len(line) + 1 for line in lines[lo - 1:hi]), self.PAGE)
 
 
 class IntervalTests(unittest.TestCase):
@@ -819,6 +978,22 @@ class IntervalTests(unittest.TestCase):
         [copied] = [r for r in rendered if r["r"] == "copied"]
         self.assertEqual(copied["holds"], [1])
         self.assertNotIn(None, [r.get("k") for r in rendered if r["r"] == "interval"])
+
+    def test_copied_records_keep_the_lines_their_summary_wrote(self):
+        p1_body = [{"r": "interval", "k": 1, "start": "u1"},
+                   {"i": 1, "r": "user", "t": "first prompt"},
+                   {"r": "calls", "x": [{"i": 2, "n": "Read", "d": "file_path=/a"}]}]
+        objects = [
+            turn("u1", None, "user", "first prompt", origin={"kind": "human"}),
+            asst("a1", "u1", call("id1", "Read", file_path="/a"), message_id="M1"),
+            *pseudo("B1", "a1", "P1", ["u1"], p1_body),
+            turn("u2", "P1", "user", "second prompt", origin={"kind": "human"}),
+        ]
+        rendered, _ = render(objects, "--intervals", "live")
+        self.assertEqual([r for r in rendered if r["r"] in ("user", "calls")], [
+            {"i": 1, "r": "user", "t": "first prompt"},
+            {"r": "calls", "x": [{"i": 2, "n": "Read", "d": "file_path=/a"}]},
+            {"i": 5, "r": "user", "t": "second prompt"}])
 
     def test_last_1_keeps_the_newest_interval_and_budget_1_keeps_none(self):
         rendered, stdout = render(self.chain(), "--intervals", "all", "--last", "1")

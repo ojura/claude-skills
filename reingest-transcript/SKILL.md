@@ -32,11 +32,11 @@ python3 -P -B ~/.claude/skills/reingest-transcript/extract.py <agent-ID.jsonl> /
   - `tool-results`: each call's result, cut to `--cap` characters.
   When both `tool-calls` and `tool-call-descr` are given, `tool-calls` applies, since the full input includes the description.
 - `--intervals` says which intervals to render: `missing`, `live`, `all`, and numbers or ranges such as `3` or `2-4`, 1 being the oldest. The default is `missing` for `--scope main` and `missing,live` for `--scope sidechain`, because a worker's records are read by a successor, whose context does not include them. See Intervals below.
-- `--last N` keeps only the newest N of the selected intervals, counting those it renders and those it copies from a pseudocompaction; `--budget TOKENS` keeps the newest that fit in that many tokens (four bytes to a token).
+- `--last N` keeps only the newest N of the selected intervals, counting those it renders and those it copies from a pseudocompaction; `--budget TOKENS` keeps the newest that fit in that many tokens, at two bytes to a token, as every size the script gives.
 - `--meta stub|drop|keep` says what happens to text the harness adds as a user message, an `isMeta` user record without a sender, such as a skill's contents: `stub` (the default) shortens it to its first line, `drop` leaves it out, and `keep` keeps it whole, for when that text is itself what you need. A single skill load can be over a thousand lines. A local command's caveat is left out in every mode.
 - `--format jsonl` (default) or `--format md`, the records as plain text, each under a banner line, for reading by eye.
 
-Read the gaps first if the report lists any, then the INTERVALS table, then the lines it points to. Each rendered interval's line range comes with its size in tokens; the `Read` tool reads at most about 25k tokens per call, so read a large interval in pages with `offset` and `limit`.
+Read the gaps first if the report lists any, then the INTERVALS table, then the lines it points to. Each rendered interval's line range comes with its size in tokens. The `Read` tool reads at most 25k tokens per call, so for each rendered interval larger than 20k tokens the PAGES list at the end of the report gives the line ranges to read, one `Read` call with `offset` and `limit` each.
 
 ## Output records
 One JSON record per line:
@@ -44,12 +44,14 @@ One JSON record per line:
 ```json
 {"r":"head","scope":"main","topics":["user","assistant","tool-call-descr"],"intervals":[3,4],"of":5,"src":"..."}
 {"r":"interval","k":3,"start":"<uuid>","opened":"compaction (auto)","from":"...","to":"..."}
-{"i":1,"r":"summary","t":"This session is being continued ..."}
-{"i":2,"r":"user","t":"..."}
-{"i":3,"r":"asst","t":"..."}
-{"i":4,"r":"calls","x":[{"n":"Bash","d":"List the skills repo"},{"n":"Read","d":"file_path=/home/juraj/x.py limit=40"}]}
-{"i":5,"r":"team","queued":true,"msgs":[{"from":"navines-lead","addr":"uds:/run/user/1000/cc-socks/42.sock","mode":"bypass","t":"..."}]}
+{"i":1188,"r":"summary","t":"This session is being continued ..."}
+{"i":1190,"r":"user","t":"..."}
+{"i":1193,"r":"asst","t":"..."}
+{"r":"calls","x":[{"i":1194,"n":"Bash","d":"List the skills repo"},{"i":1195,"n":"Read","d":"file_path=/home/juraj/x.py limit=40"}]}
+{"i":1199,"r":"team","queued":true,"msgs":[{"from":"navines-lead","addr":"uds:/run/user/1000/cc-socks/42.sock","mode":"bypass","t":"..."}]}
 ```
+
+`i` is the number of the line of the transcript (`src`) that holds the record, counted as `sed -n '<i>p'` counts them, and in a calls record each call has the `i` of its `tool_use`. It does not depend on the topics, the intervals or the format, and Claude Code only appends to a transcript, so a call or a message has the same `i` in every rendering of the transcript and can be looked up in one rendering by its `i` from another. `sed -n '<i>p' <src>` prints the record whole; a call's result is in the later record whose `tool_result` names the call's id. A record copied from a pseudocompaction keeps the `i` that its summary wrote. Records that the script writes itself, such as an interval marker or a break note, do not have one.
 
 `r` says what a record is:
 - **user**: text the user typed.
@@ -58,7 +60,7 @@ One JSON record per line:
 - **meta**: text the harness adds, by default shortened to its first line.
 - **sys**: interrupt markers, local slash commands and their output, a subagent's brief, and other text the harness adds.
 - **asst**: the model's text. **think**: its thinking.
-- **calls**: a run of tool calls in `x`: `n` the tool, `d` its description or else its arguments, `id` and `in` its id and input, `out` its result, and `err` true when the result is an error, as the topics ask.
+- **calls**: the tool calls of one response, whose records share a `message.id`, under every set of topics. Each call in `x` has `i`, the line of its `tool_use`, `n` the tool, `d` its description or else its arguments, `id` and `in` its id and input, `out` its result, and `err` true when the result is an error, as the topics ask.
 - **summary**: a compaction's summary.
 - **interval**: where an interval starts; `"resumed": true` where its own records go on after records copied from a pseudocompaction.
 - **copied**: where the records copied from a pseudocompaction summary start; `holds` lists their intervals.
@@ -85,7 +87,7 @@ When this skill is used by hand in the conversation, the intervals it read back 
 ```
 - `--help` (also `-h` or `help`) says what the command does and lists the options.
 - `--agent ID` writes the pseudocompaction into that subagent's transcript instead, for its next resume (see Pseudocompacting a subagent).
-- With no options it renders `missing,live`, which comes to every interval, newest first: the live interval, which the compaction takes out of the context; each interval that an earlier pseudocompaction contains, copied from that pseudocompaction's summary; and every other interval, rendered from the transcript. It keeps the newest of them that fit together in half of the room the context has, so the conversation has the other half to go on in. The room is the auto-compaction threshold (the context window when auto-compaction is off) less what stays when the messages go: the system prompt, tools, memory files and the rest. Each interval is measured as it renders under the chosen topics, so `--topics user` fits more of them. The live interval stays even when it takes more than half of the room.
+- With no options it renders `missing,live`, which comes to every interval, newest first: the live interval, which the compaction takes out of the context; each interval that an earlier pseudocompaction contains, copied from that pseudocompaction's summary; and every other interval, rendered from the transcript. It keeps the newest of them that fit together in half of the room the context has, so the conversation has the other half to go on in. The room is the auto-compaction threshold (the context window when auto-compaction is off) less what stays when the messages go: the system prompt, tools, memory files and the rest. Each interval is measured as it renders under the chosen topics, at two bytes to a token (see the sizes under How the conversation is followed), so `--topics user` fits more of them. The live interval stays even when it takes more than half of the room.
 - `--last N` keeps the newest N intervals instead, and an explicit `--intervals` keeps what it names; a rendering larger than the whole room is then refused, and the answer names the `--last` that fits.
 - `--truncate` replaces the context with a short notice.
 - `--dry-run` shows what the context would hold, with the INTERVALS table, and changes nothing.
@@ -140,11 +142,14 @@ A message that arrives while a turn is running is not written as a user message.
 The report on stdout:
 - **Gaps in the rendering**, printed only when the rendering lacks part of the conversation: each message whose parent was never written, each loop that leaves earlier messages out, and each compaction in the file whose parent links do not lead to the rendered conversation. A compaction listed there is not in any interval, so the file has more history than the table describes. A compaction on a branch the conversation left, whose links lead back to the rendered conversation, is not a gap.
 - **Repaired compactions**, printed when the rendering crossed a compaction whose parent links loop: for each, how many kept messages it has and which record they follow.
-- **INTERVALS**, one line per interval: what opened it, the times of its first and last records, its own size (its records as JSONL, without records copied from a pseudocompaction), and whether it is rendered (with its lines in the output and their size, copied records included), contained in the pseudocompaction that opened a later interval, live, or left out.
+- **INTERVALS**, one line per interval: what opened it, the times of its first and last records, its own size (its records as JSONL, without records copied from a pseudocompaction), and whether it is rendered (with its lines in the output, their size, copied records included, and the number of its pages when it has more than one), contained in the pseudocompaction that opened a later interval, live, or left out.
+- **PAGES**, printed when a rendered interval is larger than 20k tokens: for each such interval, the line ranges that cut it into pages of at most 20k tokens, each with its size. A single line larger than that is a page of its own, and the list names it, since the `Read` tool shows only the start of such a line. `--format md` breaks a record's text at its own line breaks, and a smaller `--cap` shortens tool inputs and results.
+
+Every size is in tokens at two bytes to a token, the estimate Claude Code itself makes for a `.jsonl` file. The `Read` tool counts tokens with the API instead. By that count, renderings with the default topics have 2.2 to 2.5 bytes to a token, so the sizes here are 10 to 25% above what the `Read` tool counts for them; renderings of tool results with `--cap 0` have 1.9 to 2.3, from 5% below to 12% above; `--format md` has 2.5 to 2.6. A page of 20k tokens therefore comes to at most about 21k by the `Read` tool's count, within its 25k.
 
 ## Gotchas
 - **Read the gaps before trusting the table.** If the report lists any, the rendering lacks part of the conversation.
-- **A line is a whole message, so the line count does not predict the read size.** Use the sizes in the table.
+- **A line is a whole message, so the line count does not predict the read size.** Use the sizes in the table and the ranges in PAGES.
 - **To compare a worker with its replacement, render each one.** Sidechain mode renders one worker; compare decisions, file paths, hashes, unfinished checks, rejected approaches, and pending messages yourself.
 - A `fork-context-ref` has no UUID and no `parentUuid`. It is reported as the point where the inherited conversation ends, and the parent links do not pass through it.
 - A running session's transcript keeps growing, so counts change between runs.

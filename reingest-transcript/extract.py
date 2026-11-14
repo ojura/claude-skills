@@ -30,20 +30,24 @@ Both render like other messages, marked `queued: true`. `<system-reminder>` bloc
 Output is JSONL by default, one record per line:
     {"r": "head", "scope": "main", "topics": [...], "intervals": [3, 4], ...}
     {"r": "interval", "k": 3, "start": "<uuid>", "opened": "compaction (auto)", ...}
-    {"i": 12, "r": "user", "t": "..."}
-    {"i": 13, "r": "team", "msgs": [{"from": "cli-ux", "idle": "available"}]}
-    {"i": 14, "r": "asst", "t": "..."}
-    {"i": 15, "r": "calls", "x": [{"n": "Bash", "d": "List the skills repo"}]}
+    {"i": 1203, "r": "user", "t": "..."}
+    {"i": 1207, "r": "team", "msgs": [{"from": "cli-ux", "idle": "available"}]}
+    {"i": 1210, "r": "asst", "t": "..."}
+    {"r": "calls", "x": [{"i": 1211, "n": "Bash", "d": "List the skills repo"}]}
 `r` says what a record is: user (typed by the user), team (a message from another agent: a
 teammate, a peer session or subagent, or a fork's coordinator), task (a task notification), meta
 (text the harness adds, by default shortened to its first line), sys (other user-role text, such
 as interrupt markers, slash commands and their output, and a worker's brief), asst (the model's
-text), think (its thinking), calls (a run of tool calls, with their results when asked for),
-summary (a compaction's summary), interval (where an interval starts), copied (where the records
-copied from a /pseudocompact summary start), break (where a record's parent link could not be
-followed as recorded, and what the rendering did instead). `queued: true` marks a message that
-arrived while a turn was running. `--format md` writes the records as plain text, each under a
-banner line.
+text), think (its thinking), calls (the tool calls of one response, with their results when
+asked for), summary (a compaction's summary), interval (where an interval starts), copied (where
+the records copied from a /pseudocompact summary start), break (where a record's parent link
+could not be followed as recorded, and what the rendering did instead). `queued: true` marks a
+message that arrived while a turn was running. `--format md` writes the records as plain text,
+each under a banner line.
+
+`i` is the number of the transcript line that holds a record, and in a calls record each call
+has the `i` of its tool_use. It is the same in every rendering of the transcript, whatever the
+topics, the intervals or the format, and `sed -n '<i>p' <transcript>` prints that record.
 
 Topics, `--topics` (comma-separated, or `all`; default user,assistant,tool-call-descr):
     user             the user role's text: typed prompts, other agents' messages, task
@@ -80,11 +84,13 @@ After a summary line, the report on stdout lists the gaps in the rendering, if t
 message whose parent was never written, a loop in the parent links that leaves earlier messages
 out, and a compaction whose parent links do not lead to the rendered conversation. Then it lists
 the compactions whose parent links loop back to them, and where the rendering placed the messages
-each of them kept. The INTERVALS table at the end gives what opened each interval, when it ran,
-its own size and whether it is rendered. The own size counts the interval's own records as JSONL,
+each of them kept. The INTERVALS table then gives what opened each interval, when it ran, its
+own size and whether it is rendered. The own size counts the interval's own records as JSONL,
 without records copied from a pseudocompaction; a rendered interval's status also gives its lines
-in the output and their size, copied records included. The Read tool reads at most about 25k
-tokens per call, so read a large interval in pages with offset and limit.
+in the output and their size, copied records included. Sizes are in tokens, BYTES_PER_TOKEN bytes
+to a token. The Read tool reads at most 25k tokens per call, so the PAGES list at the end cuts
+each rendered interval that is larger than PAGE_TOKENS into line ranges of at most that size, to
+read with offset and limit.
 """
 import argparse
 import collections
@@ -104,10 +110,20 @@ TOOL_TOPICS = ("tool-calls", "tool-call-descr", "tool-results")
 # and the records that structure the rendering (head, interval, copied, summary, break) always stay.
 KIND_TOPIC = {"user": "user", "team": "user", "task": "user", "meta": "user", "sys": "user",
               "asst": "assistant", "think": "thinking"}
-NUMBERED = set(KIND_TOPIC) | {"calls", "summary"}
+# The kinds of records that render the transcript's messages, which the report counts.
+MESSAGE_KINDS = set(KIND_TOPIC) | {"calls", "summary"}
 DESCR_WIDTH = 80
 # The first characters of a summary /pseudocompact wrote. Its second line is its head record.
 MARKER = "[pseudocompact] "
+# How many bytes of a rendering make a token, for every size the report gives, for --budget, and
+# for /pseudocompact, which fits a summary in the room the context has. Claude Code estimates a
+# .jsonl file at 2 characters to a token. The Read tool counts with the API, which finds 2.2 to
+# 2.5 bytes to a token in renderings with the default topics and 1.9 to 2.3 in renderings of
+# tool results.
+BYTES_PER_TOKEN = 2
+# The report cuts each rendered interval into pages of at most this many tokens. The Read tool
+# reads at most 25k tokens per call, as the API counts them.
+PAGE_TOKENS = 20000
 
 
 def parse_topics(text):
@@ -183,19 +199,29 @@ def records(line):
     return out
 
 
+# The key under which load() stores the number of a record's line in the transcript, 1 being the
+# first line, as `sed -n` counts them. Claude Code's own keys do not start with an underscore.
+LINE = "_line"
+
+
 def load(path):
     """The transcript's records, and the numbers of the lines that were skipped because they are
-    not valid JSON, such as a line cut off when the process writing it was killed."""
+    not valid JSON, such as a line cut off when the process writing it was killed. Each record
+    has its line number under LINE; the rendering gives it as `i`."""
     objs, skipped = [], []
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8", newline="\n") as fh:
         for n, line in enumerate(fh, 1):
             line = line.strip()
             if not line:
                 continue
             try:
-                objs.extend(records(line))
+                found = records(line)
             except Exception:
                 skipped.append(n)
+                continue
+            for rec in found:
+                rec[LINE] = n
+            objs.extend(found)
     return objs, skipped
 
 
@@ -691,6 +717,12 @@ def source_of(node, text, origin, is_meta, command_mode):
     return "sys", None, None
 
 
+def numbered(rec, line):
+    """`rec` with `i`, the number of the transcript line it comes from, as its first field, or
+    `rec` itself when the line is not known, as for a record that a test builds in memory."""
+    return rec if line is None else {"i": line, **rec}
+
+
 def clip(v, cap):
     """`v` with every string cut to `cap` characters; a `cap` of 0 keeps them whole."""
     if cap <= 0:
@@ -900,7 +932,7 @@ def limit_intervals(intervals, renderer, rendered, contained_in, last=None, budg
         size = (renderer.size(iv) if k in rendered else
                 renderer.summary_sizes(intervals[contained_in[k] - 1]).get(iv["start"], 0))
         over = ((last is not None and len(kept) >= last)
-                or (budget is not None and (total + size) // 4 > budget))
+                or (budget is not None and (total + size) // BYTES_PER_TOKEN > budget))
         if over and k not in keep:
             break
         kept.add(k)
@@ -959,8 +991,9 @@ class Renderer:
                 if r.get("uuid") in self.on_path
                 or r.get("parentUuid") in self.on_path or r.get("parentUuid") in members]
 
-    def call_entry(self, block):
-        entry = {"n": block.get("name", "?")}
+    def call_entry(self, block, line):
+        """One call of a calls record; `line` is the transcript line of its tool_use."""
+        entry = numbered({"n": block.get("name", "?")}, line)
         inp = block.get("input", {})
         if "tool-calls" in self.topics:
             entry["id"] = block.get("id")
@@ -975,9 +1008,47 @@ class Renderer:
                     entry["err"] = True
         return entry
 
+    def response(self, o):
+        """The records that the response of the assistant record `o` renders to, in order: its
+        thinking, its text, and a calls record for its tool calls. The calls of one response
+        are one calls record under every set of topics, and the calls of two responses are never
+        in the same record. A response writes its thinking and text before its calls; text or
+        thinking between two calls would end a calls record, under every set of topics."""
+        out, calls = [], []
+
+        def end_calls():
+            if calls:
+                out.append({"r": "calls", "x": list(calls)})
+                calls.clear()
+
+        for record in self.response_of(o):
+            part = (record.get("message") or {}).get("content")
+            blocks = ([{"type": "text", "text": part}] if isinstance(part, str)
+                      else part if isinstance(part, list) else [])
+            line = record.get(LINE)
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt in ("text", "thinking"):
+                    t = (SR.sub("", b.get("text") or "") if bt == "text"
+                         else b.get("thinking") or "").strip()
+                    if not t:
+                        continue
+                    end_calls()
+                    if bt == "text" and "assistant" in self.topics:
+                        out.append(numbered({"r": "asst", "t": t}, line))
+                    elif bt == "thinking" and "thinking" in self.topics:
+                        out.append(numbered({"r": "think", "t": t}, line))
+                elif bt == "tool_use":
+                    self.tools[b.get("name", "?")] += 1
+                    if any(t in self.topics for t in TOOL_TOPICS):
+                        calls.append(self.call_entry(b, line))
+        end_calls()
+        return out
+
     def turn(self, o):
-        """The records one transcript record renders to, in order; a tool call comes back as
-        ("call", entry) for the caller to gather into a calls record."""
+        """The records one transcript record renders to, in order."""
         found = turn_of(o)
         if found is None:
             # Records that are not turns: ai-title, file-history-snapshot, mode, and attachments
@@ -985,28 +1056,12 @@ class Renderer:
             return []
         role, content, origin, is_meta, command_mode = found
         if role == "assistant":
-            out, blocks = [], []
-            for record in self.response_of(o):
-                part = (record.get("message") or {}).get("content")
-                blocks += ([{"type": "text", "text": part}] if isinstance(part, str)
-                           else part if isinstance(part, list) else [])
-            for b in blocks:
-                if not isinstance(b, dict):
-                    continue
-                bt = b.get("type")
-                if bt == "text" and "assistant" in self.topics:
-                    t = SR.sub("", b.get("text") or "").strip()
-                    if t:
-                        out.append({"r": "asst", "t": t})
-                elif bt == "thinking" and "thinking" in self.topics:
-                    t = (b.get("thinking") or "").strip()
-                    if t:
-                        out.append({"r": "think", "t": t})
-                elif bt == "tool_use":
-                    self.tools[b.get("name", "?")] += 1
-                    if any(t in self.topics for t in TOOL_TOPICS):
-                        out.append(("call", self.call_entry(b)))
-            return out
+            return self.response(o)
+        return [numbered(rec, o.get(LINE))
+                for rec in self.user_turn(o, content, origin, is_meta, command_mode)]
+
+    def user_turn(self, o, content, origin, is_meta, command_mode):
+        """The records a user-role record renders to, without their line numbers."""
         if "user" not in self.topics:
             return []
         texts = []
@@ -1060,36 +1115,25 @@ class Renderer:
         records of a /pseudocompact summary go. Cached per interval."""
         if iv["k"] in self.cache:
             return self.cache[iv["k"]]
-        out, calls = [], []
-
-        def put(rec):
-            if calls:
-                out.append({"r": "calls", "x": list(calls)})
-                calls.clear()
-            if rec is not None:
-                out.append(rec)
-
+        out = []
         head = iv["head"]
         for n, o in enumerate(iv["records"]):
             brk = self.break_at.get(o.get("uuid"))
             if brk:
-                put({"r": "break", "t": break_note(brk)})
+                out.append({"r": "break", "t": break_note(brk)})
             if n == iv["head_pos"] and head is not None:
                 written = iv["pseudocompact"]
                 if written is not None and written["head"].get("pseudocompact") == "reingest":
-                    put(SUMMARY_RECORDS)
+                    out.append(SUMMARY_RECORDS)
                 elif written is not None:
-                    put({"r": "summary", "t": written["line"]})
+                    out.append(numbered({"r": "summary", "t": written["line"]}, head.get(LINE)))
                 else:
-                    put({"r": "summary", "t": SR.sub("", content_text(head)).strip()})
+                    out.append(numbered({"r": "summary",
+                                         "t": SR.sub("", content_text(head)).strip()},
+                                        head.get(LINE)))
             if o is head:
                 continue
-            for rec in self.turn(o):
-                if isinstance(rec, tuple):
-                    calls.append(rec[1])
-                else:
-                    put(rec)
-        put(None)
+            out.extend(self.turn(o))
         self.cache[iv["k"]] = out
         return out
 
@@ -1131,9 +1175,10 @@ class Renderer:
     def under_topics(self, rec):
         """A record copied from a summary, reduced to the current topics, or None when the
         topics leave it out. Such a record has only the parts its original rendering had, so the
-        topics can only remove parts."""
+        topics can only remove parts. It keeps its `i`: the summary was rendered from this
+        transcript, and Claude Code only appends to a transcript, so the line still holds the
+        record."""
         kind = rec.get("r")
-        rec = {k: v for k, v in rec.items() if k != "i"}
         if kind in KIND_TOPIC:
             return rec if KIND_TOPIC[kind] in self.topics else None
         if kind != "calls":
@@ -1142,7 +1187,7 @@ class Renderer:
             return None
         calls = []
         for c in rec.get("x") or []:
-            entry = {"n": c.get("n", "?")}
+            entry = numbered({"n": c.get("n", "?")}, c.get("i"))
             if "tool-calls" in self.topics:
                 entry.update({f: c[f] for f in ("id", "in") if f in c})
                 if "in" not in c and "d" in c:
@@ -1158,9 +1203,9 @@ class Renderer:
         return {**rec, "x": calls}
 
     def assemble(self, intervals, rendered, kept=None):
-        """The records of the rendered intervals in conversation order, numbered, and each
-        interval's (first, last) index in that list. With `kept`, the records copied from
-        summaries are only those of the intervals in `kept`."""
+        """The records of the rendered intervals in conversation order, and each interval's
+        (first, last) index in that list. With `kept`, the records copied from summaries are
+        only those of the intervals in `kept`."""
         k_of = {iv["start"]: iv["k"] for iv in intervals}
         rendered_starts = {intervals[k - 1]["start"] for k in rendered}
         kept_starts = None if kept is None else {intervals[k - 1]["start"] for k in kept}
@@ -1180,11 +1225,6 @@ class Renderer:
                 else:
                     records.append(dict(rec))
             spans[k] = (first, len(records) - 1)
-        i = 0
-        for n, rec in enumerate(records):
-            if rec.get("r") in NUMBERED:
-                i += 1
-                records[n] = {"i": i, **rec}
         return records, spans
 
     def size(self, iv):
@@ -1247,21 +1287,59 @@ def md(rec):
     elif r == "calls":
         for c in rec.get("x", []):
             what = c.get("d") if "d" in c else json.dumps(c.get("in", {}), ensure_ascii=False)
-            lines.append("  %s: %s" % (c.get("n"), what))
+            lines.append("  %s%s: %s" % ("[%s] " % c["i"] if "i" in c else "", c.get("n"), what))
             if "out" in c:
                 lines.append("    -> %s%s" % ("ERROR " if c.get("err") else "", c["out"]))
     elif "t" in rec:
         lines.append(rec["t"])
-    return "--- [%03d] %s%s\n%s\n\n" % (rec.get("i", 0), r, " queued" if rec.get("queued") else "",
-                                        "\n".join(lines))
+    return "--- %s%s%s\n%s\n\n" % ("[%s] " % rec["i"] if "i" in rec else "", r,
+                                   " queued" if rec.get("queued") else "", "\n".join(lines))
 
 
 # ---- reports --------------------------------------------------------------------------------
 
 def ktok(nbytes):
-    """A byte count as estimated tokens, four bytes to a token: `~42k`, `~3.1k`."""
-    tokens = nbytes / 4000
+    """A byte count as estimated tokens, BYTES_PER_TOKEN bytes to a token: `~42k`, `~3.1k`."""
+    tokens = nbytes / BYTES_PER_TOKEN / 1000
     return "~%dk" % round(tokens) if tokens >= 10 else "~%.1fk" % tokens
+
+
+def pages(sizes, first, last):
+    """Lines `first` to `last` of the output cut into pages of at most PAGE_TOKENS, as (first
+    line, last line, bytes) for each page; `sizes[n - 1]` is the size of line n in bytes. A line
+    larger than a page is a page of its own."""
+    limit = PAGE_TOKENS * BYTES_PER_TOKEN
+    out, start, total = [], first, 0
+    for n in range(first, last + 1):
+        if n > start and total + sizes[n - 1] > limit:
+            out.append((start, n - 1, total))
+            start, total = n, 0
+        total += sizes[n - 1]
+    out.append((start, last, total))
+    return out
+
+
+def page_lines(paged):
+    """The report's PAGES section: for each rendered interval that is larger than a page, the
+    line ranges of its pages and their sizes; empty when every rendered interval fits in one."""
+    if not paged:
+        return []
+    rows = ["PAGES of at most %s tok, one Read call with offset and limit each:"
+            % ktok(PAGE_TOKENS * BYTES_PER_TOKEN)]
+    over = []
+    for k, cut in sorted(paged.items()):
+        rows.append("  %2d  %s" % (k, ", ".join("%d-%d %s" % (lo, hi, ktok(n)) if hi > lo
+                                                else "%d %s" % (lo, ktok(n))
+                                                for lo, hi, n in cut)))
+        over += [lo for lo, hi, n in cut if n > PAGE_TOKENS * BYTES_PER_TOKEN]
+    if over:
+        one = len(over) == 1
+        rows.append("  Line%s %s %s larger than a page, so the Read tool shows only %s start. "
+                    "--format md breaks a record's text at its own line breaks, and a smaller "
+                    "--cap shortens tool inputs and results."
+                    % ("" if one else "s", ", ".join(map(str, over)), "is" if one else "are",
+                       "its" if one else "their"))
+    return rows
 
 
 def localtime(ts):
@@ -1517,25 +1595,25 @@ def main():
                                       if topic in topics)
         if a.cap <= 0:
             head["tools"] = "%s are whole" % what
-        elif "tool-calls" in topics:
-            head["tools"] = ("%s are cut to %d characters; to read one whole, search the transcript "
-                             "in src for the call's id" % (what, a.cap))
         else:
-            head["tools"] = "%s are cut to %d characters" % (what, a.cap)
+            head["tools"] = ("%s are cut to %d characters. Line i of the transcript in src holds "
+                             "the call with its id and whole input, and the tool_result that names "
+                             "that id holds the whole result" % (what, a.cap))
     write = jsonl if a.format == "jsonl" else md
-    line_of, nbytes, line = [], 0, 1
+    # line_of[n] is the output line that record n starts on (the head record is line 1), and
+    # sizes[n - 1] the size of output line n in bytes, its newline included.
+    line_of, sizes = [], []
     with open(a.out, "w", encoding="utf-8") as f:
         for rec in [head] + records:
             text = write(rec)
-            line_of.append(line)
+            line_of.append(len(sizes) + 1)
             f.write(text)
-            line += text.count("\n")
-            nbytes += len(text.encode("utf-8"))
-    last_line = line - 1
+            sizes += [len(part.encode("utf-8")) + 1 for part in text.split("\n")[:-1]]
+    last_line, nbytes = len(sizes), sum(sizes)
 
     print("scope=%s  topics=%s  intervals %s of %d  records=%d  ->  %s"
           % (a.scope, ",".join(topics), ",".join(str(k) for k in sorted(rendered)) or "none",
-             len(intervals), sum(1 for r in records if r.get("r") in NUMBERED), a.out))
+             len(intervals), sum(1 for r in records if r.get("r") in MESSAGE_KINDS), a.out))
     if renderer.tools:
         print("tool calls:", ", ".join("%s=%d" % kv for kv in renderer.tools.most_common()))
     if a.scope == "sidechain":
@@ -1554,20 +1632,28 @@ def main():
     for text in gaps + repairs:
         print(text)
 
-    # Each rendered interval's place in the output: its lines (the head record is line 1),
-    # and its size in tokens.
-    where = {}
+    # Each rendered interval's place in the output: its lines, its size in tokens, and its
+    # pages when it is larger than one page.
+    where, paged = {}, {}
     for k, (first, last) in spans.items():
         lo = line_of[first + 1]
         hi = line_of[last + 2] - 1 if last + 2 < len(line_of) else last_line
-        size = sum(len(write(r).encode("utf-8")) for r in records[first:last + 1])
-        where[k] = "lines %d-%d, %s tok" % (lo, hi, ktok(size))
+        where[k] = "lines %d-%d, %s tok" % (lo, hi, ktok(sum(sizes[lo - 1:hi])))
+        cut = pages(sizes, lo, hi)
+        if len(cut) > 1:
+            where[k] += ", %d pages" % len(cut)
+            paged[k] = cut
     print()
     print("INTERVALS (%d in the conversation):" % len(intervals))
     for text in interval_table(intervals, renderer, rendered, contained_in, live_in_context, where,
                                limited):
         print(text)
     print("  output: %d lines, %s tok" % (last_line, ktok(nbytes)))
+    rows = page_lines(paged)
+    if rows:
+        print()
+        for text in rows:
+            print(text)
 
 
 if __name__ == "__main__":

@@ -65,8 +65,9 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual((head["r"], head["pseudocompact"], head["holds"]), ("head", "reingest", ["u1"]))
         self.assertIn("r says what it is", head["legend"])
         records = [json.loads(line) for line in lines[2:]]
-        self.assertEqual([(r["r"], r.get("t")) for r in records],
-                         [("interval", None), ("user", "first prompt"), ("asst", "first answer")])
+        self.assertEqual([(r["r"], r.get("i"), r.get("t")) for r in records],
+                         [("interval", None, None), ("user", 1, "first prompt"),
+                          ("asst", 2, "first answer")])
         self.assertIn("the summary holds interval 1 of 1", report["message"])
 
     def test_a_dry_run_prints_the_report_alone(self):
@@ -102,8 +103,11 @@ class SummaryTests(unittest.TestCase):
                       "opened interval 2", report["message"])
         lines = summary.splitlines()
         self.assertEqual(json.loads(lines[1])["holds"], ["u1", "B1"])
-        texts = [r.get("t") for r in map(json.loads, lines[2:]) if "t" in r]
-        self.assertEqual(texts, ["first prompt", "first answer", "second prompt", "second answer"])
+        # The records copied from the first summary keep their lines in the transcript, 1 and
+        # 2; the boundary and the first summary are lines 3 and 4.
+        texts = [(r["i"], r["t"]) for r in map(json.loads, lines[2:]) if "t" in r]
+        self.assertEqual(texts, [(1, "first prompt"), (2, "first answer"), (5, "second prompt"),
+                                 (6, "second answer")])
         # The first summary's records are copied one per line, not as escaped text inside a
         # single record, so the summary does not contain an escaped quote.
         self.assertNotIn('\\"', summary)
@@ -223,9 +227,9 @@ class LimitTests(unittest.TestCase):
         return objects
 
     def test_the_default_keeps_the_newest_intervals_within_half_the_budget(self):
-        # Each interval renders to about 940 tokens. Two of them and the summary's first two
-        # lines come to about 2.1k, within half of 5000; three would come to about 3.1k.
-        report, summary = run(self.session(), "--budget", "5000")
+        # Each interval renders to about 1.9k tokens. Two of them and the summary's first two
+        # lines come to about 4.6k, within half of 10000; three would come to about 6.5k.
+        report, summary = run(self.session(), "--budget", "10000")
         self.assertTrue(report["ok"])
         self.assertIn("intervals 3-4 of 4", report["message"])
         self.assertIn("  left out    intervals 1-2, to keep half of the room free",
@@ -235,24 +239,24 @@ class LimitTests(unittest.TestCase):
                           "rendered", "rendered"])
 
     def test_narrower_topics_fit_more_intervals(self):
-        report, _ = run(self.session(), "--budget", "5000", "--topics", "assistant")
+        report, _ = run(self.session(), "--budget", "10000", "--topics", "assistant")
         self.assertIn("intervals 1-4 of 4,", report["message"])
         self.assertIn("  topics      assistant\n", report["message"])
 
     def test_the_live_interval_stays_when_it_takes_more_than_half_the_room(self):
-        # The live interval renders to about 6.8k tokens: more than half of 9000, but less than
-        # 9000.
-        report, _ = run(self.session(intervals=2, words=3000), "--budget", "9000")
+        # The live interval renders to about 14k tokens: more than half of 18000, but less than
+        # 18000.
+        report, _ = run(self.session(intervals=2, words=3000), "--budget", "18000")
         self.assertTrue(report["ok"])
         self.assertIn("interval 2 of 2", report["message"])
         self.assertIn("  left out    interval 1, to keep half of the room free", report["message"])
 
     def test_a_rendering_larger_than_the_budget_is_refused_and_names_the_last_n_that_fits(self):
-        report, summary = run(self.session(), "--budget", "2500", "--intervals", "all")
+        report, summary = run(self.session(), "--budget", "5000", "--intervals", "all")
         self.assertFalse(report["ok"])
         self.assertIsNone(summary)
         self.assertIn("  fits        --intervals all --last 2, at", report["message"])
-        report, _ = run(self.session(), "--budget", "2500", "--last", "2")
+        report, _ = run(self.session(), "--budget", "5000", "--last", "2")
         self.assertTrue(report["ok"])
         self.assertIn("  left out    intervals 1-2, by --last 2", report["message"])
 

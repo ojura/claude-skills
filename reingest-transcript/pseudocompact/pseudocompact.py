@@ -84,16 +84,18 @@ LEGEND = ("Each line after this one is one JSON record, and r says what it is: u
           "typed), team (a message from another agent), task (a task notification), meta (text "
           "the harness added, by default shortened to its first line), sys (interrupt markers, "
           "slash commands and their output, a subagent's brief, and other text the harness "
-          "added), asst (your text), think (your thinking), calls (a run of tool calls in x, each "
-          "with n the tool, d its description or else its arguments cut to 80 characters, id and "
-          "in its id and input, out its result, and err true when the result is an error), "
+          "added), asst (your text), think (your thinking), calls (the tool calls of one response "
+          "in x, each with i, n the tool, d its description or else its arguments cut to 80 "
+          "characters, id and in its id and input, out its result, and err true when the result "
+          "is an error), "
           "summary (a compaction's summary), interval (where an interval starts, or, with resumed "
           "true, where its own records go on after records copied from an earlier "
           "pseudocompaction), copied (where the records copied from an earlier pseudocompaction "
           "start; holds lists their intervals), break (a note where the rendering could not "
           "follow a message's recorded parent link, or repaired a compaction whose parent links "
-          "loop, saying what it did). queued true marks a message that arrived while a turn was "
-          "running.")
+          "loop, saying what it did). i is the number of the line of the transcript in src that "
+          "holds the record, or in calls the call. queued true marks a message that arrived while "
+          "a turn was running.")
 
 
 # The options of the /pseudocompact command, in the order its help lists them: (flag, value,
@@ -366,7 +368,7 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
 
     summary = summary_of(rendered, contained_in, kept).rstrip("\n")
     nbytes = len(summary.encode("utf-8"))
-    tokens = nbytes // 4
+    tokens = nbytes // extract.BYTES_PER_TOKEN
     table = extract.interval_table(intervals, renderer, rendered, contained_in, False,
                                    limited=limited)
     notes = ["note: skipped line %d of the transcript, which is not valid JSON" % k
@@ -378,21 +380,22 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
     report = {"ok": True, "dry_run": a.dry_run, "tokens": tokens, "budget": budget, "src": source,
               "intervals": [
                   {"k": iv["k"], "opened": iv["opened"], "from": iv["from"], "to": iv["to"],
-                   "tokens": renderer.size(iv) // 4,
+                   "tokens": renderer.size(iv) // extract.BYTES_PER_TOKEN,
                    "status": extract.status_of(iv["k"], n, rendered, contained_in, False, limited)}
                   for iv in intervals]}
 
     # What the report says. run_command() puts "Pseudocompacted:", "Dry run, nothing changed:"
     # or "Not pseudocompacted:" in front of its first line, and write() puts "Pseudocompacted:",
     # "Dry run, nothing written:" or "Not written:".
-    room_value = None if budget is None else "%s tokens%s" % (extract.ktok(budget * 4), room_note)
+    room_value = (None if budget is None else
+                  "%s tokens%s" % (extract.ktok(budget * extract.BYTES_PER_TOKEN), room_note))
     if budget is not None and tokens > budget:
         report["ok"] = False
         fit = None
         for last in range(len(rendered | set(contained_in)) - 1, 0, -1):
             selected, contained, kept_here = limit(last=last)
             size_bytes = len(summary_of(selected, contained, kept_here).encode("utf-8"))
-            if size_bytes // 4 <= budget:
+            if size_bytes // extract.BYTES_PER_TOKEN <= budget:
                 fit = (last, size_bytes)
                 break
         named = "--intervals %s " % a.intervals if a.intervals else ""
