@@ -410,34 +410,72 @@ def agent_identity(args: argparse.Namespace) -> tuple[str, str, str]:
     return description, agent_name, agent_id
 
 
-def read_agent_metadata(transcript_path: Path) -> dict[str, Any] | None:
-    """The metadata file beside an agent transcript, or None when it is missing or unreadable."""
+def read_agent_metadata(transcript_path: Path) -> dict[str, Any]:
+    """The metadata file that Claude Code writes beside every agent transcript."""
     metadata_path = transcript_path.with_name(
         transcript_path.name.removesuffix(".jsonl") + ".meta.json"
     )
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    return metadata if isinstance(metadata, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise UsageError(f"cannot read the agent metadata {metadata_path}: {error}") from error
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("agentType"), str):
+        raise UsageError(f"the agent metadata {metadata_path} does not name an agent type")
+    return metadata
 
 
 def spawn_depth(
-    args: argparse.Namespace, source_metadata: dict[str, Any] | None = None,
-    *, from_worker: bool = False,
+    args: argparse.Namespace,
+    source: tuple[str, dict[str, Any], Path] | None = None,
 ) -> int:
+    """The child's spawn depth: --spawn-depth, or one deeper than its source, which is the main
+    conversation at depth 0 when `source` is None and otherwise (agent id, metadata, the
+    session's subagents directory)."""
     requested = args.spawn_depth
     if requested is not None:
         if requested < 0:
             raise UsageError("--spawn-depth must be non-negative")
         return requested
-    if not from_worker:
+    if source is None:
         return 1
-    source_depth = 1
-    value = (source_metadata or {}).get("spawnDepth")
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        source_depth = value
-    return source_depth + 1
+    return source_spawn_depth(*source) + 1
+
+
+def source_spawn_depth(
+    agent_id: str, metadata: dict[str, Any], subagents_directory: Path,
+) -> int:
+    """An agent's spawn depth, with the main conversation at 0.
+
+    Claude Code records `spawnDepth` for the agents that the Agent tool starts, but not for a
+    skill or slash command that runs as a forked agent in the foreground or for an observer. It
+    starts a forked skill one level deeper than whatever ran it: the agent that the metadata names
+    in `parentAgentId`, or the main conversation when `parentAgentId` is absent. An agent without a
+    recorded depth is counted that way.
+    """
+    levels = 0
+    visited: set[str] = set()
+    candidates: list[tuple[str, Path]] | None = None
+    while True:
+        value = metadata.get("spawnDepth")
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value + levels
+        visited.add(agent_id)
+        levels += 1
+        parent_id = metadata.get("parentAgentId")
+        if not isinstance(parent_id, str) or not parent_id:
+            return levels
+        if parent_id in visited:
+            raise UsageError(f"the parentAgentId links from agent {agent_id} loop back to {parent_id}")
+        if candidates is None:
+            candidates = agent_transcript_candidates(subagents_directory)
+        matches = [path for candidate_id, path in candidates if candidate_id == parent_id]
+        if len(matches) != 1:
+            raise UsageError(
+                f"cannot count the spawn depth of agent {agent_id}: its metadata does not record "
+                f"one, and {subagents_directory} holds {len(matches)} transcripts of its parent "
+                f"{parent_id}, where it needs exactly one"
+            )
+        agent_id, metadata = parent_id, read_agent_metadata(matches[0])
 
 
 # Metadata keys that Claude Code reads when it resumes an agent that is not a fork: whether the
@@ -449,11 +487,12 @@ RESUME_SETTINGS = (
 
 
 def is_fork_metadata(metadata: dict[str, Any]) -> bool:
-    return metadata.get("isFork") is True or metadata.get("agentType") == "fork"
+    # Claude Code writes isFork: true for every built-in fork and resumes such an agent as a fork.
+    return metadata.get("isFork") is True
 
 
 def worker_child_settings(
-    source_metadata: dict[str, Any] | None, model: str, fork_another_model: bool,
+    source_metadata: dict[str, Any], model: str, fork_another_model: bool,
 ) -> dict[str, Any]:
     """The agent type and resume settings of a child copied from a worker.
 
@@ -465,14 +504,11 @@ def worker_child_settings(
     worker of another type therefore takes the source's type and settings, so that it runs on the
     source's model and effort whoever starts it.
     """
-    agent_type = (source_metadata or {}).get("agentType")
-    if source_metadata is None or is_fork_metadata(source_metadata) or not (
-        isinstance(agent_type, str) and agent_type
-    ):
+    if is_fork_metadata(source_metadata):
         if fork_another_model:
             return {"agentType": "general-purpose", "model": model}
         return {"agentType": "fork", "isFork": True, "model": "inherit"}
-    settings: dict[str, Any] = {"agentType": agent_type}
+    settings: dict[str, Any] = {"agentType": source_metadata["agentType"]}
     for key in RESUME_SETTINGS:
         if key in source_metadata:
             settings[key] = source_metadata[key]
@@ -1146,15 +1182,11 @@ def source_agent_from_options(
     args: argparse.Namespace,
     candidates: list[tuple[str, Path]],
 ) -> tuple[str, Path] | None:
-    explicit_id = args.from_agent_id
-    environment_id = os.environ.get("CLAUDE_CODE_AGENT_ID") or os.environ.get(
-        "CLAUDE_AGENT_ID"
-    )
-    if explicit_id or environment_id:
-        source_id = validate_agent_id(explicit_id or environment_id)
+    if args.from_agent_id:
+        source_id = validate_agent_id(args.from_agent_id)
         return select_unique_agent(
             [candidate for candidate in candidates if candidate[0] == source_id],
-            "--from-agent-id" if explicit_id else "the agent environment id",
+            "--from-agent-id",
         )
     if args.from_agent_name:
         matches: list[tuple[str, Path]] = []
@@ -1442,7 +1474,7 @@ def prepare_worker_agent(
         **settings,
         "description": description,
         "name": agent_name,
-        "spawnDepth": spawn_depth(args, source_metadata, from_worker=True),
+        "spawnDepth": spawn_depth(args, (source_id, source_metadata, subagents_directory)),
         "parentAgentId": source_id,
     }
     jsonl_path, meta_path = publish_agent_files(
@@ -1662,7 +1694,7 @@ def same_symlink(destination: Path, source: Path) -> bool:
 def expected_override_metadata(metadata: dict[str, Any], model: str) -> bytes:
     overridden = copy.deepcopy(metadata)
     overridden["model"] = model
-    if overridden.get("isFork") is True or overridden.get("agentType") == "fork":
+    if is_fork_metadata(overridden):
         overridden.pop("isFork", None)
         overridden["agentType"] = "general-purpose"
     return json_line(overridden)
