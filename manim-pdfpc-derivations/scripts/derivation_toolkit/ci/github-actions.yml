@@ -16,6 +16,18 @@ on:
         description: Catalog deck to export to standalone HTML; empty disables that job.
         type: string
         default: ""
+      authoring_dockerfile:
+        description: Optional consumer Dockerfile relative to project, extending the supplied AUTHORING_IMAGE.
+        type: string
+        default: ""
+      authoring_context:
+        description: Build context for the consumer authoring image, relative to project.
+        type: string
+        default: .
+      prepare_command:
+        description: Optional host command from the project directory to stage external sources under RUNNER_TEMP/derivation-cache.
+        type: string
+        default: ""
       source_checks:
         description: Additional project checks inside the authoring container.
         type: string
@@ -71,9 +83,33 @@ jobs:
           file: ${{ inputs.project }}/tools/vendor/manim_pdfpc/derivation_toolkit/ci/assets.Dockerfile
           platforms: linux/amd64
           load: true
-          tags: derivation-assets:ci
+          tags: |
+            derivation-assets:base
+            derivation-assets:ci
           cache-from: type=gha,version=2,scope=derivation-assets
           cache-to: type=gha,version=2,scope=derivation-assets,mode=max,timeout=3m,ignore-error=true
+      - name: Build the consumer authoring image
+        if: inputs.authoring_dockerfile != ''
+        env:
+          AUTHORING_DOCKERFILE: ${{ inputs.authoring_dockerfile }}
+          AUTHORING_CONTEXT: ${{ inputs.authoring_context }}
+          # The Docker driver can use the base loaded into the local image store.
+          BUILDX_BUILDER: default
+        run: |
+          test -f "$GITHUB_WORKSPACE/$PROJECT/$AUTHORING_DOCKERFILE"
+          test -d "$GITHUB_WORKSPACE/$PROJECT/$AUTHORING_CONTEXT"
+          docker build --platform linux/amd64 \
+            --build-arg AUTHORING_IMAGE=derivation-assets:base \
+            --file "$GITHUB_WORKSPACE/$PROJECT/$AUTHORING_DOCKERFILE" \
+            --tag derivation-assets:ci "$GITHUB_WORKSPACE/$PROJECT/$AUTHORING_CONTEXT"
+      - name: Prepare external source inputs
+        if: inputs.prepare_command != ''
+        env:
+          PREPARE_COMMAND: ${{ inputs.prepare_command }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/derivation-cache" "$RUNNER_TEMP/derivation-assets" "$RUNNER_TEMP/derivation-checks"
+          cd "$GITHUB_WORKSPACE/$PROJECT"
+          bash -euc "$PREPARE_COMMAND"
       - name: Test the toolkit, check source exports and build the project
         env:
           SOURCE_CHECKS: ${{ inputs.source_checks }}
@@ -93,6 +129,8 @@ jobs:
             --env SOURCE_CHECKS --env ARTIFACT_CHECKS --env BUILD_COMMAND --env PACKAGE_INPUTS \
             derivation-assets:ci bash -euc '
               export PATH="/opt/manim/bin:$PATH"
+              ffmpeg -version >/dev/null
+              ffprobe -version >/dev/null
               python3 -B -m unittest discover -s tools/vendor/manim_pdfpc/derivation_toolkit/tests \
                 -t tools/vendor/manim_pdfpc -v
               if [[ -n $SOURCE_CHECKS ]]; then bash -euc "$SOURCE_CHECKS"; fi
@@ -164,10 +202,10 @@ jobs:
           python -B -m derivation_toolkit.ci.authoring html \
             --project "$GITHUB_WORKSPACE/$PROJECT" --deck "$HTML_DECK" \
             --assets "$RUNNER_TEMP/derivation-assets" \
-            --output-dir "$RUNNER_TEMP/derivation-html/presentation" "${input_args[@]}"
+            --output-dir "$RUNNER_TEMP/derivation-html/$HTML_DECK-html5" "${input_args[@]}"
           node --test "$toolkit/web/test/"*.test.mjs
           python -B -m derivation_toolkit.verify.browser \
-            --html "$RUNNER_TEMP/derivation-html/presentation/index.html" \
+            --html "$RUNNER_TEMP/derivation-html/$HTML_DECK-html5/index.html" \
             --output-dir "$RUNNER_TEMP/derivation-html/review" --browser chrome --protocol both
           test -s "$RUNNER_TEMP/derivation-html/$HTML_DECK-html5.zip"
       - name: Upload the standalone browser presentation
@@ -311,15 +349,27 @@ jobs:
         with:
           name: ${{ inputs.artifact_name }}-runtime-fixtures
           path: ${{ runner.temp }}/derivation-fixtures
+      - name: Match the runtime account to the runner
+        id: runtime_account
+        run: |
+          uid="$(id -u)"
+          gid="$(id -g)"
+          test "$uid" -gt 0
+          test "$gid" -gt 0
+          printf 'uid=%s\ngid=%s\n' "$uid" "$gid" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
           version: v0.38.2
           driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      - name: Build the minimal runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: ${{ inputs.project }}/tools/vendor/manim_pdfpc/derivation_toolkit
           file: ${{ inputs.project }}/tools/vendor/manim_pdfpc/derivation_toolkit/ci/runtime.Dockerfile
-          build-args: BASE_IMAGE=${{ matrix.image }}
+          build-args: |
+            BASE_IMAGE=${{ matrix.image }}
+            TEST_UID=${{ steps.runtime_account.outputs.uid }}
+            TEST_GID=${{ steps.runtime_account.outputs.gid }}
           platforms: linux/amd64
           load: true
           tags: derivation-runtime:ci
@@ -328,11 +378,13 @@ jobs:
       - name: Exercise the exact relocated package with networking disabled
         env:
           PACKAGE_SUFFIX: ${{ matrix.suffix }}
+          RUNTIME_UID: ${{ steps.runtime_account.outputs.uid }}
+          RUNTIME_GID: ${{ steps.runtime_account.outputs.gid }}
         run: |
           chmod +x "$RUNNER_TEMP/derivation-runtime/$ARTIFACT_NAME$PACKAGE_SUFFIX.appimage"
           mkdir -p "$RUNNER_TEMP/derivation-runtime-checks"
           docker run --rm --network none --platform linux/amd64 \
-            --user "$(id -u):$(id -g)" --workdir /evidence \
+            --user "$RUNTIME_UID:$RUNTIME_GID" --workdir /evidence \
             --mount "type=bind,src=$RUNNER_TEMP/derivation-runtime/$ARTIFACT_NAME$PACKAGE_SUFFIX.appimage,dst=/bundle/presentation.appimage,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/derivation-fixtures/runtime-fixtures.json,dst=/input/fixtures.json,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/derivation-runtime-checks,dst=/evidence" \
