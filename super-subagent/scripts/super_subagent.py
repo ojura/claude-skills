@@ -17,7 +17,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 
 AGENT_ID_RE = re.compile(r"^a(?:[A-Za-z0-9_-]{1,63}-)?[0-9a-f]{16}$")
@@ -765,10 +765,119 @@ SHELL_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 PYTHON_COMMAND_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?")
 
 
+SHELL_KEYWORDS = {
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done",
+    "case", "esac", "select", "function", "{", "}",
+}
+# The characters that end an unquoted here-document delimiter word.
+HEREDOC_WORD_END = " \t\n;&|<>()"
+
+
+def construct_end(command: str, start: int) -> int | None:
+    """The index after the command substitution, backquote substitution or subshell that starts at
+    start, or None when it does not close. Quotes and backslashes are honoured and substitutions may
+    nest; the text inside is not parsed further."""
+    if command[start] == "`":
+        index = start + 1
+        while index < len(command):
+            if command[index] == "\\":
+                index += 2
+                continue
+            if command[index] == "`":
+                return index + 1
+            index += 1
+        return None
+    index = start + (2 if command.startswith("$(", start) else 1)
+    depth = 1
+    quote: str | None = None
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+        elif char == "\\":
+            index += 2
+            continue
+        elif char == "`":
+            inner = construct_end(command, index)
+            if inner is None:
+                return None
+            index = inner
+            continue
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif command.startswith("$(", index):
+                depth += 1
+                index += 1
+        elif char in "\"'":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return None
+
+
+def heredoc_word(command: str, start: int) -> tuple[str, int] | None:
+    """The delimiter of a here-document whose word starts at start, with its quotes removed, and the
+    index after the word; None when there is no word."""
+    delimiter: list[str] = []
+    index = start
+    quote: str | None = None
+    while index < len(command):
+        char = command[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            else:
+                delimiter.append(char)
+        elif char in "\"'":
+            quote = char
+        elif char == "\\" and index + 1 < len(command):
+            delimiter.append(command[index + 1])
+            index += 2
+            continue
+        elif char in HEREDOC_WORD_END:
+            break
+        else:
+            delimiter.append(char)
+        index += 1
+    if quote is not None or index == start:
+        return None
+    return "".join(delimiter), index
+
+
+def skip_heredoc_bodies(command: str, start: int, pending: list[tuple[str, bool]]) -> int:
+    """The index after the bodies of the pending here-documents, which follow the line that ends at
+    start, each up to its delimiter line (with leading tabs removed for <<-). A body without its
+    delimiter line runs to the end of the command, as in bash."""
+    index = start
+    for delimiter, strip_tabs in pending:
+        while True:
+            if index >= len(command):
+                return len(command)
+            newline = command.find("\n", index)
+            line_end = len(command) if newline < 0 else newline
+            line = command[index:line_end]
+            index = len(command) if newline < 0 else newline + 1
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                break
+    return index
+
+
 def shell_command_segments(command: str) -> list[list[str]]:
-    # Keep quotes until command separators and shell assignments are identified.
-    # shlex decodes each word afterwards; quoted operators remain arguments.
+    """The simple commands of command, each a list of words as the shell splits them, with quotes kept
+    until segment_invokes_prepare decodes them. Here-document bodies are skipped. A segment that holds
+    a command substitution, a backquote substitution or a subshell is left out, and so is the text
+    inside them: a command there is not inferred. A command with a shell keyword or a brace group, an
+    unclosed quote or construct, or an unmatched parenthesis gives no segments at all."""
     segments: list[list[str]] = [[]]
+    compound: set[int] = set()
+    pending: list[tuple[str, bool]] = []
     word: list[str] = []
     quote: str | None = None
     index = 0
@@ -778,6 +887,11 @@ def shell_command_segments(command: str) -> list[list[str]]:
             segments[-1].append("".join(word))
             word.clear()
 
+    def next_segment() -> None:
+        finish_word()
+        if segments[-1]:
+            segments.append([])
+
     while index < len(command):
         char = command[index]
         if char == "\\" and quote != "'":
@@ -786,6 +900,14 @@ def shell_command_segments(command: str) -> list[list[str]]:
             if command[index + 1] != "\n":
                 word.extend(command[index:index + 2])
             index += 2
+            continue
+        if quote == '"' and (char == "`" or command.startswith("$(", index)):
+            end = construct_end(command, index)
+            if end is None:
+                return []
+            compound.add(len(segments) - 1)
+            word.append(command[index:end])
+            index = end
             continue
         if quote is not None:
             word.append(char)
@@ -798,22 +920,45 @@ def shell_command_segments(command: str) -> list[list[str]]:
             newline = command.find("\n", index)
             index = len(command) if newline < 0 else newline
             continue
-        elif char in "()`" or command.startswith(("<<", "$("), index):
-            # Compound shell programs are not inferred from text inside them.
+        elif char == "`" or char == "(" or command.startswith("$(", index):
+            end = construct_end(command, index)
+            if end is None:
+                return []
+            compound.add(len(segments) - 1)
+            word.append(command[index:end])
+            index = end
+            continue
+        elif char == ")":
             return []
+        elif command.startswith("<<", index) and not command.startswith("<<<", index):
+            finish_word()
+            strip_tabs = command.startswith("<<-", index)
+            word_start = index + (3 if strip_tabs else 2)
+            while word_start < len(command) and command[word_start] in " \t":
+                word_start += 1
+            found = heredoc_word(command, word_start)
+            if found is None:
+                return []
+            delimiter, index = found
+            pending.append((delimiter, strip_tabs))
+            segments[-1].extend(["<<-" if strip_tabs else "<<", command[word_start:index]])
+            continue
         elif char in "<>" or command.startswith("&>", index):
             finish_word()
             operator = next(
-                (value for value in ("&>>", "&>", ">&", "<&", ">>", ">|", "<>")
+                (value for value in ("<<<", "&>>", "&>", ">&", "<&", ">>", ">|", "<>")
                  if command.startswith(value, index)), char
             )
             segments[-1].append(operator)
             index += len(operator)
             continue
+        elif char == "\n" and pending:
+            next_segment()
+            index = skip_heredoc_bodies(command, index + 1, pending)
+            pending.clear()
+            continue
         elif char in ";&|\n":
-            finish_word()
-            if segments[-1]:
-                segments.append([])
+            next_segment()
         elif char.isspace():
             finish_word()
         else:
@@ -822,12 +967,9 @@ def shell_command_segments(command: str) -> list[list[str]]:
     if quote is not None:
         return []
     finish_word()
-    if any(segment and segment[0] in {
-        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done",
-        "case", "esac", "select", "function", "{", "}",
-    } for segment in segments):
+    if any(segment and segment[0] in SHELL_KEYWORDS for segment in segments):
         return []
-    return [segment for segment in segments if segment]
+    return [segment for number, segment in enumerate(segments) if segment and number not in compound]
 
 
 def segment_invokes_prepare(
@@ -1255,6 +1397,46 @@ def caller_invocation_id(required: bool = False) -> str | None:
     return value
 
 
+def caller_discovery_timeout(args: argparse.Namespace) -> float:
+    timeout = float(args.caller_discovery_timeout)
+    if not 0 < timeout <= MAX_CALLER_DISCOVERY_TIMEOUT_SECONDS:
+        raise UsageError(
+            "--caller-discovery-timeout must be greater than zero and at most "
+            f"{MAX_CALLER_DISCOVERY_TIMEOUT_SECONDS:g} seconds"
+        )
+    return timeout
+
+
+def settled_invocations(
+    scan: Callable[[], list[PrepareInvocation]], timeout: float
+) -> list[PrepareInvocation]:
+    """scan()'s invocations once they have stayed the same for CALLER_DISCOVERY_SETTLE_SECONDS, else
+    what it finds when timeout seconds have passed. The Bash child can begin before the transcript
+    writer publishes the assistant tool_use that identifies its caller."""
+    deadline = time.monotonic() + timeout
+    stable_signature: tuple[tuple[str, str], ...] | None = None
+    stable_since: float | None = None
+    while True:
+        invocations = scan()
+        now = time.monotonic()
+        signature = tuple(
+            sorted((invocation.source_id or "", invocation.tool_use_id) for invocation in invocations)
+        )
+        if invocations:
+            if signature != stable_signature:
+                stable_signature = signature
+                stable_since = now
+            if stable_since is not None and now - stable_since >= CALLER_DISCOVERY_SETTLE_SECONDS:
+                return invocations
+        else:
+            stable_signature = None
+            stable_since = None
+        remaining = deadline - now
+        if remaining <= 0:
+            return invocations
+        time.sleep(min(CALLER_DISCOVERY_POLL_INTERVAL_SECONDS, remaining))
+
+
 def discover_prepare_caller(
     args: argparse.Namespace,
     parent_jsonl: Path,
@@ -1269,15 +1451,17 @@ def discover_prepare_caller(
     transcript_candidates = agent_transcript_candidates(subagents_directory)
     selected = source_agent_from_options(args, transcript_candidates)
     if selected is not None:
+        # An explicit source: --from-agent-id or --from-agent-name.
         source_id, source_path = selected
-        source_is_explicit = bool(args.from_agent_id or args.from_agent_name)
-        invocation_id = caller_invocation_id(required=not source_is_explicit)
-        invocations = active_prepare_invocations(
-            source_path, source_id, args.description, invocation_id,
-            None if source_is_explicit else time.time() - CALLER_INVOCATION_MAX_AGE_SECONDS,
-        )
-        if not invocations and not source_is_explicit:
-            raise UsageError(f"could not identify the active prepare invocation in {source_path}")
+        invocation_id = caller_invocation_id()
+
+        def scan_source() -> list[PrepareInvocation]:
+            return active_prepare_invocations(source_path, source_id, args.description, invocation_id, None)
+
+        # With the invocation id, wait for the call record as automatic detection does, so that the copy
+        # ends with the call that created the child; without it there is no call to wait for.
+        invocations = (settled_invocations(scan_source, caller_discovery_timeout(args))
+                       if invocation_id is not None else scan_source())
         if len(invocations) > 1:
             raise UsageError(f"multiple active prepare invocations in {source_path}")
         invocation = invocations[0] if invocations else None
@@ -1299,13 +1483,7 @@ def discover_prepare_caller(
         return CallerSelection(source_id, source_path, invocation, history)
 
     invocation_id = caller_invocation_id(required=True)
-    timeout = float(args.caller_discovery_timeout)
-    if not 0 < timeout <= MAX_CALLER_DISCOVERY_TIMEOUT_SECONDS:
-        raise UsageError(
-            "--caller-discovery-timeout must be greater than zero and at most "
-            f"{MAX_CALLER_DISCOVERY_TIMEOUT_SECONDS:g} seconds"
-        )
-    deadline = time.monotonic() + timeout
+    timeout = caller_discovery_timeout(args)
     started_wall = time.time()
     read_errors: dict[Path, str] = {}
 
@@ -1324,39 +1502,13 @@ def discover_prepare_caller(
         read_errors.pop(path, None)
         return found
 
-    invocations: list[PrepareInvocation] = []
-    stable_signature: tuple[tuple[str, str], ...] | None = None
-    stable_since: float | None = None
-    while True:
+    def scan_all() -> list[PrepareInvocation]:
         found = scan_transcript(parent_jsonl, None)
         for source_id, transcript in agent_transcript_candidates(subagents_directory):
             found.extend(scan_transcript(transcript, source_id))
-        invocations = found
-        now = time.monotonic()
-        signature = tuple(
-            sorted(
-                (invocation.source_id or "", invocation.tool_use_id)
-                for invocation in invocations
-            )
-        )
-        if invocations:
-            if signature != stable_signature:
-                stable_signature = signature
-                stable_since = now
-            if (
-                stable_since is not None
-                and now - stable_since >= CALLER_DISCOVERY_SETTLE_SECONDS
-            ):
-                break
-        else:
-            stable_signature = None
-            stable_since = None
-        remaining = deadline - now
-        if remaining <= 0:
-            break
-        # The Bash child can begin before the transcript writer publishes the
-        # assistant tool_use that identifies its caller.
-        time.sleep(min(CALLER_DISCOVERY_POLL_INTERVAL_SECONDS, remaining))
+        return found
+
+    invocations = settled_invocations(scan_all, timeout)
 
     if not invocations and read_errors:
         raise UsageError(
@@ -1519,19 +1671,22 @@ def prepare_agent(args: argparse.Namespace) -> dict[str, Any]:
     directive = read_directive(args)
     subagents_directory = parent_jsonl.parent / session_id / "subagents"
     selection = discover_prepare_caller(args, parent_jsonl, subagents_directory)
+    # Whether the copy ends with the call that created the child; without it, it ends at the explicit
+    # boundary or at the end of the source's file.
+    matched = {"invocation_matched": selection.invocation is not None}
     if selection.source_id is None:
-        return prepare_main_agent(args, selection, directive)
+        return {**prepare_main_agent(args, selection, directive), **matched}
     if args.parent_last_uuid:
         raise UsageError("--parent-last-uuid is valid only when preparing from main")
     if selection.copy is None:
         raise UsageError("caller discovery did not provide the worker's history")
-    return prepare_worker_agent(
+    return {**prepare_worker_agent(
         args,
         selection.source_id,
         selection.transcript,
         selection.copy,
         directive,
-    )
+    ), **matched}
 
 
 def read_directive(args: argparse.Namespace) -> str:

@@ -1,11 +1,28 @@
 ---
 name: super-subagent
-description: Prepare fresh non-fork subagents on non-Claude models, whose model IDs the regular Agent tool cannot select, then start them with SendMessage. Also prepares same-model context-inheriting forks and links workflow agents for resumption. Use for fresh GPT or other provider workers, a super subagent, a child of another worker, or recovery of workflow subagents.
+description: Prepare a subagent and have it started with SendMessage, as a fresh worker, also on a non-Claude model whose ID the regular Agent tool cannot select, or as a same-model context-inheriting fork; also links workflow agents for resumption. The arguments of /super-subagent are the task of the subagent to prepare: prepare it with them as its directive and do not carry them out yourself. A worker or a fork asked to use this skill prepares the subagent at once, then sends main a SendMessage to start it, and goes on with its own work. Use for fresh GPT or other provider workers, a super subagent, a child of another worker, or recovery of workflow subagents.
 ---
 
 # Super subagent
 
-The regular `Agent` tool selects Claude models only. Use this helper to prepare a fresh, non-fork subagent on a non-Claude model. It writes the agent files and prints the ID to start with `SendMessage`.
+The regular `Agent` tool selects Claude models only. Use this helper to prepare a fresh, non-fork subagent on a non-Claude model, or a fork that inherits a conversation. It writes the agent files and prints the ID to start with `SendMessage`.
+
+## When you are asked to use this skill
+
+The arguments of `/super-subagent`, like the task in any request to use this skill, are the task of the subagent to prepare. Prepare the subagent with that task as its directive. Do not carry out the task yourself, before or after preparing.
+
+- Prepare a fork of yourself ("Context-inheriting forks") when the task needs what your conversation holds; otherwise prepare a fresh worker ("Fresh workers"). A fork runs on your model; a fresh worker can run another one.
+- Prepare it right away, where the request reaches you, before you go on with your own work. A worker or a fork that is asked does this too: preparing writes the child's files and starts nothing, so the rule that a fork does not start agents with the Agent tool does not stop it.
+- Have it started at once. The main conversation sends the child its start message: for a fork, the one `prepare` printed in `send_message`; for a fresh worker, its self-contained assignment. A worker or a fork asks the main conversation to send it, and then goes on with its own work:
+
+  ```text
+  SendMessage({to: "main", message: "Start the prepared agent <agent_id> now: SendMessage({to: \"<agent_id>\", message: \"Begin your directive. It is your only task.\"})"})
+  ```
+
+  It does not leave the request to its own report, which reaches the main conversation only when its turn ends.
+- The main conversation, when such a message arrives, sends the start message before anything else.
+
+A fork's start is urgent because the fork reads its source's prompt prefix from the cache only while that cache lives: 5 minutes after the source's last request for Claude agents, or one hour where Claude Code requests the one-hour cache for the agent type ("Starting a child so that it reads the cache").
 
 ## Fresh workers
 
@@ -44,11 +61,13 @@ SUPER_SUBAGENT_INVOCATION_ID=7c5e3f4918a2d6b04e9f1a7c3d8b2650 \
   "DESCRIPTION" --directive "DIRECTIVE"
 ```
 
-The directive is the child's whole task. Pass it with `--directive TEXT`, or write it to a file and pass `--directive-file PATH` when it is long or holds quotes. Then start the child:
+The directive is the child's whole task. Pass it with `--directive TEXT`, or write it to a file and pass `--directive-file PATH` when it is long or holds quotes. Then have the child started ("When you are asked to use this skill"): the main conversation sends
 
 ```text
 SendMessage({to: "<agent_id>", message: "Begin your directive. It is your only task."})
 ```
+
+and a worker or a fork asks the main conversation to send it.
 
 The child's transcript ends as Claude Code ends one of its own forks: with the response that called the helper, the helper call answered "This call started a fork, and that fork is you. The call's other work and its result belong to the parent.", and then the fork boilerplate and "Your directive: " with the directive. The start message only starts the child; `prepare` prints it in `send_message`.
 
@@ -90,7 +109,7 @@ Without `--fresh`, `prepare` selects its source automatically:
 
 The helper identifies the caller from the exact active assistant response containing the unresolved Bash invocation. It parses shell command positions rather than matching arbitrary argument text, checks the main transcript, top-level workers, and workflow workers, and requires the invocation ID from the helper's environment assignment to match the recorded command. A recent interrupted call therefore cannot be selected while the current tool call is still being written. Automatic selection also requires a parseable timestamp written no more than ten seconds before this helper process started. It waits up to five seconds by default for Claude Code to publish the current tool call, then requires exactly one caller.
 
-Caller lookup searches the file bytes for the nonce and decodes matching candidate records and the current exchange needed to verify them. A mention in prose, a tool result, a quoted argument or a shell comment does not identify a caller: the nonce must be assigned to the actual helper command in an assistant's Bash tool call. Literal simple commands and sequences joined by shell operators or newlines are supported. Execution inside compound shell programs, such as functions, here-documents and command substitutions, is not inferred; choose an explicit source for those.
+Caller lookup searches the file bytes for the nonce and decodes matching candidate records and the current exchange needed to verify them. A mention in prose, a tool result, a quoted argument or a shell comment does not identify a caller: the nonce must be assigned to the actual helper command in an assistant's Bash tool call. The helper command can follow other commands joined by shell operators or newlines, among them a here-document that writes the directive file: the parser skips here-document bodies. A command segment that holds a command substitution, a backquote substitution or a subshell is left out, and so is every command inside one of these, in a here-document body or in a function. A command with a shell keyword such as `if` or `for`, or with a brace group, identifies no caller at all. Choose an explicit source for a helper run in those forms.
 
 Main preparation uses the boundary already resolved by discovery. An explicit `--parent-last-uuid` is looked up by that UUID, and the record's own `uuid` must match. Unrelated historical rows are not decoded or validated, and the reference does not include a whole-history message count. A malformed matching record reports its file and physical row number. If discovery ends without a caller and a transcript read failed, its diagnostic includes that failure.
 
@@ -105,6 +124,8 @@ Use an explicit source when automatic detection is unavailable or ambiguous:
 ```
 
 Automatic selection stops with an error when the invocation ID is absent or malformed rather than guessing from unresolved calls. A manually entered helper command that omits the environment assignment must use one of the explicit source options. `--from-agent-name` must match exactly one metadata file. `--from-agent-id` is unambiguous.
+
+With an explicit worker source and `SUPER_SUBAGENT_INVOCATION_ID` set, `prepare` waits for the call record in the source's transcript as automatic selection does, up to `--caller-discovery-timeout`, and copies through the call once it appears. Without the variable, or when the record does not appear in that time, it copies through the end of the source's file. The output's `invocation_matched` says whether the copy ends with the call that created the child.
 
 ## Fork another worker
 
@@ -154,7 +175,7 @@ In live runs on 2.1.323 with a Haiku main conversation, a child given the fork t
 
 ### Starting a child so that it reads the cache
 
-Start the child with `SendMessage` from the source worker or from the main conversation. The fork message with the directive and the start message follow the copied history, so their text does not change the prefix. The child reads the source's prefix when:
+Start the child with `SendMessage` from the source worker or from the main conversation; a worker that prepared a child asks the main conversation to start it ("When you are asked to use this skill"). The fork message with the directive and the start message follow the copied history, so their text does not change the prefix. The child reads the source's prefix when:
 
 - it starts while the source's cache entries live: five minutes after the source's last request, or one hour where Claude Code requests the one-hour cache for that agent type, which the source's assistant records name in `promptCacheRequested`;
 - for a child of a fork, the resumer runs on the source's model: the source itself, or the conversation the source was forked from, without a model switch since then;

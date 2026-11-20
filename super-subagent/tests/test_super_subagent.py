@@ -460,6 +460,42 @@ class SuperSubagentTest(unittest.TestCase):
             with self.subTest(invalid=command):
                 self.assertFalse(super_subagent.command_invokes_prepare(command, description, TEST_CALLER_INVOCATION_ID))
 
+    def test_command_matching_skips_heredoc_bodies_and_compound_segments(self):
+        description = "A child"
+        assignment = f"{super_subagent.CALLER_INVOCATION_ENV}={TEST_CALLER_INVOCATION_ID}"
+        executable = f"python3 -I -B {SCRIPT} prepare '{description}'"
+        helper = f"{assignment} {executable}"
+        valid = (
+            # The call that found no caller: a here-document that writes the directive, then the helper.
+            f"cat > /tmp/directive <<'EOF'\nbody with $(x), (y), `z` and ; {helper}\nEOF\n{helper} 2>&1 | tail -20",
+            f"cat <<A <<\"B\"\nfirst\nA\nsecond\nB\n{helper}",
+            f"cat <<-END\n\tbody\n\tEND\n{helper}",
+            f"cat <<\\END\nbody\nEND\n{helper}",
+            f"cat <<< word; {helper}",
+            f"X=$(date) && {helper}",
+            f"echo \"$(date)\"; {helper}",
+            f"(cd /tmp; ls) && {helper}",
+            f"echo `date`; {helper}",
+            f"{helper} --directive 'literal $(x)'",
+        )
+        invalid = (
+            f"cat <<'END'\n{helper}\nEND",
+            f"cat <<END\n{helper}",
+            f"{helper} --directive \"$(cat /tmp/directive)\"",
+            f"{helper} --directive `cat /tmp/directive`",
+            f"echo $({helper})",
+            f"({helper})",
+            f"f() {{ {helper}; }}; f",
+            f"echo ) ; {helper}",
+            f"echo $(unclosed ; {helper}",
+        )
+        for command in valid:
+            with self.subTest(valid=command):
+                self.assertTrue(super_subagent.command_invokes_prepare(command, description, TEST_CALLER_INVOCATION_ID))
+        for command in invalid:
+            with self.subTest(invalid=command):
+                self.assertFalse(super_subagent.command_invokes_prepare(command, description, TEST_CALLER_INVOCATION_ID))
+
     def test_matching_malformed_nonce_record_reports_its_row(self):
         raw = (super_subagent.json_line(self.padding_history()[0])
                + b'{"type":"assistant","nonce":"' + TEST_CALLER_INVOCATION_ID.encode() + b'",broken}\n')
@@ -1808,6 +1844,56 @@ class SuperSubagentTest(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.55)
         self.assertEqual(result["source_agent_id"], source_id)
         self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
+
+    def test_explicit_source_waits_for_the_late_call_record(self):
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        source_id = "asource-fork-0123456789abcdef"
+        records = self.source_fork_records(source_id)
+        records[-1]["message"]["content"][0]["input"]["command"] = invocation_command(
+            "python3 super_subagent.py prepare 'Continue the source fork'"
+        )
+        # The source's file holds everything but the call record, which Claude Code writes after the
+        # helper has started.
+        self.write_source_agent(source_id, records[:-1])
+
+        def publish_call():
+            time.sleep(0.6)
+            records[-1]["timestamp"] = time.time()
+            self.write_source_agent(source_id, records)
+
+        publisher = threading.Thread(target=publish_call)
+        started = time.monotonic()
+        publisher.start()
+        try:
+            with self.caller_environment():
+                result = super_subagent.prepare_agent(
+                    self.worker_prepare_args(from_agent_id=source_id, caller_discovery_timeout=2.0)
+                )
+        finally:
+            publisher.join()
+        elapsed = time.monotonic() - started
+
+        self.assertGreaterEqual(elapsed, 0.55)
+        self.assertTrue(result["invocation_matched"])
+        self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
+
+    def test_explicit_source_without_its_call_record_is_copied_through_eof_after_the_wait(self):
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        source_id = "asource-fork-0123456789abcdef"
+        records = self.source_fork_records(source_id)
+        self.write_source_agent(source_id, records[:-1])
+        started = time.monotonic()
+        with self.caller_environment():
+            result = super_subagent.prepare_agent(
+                self.worker_prepare_args(from_agent_id=source_id, caller_discovery_timeout=0.3)
+            )
+        elapsed = time.monotonic() - started
+        copied = [json.loads(line) for line in Path(result["jsonl"]).read_text(encoding="utf-8").splitlines()]
+
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertFalse(result["invocation_matched"])
+        self.assertEqual(result["answered_tool_use_ids"], [])
+        self.assertIn(records[-2]["uuid"], [record.get("uuid") for record in copied])
 
     def test_command_detection_requires_an_executed_prepare_command(self):
         description = "Review the caller"
