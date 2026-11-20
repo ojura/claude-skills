@@ -10,9 +10,14 @@ transcript.
 
 For a running session, the pseudocompact plugin's /pseudocompact runs this with the session's
 id, the command's words (--command), whether the pseudocompact-compaction plugin is loaded
-(--answerer) and the room (--budget). It prints one JSON line, the report. When the report's kind
+(--answerer), and the room (--budget), the free space (--free) and the auto-compaction threshold
+(--limit) when it could measure them. It prints one JSON line, the report. When the report's kind
 is "compact", the summary follows it: the text that goes into the compaction's instructions,
-which the pseudocompact-compaction plugin hands to Claude Code as the whole conversation.
+which the pseudocompact-compaction plugin hands to Claude Code as the whole conversation. With the
+sizes, the report has a `window` field and leaves the rendering's size out of its text: the
+plugin puts a line after the report's first line that splits the context window into its parts,
+the rendering among them, and after a compaction it counts them again with the rendering in the
+context.
 
 With --write, this writes the pseudocompaction into a transcript that is not running: a main
 session's, or with --agent a worker's sidechain, which its parent then resumes with SendMessage
@@ -51,7 +56,8 @@ Usage:
         [--dry-run]
     python3 pseudocompact.py <session id | SESSION.jsonl | agent-ID.jsonl> --write [--agent ID]
         [--keep-fork-point] [--json] [the options above]
-    python3 pseudocompact.py <session id> --command=WORDS --answerer=yes|no [--budget TOKENS]
+    python3 pseudocompact.py <session id> --command=WORDS --answerer=yes|no
+        [--budget TOKENS --free TOKENS --limit TOKENS]
 """
 import argparse
 import datetime
@@ -391,7 +397,7 @@ ADDED_HOLDS = ("the context now also holds", "the context would also hold")
 
 
 def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped, belongs,
-         budget, opening="", room_note="", holds=CONTEXT_HOLDS, added=False):
+         budget, opening="", room_note="", holds=CONTEXT_HOLDS, added=False, window=False):
     """What the summary contains and its text, as (report, summary or None). `opening` starts
     the summary's first line for a worker: which agent it is, and for a fork where its inherited
     conversation ends (who_line); the summary then speaks of "your context", and of the worker's
@@ -402,7 +408,12 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
     With `added` (--no-cut) the rendering is added to a context that keeps what it holds, so
     `budget` is the context's free space, the live interval counts as in the context, and so do
     the intervals that the live interval's summary contains. The report then has `nothing` when
-    the context lacks no interval."""
+    the context lacks no interval.
+
+    With `window` the /pseudocompact plugin puts a line after the report's first line that splits
+    the context window into its parts, the rendering among them, so the report does not give the
+    rendering's size or the room itself. Its `window` field tells the plugin whether the rendering
+    replaces the messages or is added after them."""
     intervals = extract.split_intervals(path, by_uuid)
     if not intervals:
         return {"ok": False, "message": "%s does not contain a user or assistant message to "
@@ -477,8 +488,13 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
     elif budget is not None and a.intervals is None:
         share = int(budget * DEFAULT_SHARE)
         rendered, contained_in, kept = limit(cap_tokens=share)
+        # Without `window` the report's room or free space line gives the size this refers to.
+        size = extract.ktok(budget * extract.BYTES_PER_TOKEN)
         why = ("%s; --last or --intervals can include them"
-               % ("to keep half of the free space for the conversation" if added
+               % ("to keep half of the %s free tokens for the conversation" % size if added and window
+                  else "to keep half of the free space for the conversation" if added
+                  else "to keep half of the %s tokens that messages can take before "
+                       "auto-compaction free for the conversation" % size if window
                   else "to keep half of the room free for the conversation"))
     limited = before - kept if kept is not None else set()
     if added and before and kept is not None and not kept:
@@ -546,9 +562,11 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
         left_out.append("%s, %s" % (counted("interval", limited), why))
     if others:
         left_out.append("%s, which --intervals does not name" % counted("interval", others))
-    lines = ["%s %s of %d, %s tokens."
-             % (holds[1] if a.dry_run else holds[0],
-                counted("interval", rendered | set(contained_in)), n, extract.ktok(nbytes))]
+    held = "%s %s of %d" % (holds[1] if a.dry_run else holds[0],
+                            counted("interval", rendered | set(contained_in)), n)
+    lines = [held + "." if window else "%s, %s tokens." % (held, extract.ktok(nbytes))]
+    if window:
+        report["window"] = "adds" if added else "replaces"
     openers = set(contained_in.values())
     lines += field_lines([
         ("topics", ", ".join(topics)),
@@ -557,7 +575,7 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
             "summary of the pseudocompaction" if len(openers) == 1
             else "summaries of the pseudocompactions", counted("interval", openers))
          if contained_in else None),
-        (room_label, room_value),
+        (room_label, None if window else room_value),
         ("left out", "; ".join(left_out)),
         ("transcript", tilde(source)),
     ])
@@ -868,10 +886,15 @@ def run_command(session, words, budget, answerer, free=None, limit=None):
             "~/.claude/skills/pseudocompact-compaction` and run /reload-plugins."
             % tilde(os.path.join(SKILL, "pseudocompact-compaction")))}, None
     source = extract.resolve_transcript(session)
+    # The plugin passes the room when it could measure the session's context; it then adds the
+    # line that splits the window to the report (plan()).
+    window = budget is not None
     if a.truncate:
         report = {"ok": True, "tokens": 0, "message": "\n".join(
             ["%s only a notice." % CONTEXT_HOLDS[1 if a.dry_run else 0]]
             + field_lines([("transcript", tilde(source))]))}
+        if window:
+            report["window"] = "replaces"
         summary = None if a.dry_run else truncate_summary(source)
     else:
         objs, skipped = extract.load(source)
@@ -879,15 +902,16 @@ def run_command(session, words, budget, answerer, free=None, limit=None):
         by_uuid = {o["uuid"]: o for o in objs if "uuid" in o}
         try:
             report, summary = plan(a, topics, words_, ranges, source, path, breaks, by_uuid, objs,
-                                   skipped, extract.in_main, budget)
+                                   skipped, extract.in_main, budget, window=window)
         except ValueError as error:
             report, summary = {"ok": False, "message": refusal(error)}, None
     if not report["ok"]:
         return {**report, "kind": "refused", "message": "Not pseudocompacted: " + report["message"]}, None
     if a.dry_run:
         return {**report, "kind": "dry-run", "message": "Dry run, nothing changed: " + report["message"]}, None
-    ready = ("The notice is ready." if a.truncate else "The rendering is ready (%s tokens)."
-             % extract.ktok(len(summary.encode("utf-8"))))
+    # With `window` the plugin measures the rendering once it is in the context.
+    ready = ("The notice is ready." if a.truncate else "The rendering is ready." if window
+             else "The rendering is ready (%s tokens)." % extract.ktok(len(summary.encode("utf-8"))))
     return {**report, "kind": "compact",
             "message": ready + " The compaction that replaces the context with it starts as soon "
                                "as this command has answered.",
@@ -902,7 +926,8 @@ def reingest(a, topics, words, ranges, source, free):
     by_uuid = {o["uuid"]: o for o in objs if "uuid" in o}
     try:
         report, summary = plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs,
-                               skipped, extract.in_main, free, holds=ADDED_HOLDS, added=True)
+                               skipped, extract.in_main, free, holds=ADDED_HOLDS, added=True,
+                               window=free is not None)
     except ValueError as error:
         report, summary = {"ok": False, "message": refusal(error)}, None
     if not report["ok"]:

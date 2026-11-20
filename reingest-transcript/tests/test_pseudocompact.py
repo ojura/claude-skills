@@ -197,9 +197,12 @@ class NoCutTests(unittest.TestCase):
     def test_it_renders_the_intervals_the_context_lacks_and_leaves_out_the_live_one(self):
         report, summary = self.command(self.after_compaction(), "--no-cut", "--free=100000")
         self.assertEqual((report["ok"], report["kind"]), (True, "reingest"))
+        # The plugin passes the free space it measured, and gives the rendering's size in the
+        # window line it adds after the first line.
+        self.assertEqual(report["window"], "adds")
         self.assertTrue(report["message"].startswith(
-            "Reingested: the context now also holds interval 1 of 2"), report["message"])
-        self.assertIn("  free space  ~100k tokens", report["message"])
+            "Reingested: the context now also holds interval 1 of 2.\n"), report["message"])
+        self.assertNotIn("free space", report["message"])
         lines = summary.splitlines()
         self.assertIn("/pseudocompact --no-cut added interval 1 of 2 to the context, rendered "
                       "from the transcript", lines[0])
@@ -343,6 +346,33 @@ class LimitTests(unittest.TestCase):
         self.assertEqual([r["status"] for r in report["intervals"]],
                          ["left out by the limit", "left out by the limit",
                           "rendered", "rendered"])
+
+    def test_with_the_sizes_the_plugin_measured_the_report_leaves_them_to_its_window_line(self):
+        # /pseudocompact passes the room when it could measure the session's context, and puts a
+        # line that splits the window after the report's first line. The report then gives neither
+        # the rendering's size nor the room, and its reason for leaving intervals out names the
+        # room's size.
+        sizes = ("--budget", "10000", "--free", "10000", "--limit", "12000")
+        report, _ = run(self.session(), "--command=--dry-run", "--answerer=yes", *sizes)
+        self.assertEqual((report["kind"], report["window"]), ("dry-run", "replaces"))
+        self.assertEqual(report["message"].split("\n")[0],
+                         "Dry run, nothing changed: the context would hold intervals 3-4 of 4.")
+        self.assertNotIn("  room", report["message"])
+        self.assertIn("  left out    intervals 1-2, to keep half of the ~10k tokens that messages "
+                      "can take before auto-compaction free for the conversation",
+                      report["message"])
+        report, summary = run(self.session(), "--command=", "--answerer=yes", *sizes)
+        self.assertEqual((report["kind"], report["window"]), ("compact", "replaces"))
+        self.assertTrue(report["message"].startswith("The rendering is ready. The compaction"))
+        self.assertEqual(report["done"].split("\n")[0],
+                         "Pseudocompacted: the context now holds intervals 3-4 of 4.")
+        report, _ = run(self.session(), "--command=--truncate", "--answerer=yes", *sizes)
+        self.assertEqual((report["kind"], report["window"]), ("compact", "replaces"))
+        # Without the sizes, the report gives the rendering's size itself.
+        report, _ = run(self.session(), "--command=", "--answerer=yes")
+        self.assertNotIn("window", report)
+        self.assertRegex(report["done"].split("\n")[0],
+                         r"^Pseudocompacted: the context now holds intervals 1-4 of 4, ~\d+\.\dk tokens\.$")
 
     def test_narrower_topics_fit_more_intervals(self):
         report, _ = run(self.session(), "--budget", "10000", "--topics", "assistant")

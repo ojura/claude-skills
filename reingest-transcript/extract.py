@@ -124,7 +124,7 @@ MARKER = "[pseudocompact] "
 # How many bytes of a rendering make a token, for every size the report gives, for --budget, and
 # for /pseudocompact, which fits a summary in the room the context has. Claude Code estimates a
 # .jsonl file at 2 characters to a token. The Read tool counts with the API, which finds 2.2 to
-# 2.5 bytes to a token in renderings with the default topics and 1.9 to 2.3 in renderings of
+# 2.6 bytes to a token in renderings with the default topics and 1.9 to 2.3 in renderings of
 # tool results.
 BYTES_PER_TOKEN = 2
 # The report cuts each rendered interval into pages of at most this many tokens. The Read tool

@@ -33,11 +33,49 @@ const AGENTS = [
   { id: 'b2222222222222222', name: null, description: 'an agent whose id starts otherwise' },
 ]
 
-// What the engine answers beneath the plugin: the session, a usage breakdown with an
-// auto-compaction threshold of 200k tokens, of which the system prompt and tools take 30k and the
-// whole context 180k, two agents, and a pseudocompact.py run that prints `stdout` (and the option
-// table for --options-json, which is not recorded in `runs`).
-function engine(on: On, stdout: string, runs: string[][], answerer = true) {
+// A usage breakdown of a 230k window with an auto-compaction threshold of 200k tokens, of which
+// the system prompt and tools take 30k, as /context breaks it down: the context holds `messages`
+// more, and the free space is what the rows leave.
+function usage(messages: number) {
+  return {
+    categories: [
+      { name: 'System prompt', tokens: 20_000, color: 'x', isDeferred: false, kind: 'used' as const },
+      { name: 'System tools', tokens: 10_000, color: 'x', isDeferred: false, kind: 'used' as const },
+      { name: 'Messages', tokens: messages, color: 'x', isDeferred: false, kind: 'used' as const },
+      { name: 'Autocompact buffer', tokens: 30_000, color: 'x', isDeferred: false, kind: 'buffer' as const },
+      { name: 'Free space', tokens: 170_000 - messages, color: 'x', isDeferred: false, kind: 'free' as const },
+    ],
+    totalTokens: 30_000 + messages,
+    maxTokens: 230_000,
+    rawMaxTokens: 230_000,
+    autocompactSource: 'model-default' as const,
+    percentage: Math.round(((30_000 + messages) / 230_000) * 100),
+    gridRows: [],
+    model: 'test',
+    memoryFiles: [],
+    mcpTools: [],
+    agents: [],
+    autoCompactThreshold: 200_000,
+    isAutoCompactEnabled: true,
+    apiUsage: null,
+  }
+}
+
+// What the engine answers beneath the plugin: the session, a usage breakdown in which the
+// messages take 150k tokens, so the whole context 180k, two agents, and a pseudocompact.py run
+// that prints `stdout` (and the option table for --options-json, which is not recorded in
+// `runs`). `full` is the breakdown that a `full` count gives, which /pseudocompact asks for after
+// its compaction: the context then holds 60k tokens of messages; null when the session does not
+// give a breakdown. `model` is the context window of the session's model, which the breakdown's
+// auto-compact window can be smaller than.
+function engine(
+  on: On,
+  stdout: string,
+  runs: string[][],
+  answerer = true,
+  full: ReturnType<typeof usage> | null = usage(60_000),
+  model = 230_000,
+) {
   // The companion plugin's noun, which /pseudocompact checks for.
   if (answerer) {
     on('engine.create', async ($, e, next) => {
@@ -49,34 +87,11 @@ function engine(on: On, stdout: string, runs: string[][], answerer = true) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'session-1' }))
   on('ui.status', () => ({ value: undefined }))
-  on('session.usage', () => ({
+  on('session.usage', (_, e) => ({
     value: {
       startedAt: 0,
       rateLimits: [],
-      context: {
-        window: 1_000_000,
-        breakdown: {
-          categories: [
-            { name: 'System prompt', tokens: 20_000, color: 'x', isDeferred: false, kind: 'used' },
-            { name: 'System tools', tokens: 10_000, color: 'x', isDeferred: false, kind: 'used' },
-            { name: 'Messages', tokens: 150_000, color: 'x', isDeferred: false, kind: 'used' },
-            { name: 'Free space', tokens: 20_000, color: 'x', isDeferred: false, kind: 'free' },
-          ],
-          totalTokens: 180_000,
-          maxTokens: 230_000,
-          rawMaxTokens: 230_000,
-          autocompactSource: 'model-default',
-          percentage: 78,
-          gridRows: [],
-          model: 'test',
-          memoryFiles: [],
-          mcpTools: [],
-          agents: [],
-          autoCompactThreshold: 200_000,
-          isAutoCompactEnabled: true,
-          apiUsage: null,
-        },
-      },
+      context: { window: model, breakdown: e.breakdown === 'full' ? (full ?? undefined) : usage(150_000) },
     },
   }))
   // The engine's own typeahead rows are not on this event, so beneath the plugins it answers none.
@@ -159,6 +174,99 @@ test('an answer of kind compact starts the compaction with the rendering once th
   await clock.advance(1)
   expect(asked).toEqual([SUMMARY])
   expect(notices).toEqual([COMPACT.done])
+})
+
+// An answer of kind compact as pseudocompact.py words it when the plugin passes the sizes: its
+// estimate of the rendering, and a first line without the rendering's size, which the window
+// line after it gives.
+const WINDOWED = {
+  ok: true,
+  kind: 'compact',
+  message: 'The rendering is ready.',
+  done: 'Pseudocompacted: the context now holds interval 1 of 1.\n  topics      user, assistant',
+  tokens: 50_000,
+  window: 'replaces',
+}
+
+// Beneath the plugin, the companion's answer to the compaction: the instructions as the whole
+// conversation. Returns the notices that the plugin appends.
+function answered(on: On): string[] {
+  on('session.compact', (_, e) => ({ messages: [{ role: 'user', text: e.instructions ?? '', toolUses: [] }] }))
+  const notices: string[] = []
+  on('session.append', (_, e, next) => {
+    const block = e.message.content[0]
+    notices.push(block !== undefined && 'text' in block ? String(block.text) : '')
+    return next(e)
+  })
+  return notices
+}
+
+test('after the compaction the notice splits the window as /context counts it, and the parts add up to the window', async ($, on) => {
+  engine(on, `${JSON.stringify(WINDOWED)}\n${SUMMARY}\n`, [])
+  const clock = mock.clock(on)
+  const notices = answered(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const { text } = await $.command.run(typed(''))
+  expect(text).toBe('The rendering is ready.')
+  await clock.advance(1)
+  expect(notices).toEqual([
+    'Pseudocompacted: the context now holds interval 1 of 1.\n' +
+      '  window      230k tokens: ~30k system prompt and system tools; ~60k messages; ~30k autocompact buffer; ~110k free space\n' +
+      '  topics      user, assistant',
+  ])
+})
+
+test('without a breakdown after the compaction the notice splits the window with the estimate of the rendering', async ($, on) => {
+  engine(on, `${JSON.stringify(WINDOWED)}\n${SUMMARY}\n`, [], true, null)
+  const clock = mock.clock(on)
+  const notices = answered(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  await $.command.run(typed(''))
+  await clock.advance(1)
+  expect(notices).toEqual([
+    'Pseudocompacted: the context now holds interval 1 of 1.\n' +
+      '  window      230k tokens: ~30k system prompt and system tools; ~50k rendering (estimate); ~30k autocompact buffer; ~120k free space\n' +
+      '  topics      user, assistant',
+  ])
+})
+
+test('a dry run splits the window with the estimate of the rendering in place of the messages', async ($, on) => {
+  const dry = {
+    ok: true,
+    kind: 'dry-run',
+    message: 'Dry run, nothing changed: the context would hold interval 1 of 1.\n  topics      user',
+    tokens: 50_000,
+    window: 'replaces',
+  }
+  engine(on, `${JSON.stringify(dry)}\n`, [])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect((await $.command.run(typed('--dry-run'))).text).toBe(
+    'Dry run, nothing changed: the context would hold interval 1 of 1.\n' +
+      '  window      230k tokens: ~30k system prompt and system tools; ~50k rendering (estimate); ~30k autocompact buffer; ~120k free space\n' +
+      '  topics      user',
+  )
+})
+
+test('an auto-compact window smaller than the model\'s window is named as such', async ($, on) => {
+  const dry = { ok: true, kind: 'dry-run', message: 'Dry run, nothing changed: the context would hold interval 1 of 1.', tokens: 50_000, window: 'replaces' }
+  engine(on, `${JSON.stringify(dry)}\n`, [], true, usage(60_000), 1_000_000)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect((await $.command.run(typed('--dry-run'))).text).toBe(
+    'Dry run, nothing changed: the context would hold interval 1 of 1.\n' +
+      "  window      230k tokens (the auto-compact window; the model's window is 1M): ~30k system prompt and system tools; ~50k rendering (estimate); ~30k autocompact buffer; ~120k free space",
+  )
+})
+
+test('a reingest splits the window with the estimate of the rendering after the messages', async ($, on) => {
+  const answer = { ok: true, kind: 'reingest', message: 'Reingested: the context now also holds interval 1 of 2.', tokens: 10_000, window: 'adds' }
+  engine(on, `${JSON.stringify(answer)}\n${SUMMARY}\n`, [])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect((await $.command.run(typed('--no-cut'))).text).toBe(
+    'Reingested: the context now also holds interval 1 of 2.\n' +
+      '  window      230k tokens: ~30k system prompt and system tools; ~150k messages; ~10k rendering (estimate); ~30k autocompact buffer; ~10k free space',
+  )
 })
 
 test('an answer of kind reingest adds the rendering to the context and compacts nothing', async ($, on) => {

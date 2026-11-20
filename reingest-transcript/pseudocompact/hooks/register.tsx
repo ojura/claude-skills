@@ -9,7 +9,14 @@
 // starts is answered by its companion plugin, pseudocompact-compaction (the folder beside this
 // one in the reingest-transcript skill), which takes the summary from the compaction's
 // instructions.
-import type { EngineInterface, PromptAutocompleteInput, PromptAutocompleteSuggestion, Register } from 'claude-code'
+import type {
+  ContextBreakdownDetail,
+  EngineInterface,
+  PromptAutocompleteInput,
+  PromptAutocompleteSuggestion,
+  Register,
+  SessionContextBreakdown,
+} from 'claude-code'
 
 // The first characters of every summary pseudocompact.py writes (MARKER in extract.py).
 const MARKER = '[pseudocompact] '
@@ -20,31 +27,93 @@ const RENDER_TIMEOUT_MS = 600_000
 // pseudocompact.py's answer to the command; its `kind` says what this module does with it.
 // pseudocompact.py parses the user's words and defines the options and their help; this module
 // passes the words on unchanged.
+// `tokens` is pseudocompact.py's estimate of the rendering. `window` is present when the report
+// gets the line that splits the context window (windowLine()), and says whether the rendering
+// replaces the messages (a cut) or is added after them (--no-cut).
 type Report = {
   ok: boolean
   kind: 'help' | 'refused' | 'nothing' | 'dry-run' | 'agent' | 'compact' | 'reingest'
   message: string
   done?: string
+  tokens?: number
+  window?: 'replaces' | 'adds'
 }
+
+// The session's context as /context breaks it down (`b`), and the context window of the
+// session's model (`model`); the breakdown measures against the auto-compact window, which can be
+// smaller. `full` counts the messages with the token-count API when the window does not have a
+// response yet, as right after a compaction; `summary` estimates them then. Undefined when the
+// session's usage does not include a breakdown.
+type Measured = { b: SessionContextBreakdown; model: number }
+
+async function breakdown($: EngineInterface, detail: ContextBreakdownDetail): Promise<Measured | undefined> {
+  const { context } = await $.session.usage({ breakdown: detail })
+  return context.breakdown === undefined ? undefined : { b: context.breakdown, model: context.window }
+}
+
+const sum = (rows: { tokens: number }[]) => rows.reduce((total, row) => total + row.tokens, 0)
+// The rows that stay when the messages go: the system prompt, the tools, the memory files and
+// the rest. Tool schemas loaded on demand are outside the window, in rows of their own kind.
+const staying = (b: SessionContextBreakdown) => b.categories.filter(row => row.kind === 'used' && row.name !== 'Messages')
+const messagesOf = (b: SessionContextBreakdown) => b.categories.find(row => row.kind === 'used' && row.name === 'Messages')?.tokens ?? 0
 
 // The context's sizes in tokens, which pseudocompact.py measures the rendering against. `limit`
 // is the auto-compaction threshold (the context window when auto-compaction is off); `room` is
-// the limit less what stays when the messages go (the system prompt, tools, memory files and the
-// rest), what a rendering that replaces the messages may take; `free` is the limit less what the
-// context holds now, what a rendering added by --no-cut may take. Undefined when the session's
-// usage does not include a breakdown.
-async function sizes($: EngineInterface): Promise<{ limit: number; room: number; free: number } | undefined> {
-  const { context } = await $.session.usage({ breakdown: 'summary' })
-  const breakdown = context.breakdown
-  if (breakdown === undefined) return undefined
-  const limit =
-    breakdown.isAutoCompactEnabled && breakdown.autoCompactThreshold !== undefined
-      ? breakdown.autoCompactThreshold
-      : breakdown.rawMaxTokens
-  const stays = breakdown.categories
-    .filter(row => row.kind === 'used' && row.name !== 'Messages')
-    .reduce((sum, row) => sum + row.tokens, 0)
-  return { limit, room: Math.max(0, limit - stays), free: Math.max(0, limit - breakdown.totalTokens) }
+// the limit less what stays when the messages go, what a rendering that replaces the messages may
+// take; `free` is the limit less what the context holds now, what a rendering added by --no-cut
+// may take.
+function sizes(b: SessionContextBreakdown): { limit: number; room: number; free: number } {
+  const limit = b.isAutoCompactEnabled && b.autoCompactThreshold !== undefined ? b.autoCompactThreshold : b.rawMaxTokens
+  return { limit, room: Math.max(0, limit - sum(staying(b))), free: Math.max(0, limit - b.totalTokens) }
+}
+
+// A size in tokens as pseudocompact.py's report gives one (ktok() in extract.py): `~42k`, `~3.1k`.
+const approx = (tokens: number) =>
+  Math.abs(tokens) >= 10_000 ? `~${Math.round(tokens / 1000)}k` : `~${(tokens / 1000).toFixed(1)}k`
+// The window's size, which is exact: `1M`, `200k`.
+const exact = (tokens: number) => (tokens >= 1_000_000 ? `${+(tokens / 1_000_000).toFixed(3)}M` : `${+(tokens / 1000).toFixed(1)}k`)
+// A row's name as /context prints it, lower-cased inside a sentence: `system prompt`, `MCP tools`.
+const lower = (name: string) => (/^[A-Z][a-z]/.test(name) ? name.charAt(0).toLowerCase() + name.slice(1) : name)
+const listed = (words: string[]) => (words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words.at(-1)}`)
+
+// The value of the report's `window` line: the auto-compact window split as /context splits it,
+// so that the parts add up to the window. Without `rendering` the parts are the breakdown's rows.
+// With it, they are the window as it would be with pseudocompact.py's estimate of the rendering
+// in it, in place of the messages when it `replaces` them and after them otherwise; the free space
+// is then what the other parts leave.
+function windowLine({ b, model }: Measured, rendering?: { tokens: number; replaces: boolean }): string {
+  const stays = staying(b)
+  const messages = messagesOf(b)
+  const buffer = b.categories.find(row => row.kind === 'buffer')
+  const parts: string[] = []
+  if (stays.length > 0) parts.push(`${approx(sum(stays))} ${listed(stays.map(row => lower(row.name)))}`)
+  if (rendering === undefined || !rendering.replaces) parts.push(`${approx(messages)} messages`)
+  if (rendering !== undefined) parts.push(`${approx(rendering.tokens)} rendering (estimate)`)
+  if (buffer !== undefined) parts.push(`${approx(buffer.tokens)} ${lower(buffer.name)}`)
+  const free =
+    rendering === undefined
+      ? (b.categories.find(row => row.kind === 'free')?.tokens ?? 0)
+      : b.rawMaxTokens - sum(stays) - (rendering.replaces ? 0 : messages) - rendering.tokens - (buffer?.tokens ?? 0)
+  parts.push(`${approx(free)} free space`)
+  const size = b.rawMaxTokens === model ? `${exact(model)} tokens` : `${exact(b.rawMaxTokens)} tokens (the auto-compact window; the model's window is ${exact(model)})`
+  return `${size}: ${parts.join('; ')}`
+}
+
+// The width of a field's label in pseudocompact.py's report (LABEL_WIDTH there).
+const LABEL_WIDTH = 'transcript'.length
+
+// `text`, a report of pseudocompact.py's, with the `window` line after its first line.
+function withWindow(text: string, value: string): string {
+  const cut = text.indexOf('\n')
+  const line = `  ${'window'.padEnd(LABEL_WIDTH)}  ${value}`
+  return cut < 0 ? `${text}\n${line}` : `${text.slice(0, cut)}\n${line}${text.slice(cut)}`
+}
+
+// The report's text with the window line, estimated from the breakdown `before` the rendering is
+// in the context, when the report asks for the line.
+function estimated(report: Report, before: Measured | undefined): string {
+  if (report.window === undefined || before === undefined) return report.message
+  return withWindow(report.message, windowLine(before, { tokens: report.tokens ?? 0, replaces: report.window === 'replaces' }))
 }
 
 // The option table that pseudocompact.py owns (COMMAND_OPTIONS), as `pseudocompact.py
@@ -163,17 +232,21 @@ const reason = (error: unknown) => (error instanceof Error ? error.message : Str
 
 // Starts a compaction with `summary` as its instructions; the companion plugin answers it with
 // the summary as the whole conversation. Then appends a notice that says how the compaction
-// went: a transcript row that the user sees and the model does not read.
-async function compact($: EngineInterface, summary: string, done: string): Promise<void> {
+// went: a transcript row that the user sees and the model does not read. After a compaction
+// with the summary, the notice is the report's `done` with the window line measured as /context
+// measures it, or estimated from the breakdown `before` when the session does not give one.
+async function compact($: EngineInterface, summary: string, report: Report, before: Measured | undefined): Promise<void> {
   let outcome: string
   try {
     const result = await $.session.compact({ instructions: summary })
-    outcome =
-      result.skip !== undefined
-        ? `Not pseudocompacted: ${result.skip}`
-        : result.messages.some(row => row.text === summary)
-          ? done
-          : 'The context was compacted, but not with the rendering: a plugin answered the compaction with messages of its own.'
+    if (result.skip !== undefined) outcome = `Not pseudocompacted: ${result.skip}`
+    else if (!result.messages.some(row => row.text === summary))
+      outcome = 'The context was compacted, but not with the rendering: a plugin answered the compaction with messages of its own.'
+    else {
+      const done = { ...report, message: report.done ?? report.message }
+      const after = report.window === undefined ? undefined : await breakdown($, 'full').catch(() => undefined)
+      outcome = after === undefined ? estimated(done, before) : withWindow(done.message, windowLine(after))
+    }
   } catch (error) {
     outcome = `Not pseudocompacted: ${reason(error)}`
   }
@@ -201,7 +274,8 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'pseudocompact' }, async ($, e) => {
-    const measured = await sizes($)
+    const before = await breakdown($, 'summary')
+    const measured = before === undefined ? undefined : sizes(before.b)
     const argv = [
       'python3', '-P', '-B', `${$.plugin.root}/pseudocompact.py`, await $.session.id(),
       `--command=${e.args}`, `--answerer=${(await answererLoaded($)) ? 'yes' : 'no'}`,
@@ -227,7 +301,7 @@ export const register: Register = on => {
         text: `Not pseudocompacted: pseudocompact.py exited with code ${run.exitCode} and did not print a report.\n${run.stderr.trim()}`,
       }
     }
-    if ((report.kind !== 'compact' && report.kind !== 'reingest') || !report.ok) return { text: report.message }
+    if ((report.kind !== 'compact' && report.kind !== 'reingest') || !report.ok) return { text: estimated(report, before) }
     if (run.isStdoutTruncated) {
       return {
         text: `${report.kind === 'reingest' ? 'Not reingested' : 'Not pseudocompacted'}: the rendering is longer than the 4 MiB of output that Claude Code returns from a process run.`,
@@ -235,11 +309,11 @@ export const register: Register = on => {
     }
     // --no-cut: the rendering goes into the context as a message the model reads after the
     // command's output, and the user does not see it.
-    if (report.kind === 'reingest') return { text: report.message, context: [run.stdout.slice(cut + 1).trimEnd()] }
+    if (report.kind === 'reingest') return { text: estimated(report, before), context: [run.stdout.slice(cut + 1).trimEnd()] }
     // The engine compacts between turns only, and the command holds the turn until it answers,
     // so a timer starts the compaction after the command has answered.
     const summary = run.stdout.slice(cut + 1).trimEnd()
-    $.clock.after(0, () => void compact($, summary, report.done ?? report.message))
+    $.clock.after(0, () => void compact($, summary, report, before))
     return { text: report.message }
   }).catch(() => ({ text: 'Not pseudocompacted: the /pseudocompact hook failed, and the context is unchanged.' }))
 
