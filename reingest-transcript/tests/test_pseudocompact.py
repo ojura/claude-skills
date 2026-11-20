@@ -13,6 +13,9 @@ SCRIPT = HERE / "pseudocompact" / "pseudocompact.py"
 SPEC = importlib.util.spec_from_file_location("reingest_extract", HERE / "extract.py")
 extract = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(extract)
+PC_SPEC = importlib.util.spec_from_file_location("pseudocompact", SCRIPT)
+pseudocompact = importlib.util.module_from_spec(PC_SPEC)
+PC_SPEC.loader.exec_module(pseudocompact)
 
 
 def turn(uuid, parent, role, text, **extra):
@@ -485,8 +488,18 @@ class WriteTests(unittest.TestCase):
         self.assertEqual((summary["type"], summary["parentUuid"], summary["logicalParentUuid"]),
                          ("user", None, "f2"))
         self.assertNotIn("compact_boundary", [r.get("subtype") for r in self.records(path)])
-        self.assertIn("The conversation this agent inherited from its parent now runs to",
-                      summary["message"]["content"])
+        first, head, *rendered = summary["message"]["content"].split("\n")
+        # The summary says which agent reads it, that the conversation in front of it is the
+        # parent's, and where the agent's own conversation starts.
+        self.assertTrue(first.startswith("[pseudocompact] You are agent af1, a fork of session %s. The "
+                                         "conversation before this message is that session's: you "
+                                         "inherited it when you were forked, it is not yours, and it "
+                                         "now runs to " % self.SESSION), first)
+        self.assertIn("; before this pseudocompaction it ended at ", first)
+        self.assertIn(" your context was replaced with interval 1 of 1", first)
+        self.assertTrue(first.endswith(pseudocompact.OWN_FORK_NOTE), first)
+        records = [json.loads(line) for line in rendered if line]
+        self.assertIn({"i": 2, "r": "fork", "own": True, "t": "x"}, records)
         # With --keep-fork-point, the write does not add a fork-context-ref, so the last one
         # still names u3.
         code, out = self.run_cli(self.SESSION, "--agent", "af1", "--keep-fork-point")

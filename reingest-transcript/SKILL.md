@@ -55,6 +55,7 @@ One JSON record per line:
 - **task**: a task notification.
 - **meta**: text the harness adds, by default shortened to its first line.
 - **sys**: interrupt markers, local slash commands and their output, a subagent's brief, and other text the harness adds.
+- **fork**: where a forked worker started, at the harness's fork boilerplate. `"own": true` marks the fork that started the transcript's worker, the newest boilerplate on its path, and `t` holds that boilerplate. A fork record without `own` is an earlier fork: super-subagent copies the source worker's records into a child's transcript, the source's own fork message among them, and `t` says it was left out. The records before the own fork record are the source worker's conversation.
 - **asst**: the model's text. **think**: its thinking.
 - **calls**: the tool calls of one response, whose records share a `message.id`, under every set of topics. Each call in `x` has `i`, the line of its `tool_use`, `n` the tool, `d` its description or else its arguments, `id` and `in` its id and input, `out` its result, and `err` true when the result is an error, as the topics ask.
 - **summary**: a compaction's summary.
@@ -105,7 +106,7 @@ A session started before the links were made loads them after `/reload-plugins`.
 A worker's transcript keeps the framing that the harness and super-subagent put around messages; the rendering keeps the words and drops the framing:
 - "The user sent a new message while you were working:" and its closing paragraph: a `user` record, `queued`.
 - "The coordinator sent a message while you were working:" and "Address this before completing your current task.": a `team` record from `coordinator`, `queued`.
-- `<fork-boilerplate>`: a one-line `meta` record; a directive after it in the same message ("Your directive: ...") is a `team` record from `parent`. super-subagent ends each child's copy with the same message.
+- `<fork-boilerplate>`: a `fork` record, with the boilerplate for the fork that started the worker and without it for an earlier one; a directive after it in the same message ("Your directive: ...") is a `team` record from `parent`. super-subagent ends each child's copy with the same message.
 - A task notification's "[SYSTEM NOTIFICATION - NOT USER INPUT]" preamble: dropped; the notification is a `task` record.
 
 ## Pseudocompacting a transcript that is not running
@@ -125,7 +126,9 @@ It refuses a main session that a running process holds, which it finds from the 
 ## Pseudocompacting a subagent
 A parent shrinks a stale or full subagent, or light-resumes a stale fork, in two steps: `pseudocompact.py <session> --write --agent <id>`, then `SendMessage` to `<id>`. `/pseudocompact --agent <id>` does the first step from the main prompt. The subagent keeps its id, so SendMessage from the parent, its teammates and the coordinator still reaches it by that id.
 
-For a fork this is the light resume: the resumed request reads the parent's conversation as it is now from the prompt cache, which the parent's own requests keep warm, and adds only the rendering of the fork's own records. A subagent that is not a fork resumes with its own system prompt and the rendering. For a fork whose inherited conversation was moved, the summary's first line says where the parent's conversation now ends and where it ended before this pseudocompaction.
+For a fork this is the light resume: the resumed request reads the parent's conversation as it is now from the prompt cache, which the parent's own requests keep warm, and adds only the rendering of the fork's own records. A subagent that is not a fork resumes with its own system prompt and the rendering.
+
+The summary of a subagent starts by naming the agent that reads it ("You are agent ID."). The resumed fork reads the parent's conversation first and the summary after it, so a fork's summary also says that the conversation before it is the parent session's, which the fork inherited and which is not its own, and where it ends: where it now ends and where it ended before this pseudocompaction, or, with `--keep-fork-point`, where it still ends. When the rendering holds the fork record that started the agent, the first line ends by saying that the agent's own conversation starts there, with its parent's directive after it, and that records before it are the conversation of the worker it was forked from. The legend in the head record describes the `fork` record the same way.
 
 ## How the conversation is followed
 The script starts at the newest message and follows each message's parent link back to the first message; the branches the conversation left, such as an edited prompt or a retried response, are left out. `--scope main` takes the records without `isSidechain`, the records of a main session's transcript, and `--scope sidechain` the records with it, the records of a worker's transcript. Both follow `logicalParentUuid` where a record has one and `parentUuid` otherwise, which leads through compaction boundaries; subagents can compact on their own, and the sidechain scope follows their boundaries the same way. `<system-reminder>` blocks are removed.

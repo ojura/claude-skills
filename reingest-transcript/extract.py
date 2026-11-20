@@ -37,9 +37,13 @@ Output is JSONL by default, one record per line:
 `r` says what a record is: user (typed by the user), team (a message from another agent: a
 teammate, a peer session or subagent, or a fork's coordinator), task (a task notification), meta
 (text the harness adds, by default shortened to its first line), sys (other user-role text, such
-as interrupt markers, slash commands and their output, and a worker's brief), asst (the model's
-text), think (its thinking), calls (the tool calls of one response, with their results when
-asked for), summary (a compaction's summary), interval (where an interval starts), copied (where
+as interrupt markers, slash commands and their output, and a worker's brief), fork (where a
+forked worker started, at the harness's fork boilerplate: `own: true` marks the fork that started
+this transcript's worker and keeps the boilerplate in `t`; a fork record without it is an earlier
+fork, copied with the records of the worker this one was forked from, and the records before the
+own fork record are that worker's conversation), asst (the model's text), think (its thinking),
+calls (the tool calls of one response, with their results when asked for), summary (a
+compaction's summary), interval (where an interval starts), copied (where
 the records copied from a /pseudocompact summary start), break (where a record's parent link
 could not be followed as recorded, and what the rendering did instead). `queued: true` marks a
 message that arrived while a turn was running. `--format md` writes the records as plain text,
@@ -609,16 +613,40 @@ USER_MID_TURN = "The user sent a new message while you were working:\n"
 COORDINATOR_MID_TURN = "The coordinator sent a message while you were working:\n"
 MID_TURN_TAILS = ("\n\nThis is how Claude Code surfaces messages the user sends mid-turn",
                   "\n\nAddress this before completing your current task.")
-FORK_BOILERPLATE_RE = re.compile(r"\A<fork-boilerplate>.*?</fork-boilerplate>\s*", re.S)
+FORK_BOILERPLATE_RE = re.compile(r"\A<fork-boilerplate>(.*?)</fork-boilerplate>\s*", re.S)
 DIRECTIVE_PREFIX = "Your directive:"
 LOCAL_COMMAND_RE = re.compile(
     r"\A\s*<command-name>(.*?)</command-name>\s*(?:<command-message>.*?</command-message>\s*)?"
     r"(?:<command-args>(.*?)</command-args>\s*)?\Z", re.S)
 LOCAL_OUTPUT_RE = re.compile(r"\A\s*<local-command-(stdout|stderr)>(.*?)</local-command-\1>\s*\Z", re.S)
 LOCAL_CAVEAT_RE = re.compile(r"\A\s*<local-command-caveat>.*?</local-command-caveat>\s*\Z", re.S)
-FRAMING_STUBS = {
-    "fork": "[[fork boilerplate left out]]",
-}
+# The text of a fork record for an earlier fork: a worker forked from another worker copies that
+# worker's records, its fork boilerplate among them. The newest boilerplate on the path started this
+# transcript's worker, and its fork record keeps the boilerplate (Renderer.own_fork).
+EARLIER_FORK = "[[the fork boilerplate that started a worker this one was forked from, left out]]"
+
+
+def message_text(content):
+    """The text of a user-role message's content, a string or a list of blocks, without its
+    <system-reminder> blocks."""
+    texts = []
+    if isinstance(content, str):
+        t = SR.sub("", content).strip()
+        if t:
+            texts.append(t)
+    elif isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text":
+                t = SR.sub("", b.get("text") or "").strip()
+                if t:
+                    texts.append(t)
+    return "\n".join(texts)
+
+
+def fork_boilerplate(text):
+    """The harness's fork boilerplate at the start of `text`, without its tags, or None."""
+    m = FORK_BOILERPLATE_RE.match(text)
+    return m.group(1).strip() if m else None
 
 
 def unwrap(text):
@@ -976,6 +1004,11 @@ class Renderer:
         self.results = tool_results(off_path + list(path)) if "tool-results" in topics else {}
         self.tools = collections.Counter()
         self.cache = {}
+        # The message that started this transcript's worker as a fork: the newest message on the
+        # path that starts with the harness's fork boilerplate, or None.
+        self.own_fork = next((o.get("uuid") for o in reversed(path)
+                              if o.get("type") == "user" and fork_boilerplate(
+                                  message_text((o.get("message") or {}).get("content")))), None)
 
     def response_of(self, o):
         """The records of `o`'s response, in file order: those on the path, and those whose
@@ -1066,27 +1099,20 @@ class Renderer:
         """The records a user-role record renders to, without their line numbers."""
         if "user" not in self.topics:
             return []
-        texts = []
-        if isinstance(content, str):
-            t = SR.sub("", content).strip()
-            if t:
-                texts.append(t)
-        elif isinstance(content, list):
-            for b in content:
-                if isinstance(b, dict) and b.get("type") == "text":
-                    t = SR.sub("", b.get("text") or "").strip()
-                    if t:
-                        texts.append(t)
-        body = "\n".join(texts)
-        if not body:
+        text = message_text(content)
+        if not text:
             return []
-        body, framing = unwrap(body)
+        body, framing = unwrap(text)
         if framing == "caveat":
             return []
         if framing == "command":
             return [{"r": "sys", "t": body}] if body else []
-        if framing in FRAMING_STUBS:
-            out = [{"r": "meta", "t": FRAMING_STUBS[framing]}]
+        if framing == "fork":
+            # The fork that started this transcript's worker keeps its boilerplate, which tells
+            # the worker what it is; an earlier fork's is left out.
+            own = o.get("uuid") == self.own_fork
+            out = [{"r": "fork", "own": True, "t": fork_boilerplate(text)} if own
+                   else {"r": "fork", "t": EARLIER_FORK}]
             if body:
                 out.append({"r": "team", "msgs": [{"from": "parent", "t": body}]})
             return out

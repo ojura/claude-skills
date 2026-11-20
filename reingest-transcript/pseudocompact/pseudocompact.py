@@ -84,7 +84,12 @@ LEGEND = ("Each line after this one is one JSON record, and r says what it is: u
           "typed), team (a message from another agent), task (a task notification), meta (text "
           "the harness added, by default shortened to its first line), sys (interrupt markers, "
           "slash commands and their output, a subagent's brief, and other text the harness "
-          "added), asst (your text), think (your thinking), calls (the tool calls of one response "
+          "added), fork (where a forked worker started, at the harness's fork boilerplate: own "
+          "true marks the one that started you, with the boilerplate in t and your parent's "
+          "directive in the team record after it; a fork record without own is an earlier fork, "
+          "copied with the records of the worker you were forked from, and every record before "
+          "your own fork record is that worker's conversation, its asst and think records "
+          "included), asst (your text), think (your thinking), calls (the tool calls of one response "
           "in x, each with i, n the tool, d its description or else its arguments cut to 80 "
           "characters, id and in its id and input, out its result, and err true when the result "
           "is an error), "
@@ -340,11 +345,43 @@ def context_now(objs, belongs):
 
 # ---- the summary -----------------------------------------------------------------------------
 
-def truncate_summary(source, line_tail=""):
+def truncate_summary(source, opening=""):
+    """The notice of a --truncate. `opening` says whose context it is, for a worker (who_line)."""
     head = {"r": "head", "pseudocompact": "truncate", "src": source, "at": stamp()}
-    return ("%sAt %s the context was cleared and replaced with this notice. The transcript %s keeps "
-            "the conversation, and a later pseudocompaction without --truncate renders it back.%s"
-            "\n%s" % (extract.MARKER, now_local(), tilde(source), line_tail, jline(head)))
+    return ("%s%sAt %s %s context was cleared and replaced with this notice. The transcript %s "
+            "keeps the conversation, and a later pseudocompaction without --truncate renders it "
+            "back.\n%s" % (extract.MARKER, opening, now_local(), "your" if opening else "the",
+                           tilde(source), jline(head)))
+
+
+def who_line(agent, ref, retarget_tip=None, point=None, added=False):
+    """The start of a worker's summary: which agent reads it, and, for a fork, that the
+    conversation in front of the summary is its parent's, which the agent inherited when it was
+    forked, and where that conversation ends. `ref` is the fork's last fork-context-ref, or None
+    for a worker that is not a fork of a session; `retarget_tip` the parent's record at which the
+    new fork-context-ref ends the inherited conversation, and `point` the one at which it ended
+    before. With `added` (--no-cut) the summary follows the agent's own records, so only the
+    agent is named."""
+    if ref is None or added:
+        return "You are agent %s. " % agent
+    when = lambda record: extract.localtime((record or {}).get("timestamp") or "")
+    if retarget_tip is not None:
+        end = "now runs to %s%s" % (when(retarget_tip), "; before this pseudocompaction it ended at "
+                                    "%s" % when(point) if point else "")
+    elif point is not None:
+        end = "ends at %s, where it ended before" % when(point)
+    else:
+        end = "ends where it ended before"
+    return ("You are agent %s, a fork of session %s. The conversation before this message is that "
+            "session's: you inherited it when you were forked, it is not yours, and it %s. "
+            % (agent, ref.get("parentSessionId"), end))
+
+
+# What a worker's summary says when its rendering holds the fork record that started the worker.
+OWN_FORK_NOTE = (" Your own conversation starts at the fork record with own true, which holds the "
+                 "fork boilerplate; your parent's directive follows it. Records before it, when "
+                 "there are any, are the conversation of the worker you were forked from, not "
+                 "yours.")
 
 
 # What a report's first line says the summary goes into, as (after a write, in a dry run).
@@ -354,11 +391,13 @@ ADDED_HOLDS = ("the context now also holds", "the context would also hold")
 
 
 def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped, belongs,
-         budget, line_tail="", room_note="", holds=CONTEXT_HOLDS, added=False):
-    """What the summary contains and its text, as (report, summary or None). `line_tail` ends
-    the summary's first line (a fork's note on where its inherited conversation now ends);
-    `room_note` follows the room's size in the report and says where the size came from, when it
-    is not the room that /pseudocompact computed. `holds` starts the report's first line.
+         budget, opening="", room_note="", holds=CONTEXT_HOLDS, added=False):
+    """What the summary contains and its text, as (report, summary or None). `opening` starts
+    the summary's first line for a worker: which agent it is, and for a fork where its inherited
+    conversation ends (who_line); the summary then speaks of "your context", and of the worker's
+    own fork record when the rendering holds it (OWN_FORK_NOTE). `room_note` follows the room's
+    size in the report and says where the size came from, when it is not the room that
+    /pseudocompact computed. `holds` starts the report's first line.
 
     With `added` (--no-cut) the rendering is added to a context that keeps what it holds, so
     `budget` is the context's free space, the live interval counts as in the context, and so do
@@ -393,8 +432,9 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
         return extract.limit_intervals(intervals, renderer, selected_all[0], selected_all[1],
                                        last, cap_tokens, keep=live)
 
-    def first_line(selected, contained):
-        """The summary's first line: when, which intervals and how, the topics and the transcript."""
+    def first_line(selected, contained, own_fork=False):
+        """The summary's first line: whose context, when, which intervals and how, the topics and
+        the transcript; with `own_fork`, where the worker's own conversation starts."""
         if contained:
             sources = len(set(contained.values()))
             copied = "copied from %s" % ("the earlier pseudocompaction" if sources == 1
@@ -407,14 +447,16 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
         else:
             how = ", rendered from the transcript"
         everything = set(selected) | set(contained)
+        whose = "your" if opening else "the"
+        tail = OWN_FORK_NOTE if own_fork else ""
         if added:
-            return ("%sAt %s /pseudocompact --no-cut added %s of %d to the context%s. Topics: %s. "
+            return ("%s%sAt %s /pseudocompact --no-cut added %s of %d to %s context%s. Topics: %s. "
                     "Transcript: %s.%s"
-                    % (extract.MARKER, now_local(), counted("interval", everything), n, how,
-                       ", ".join(topics), tilde(source), line_tail))
-        return ("%sAt %s the context was replaced with %s of %d%s. Topics: %s. Transcript: %s.%s"
-                % (extract.MARKER, now_local(), counted("interval", everything),
-                   n, how, ", ".join(topics), tilde(source), line_tail))
+                    % (extract.MARKER, opening, now_local(), counted("interval", everything), n,
+                       whose, how, ", ".join(topics), tilde(source), tail))
+        return ("%s%sAt %s %s context was replaced with %s of %d%s. Topics: %s. Transcript: %s.%s"
+                % (extract.MARKER, opening, now_local(), whose, counted("interval", everything),
+                   n, how, ", ".join(topics), tilde(source), tail))
 
     def summary_of(selected, contained, kept):
         records, _ = renderer.assemble(intervals, selected, kept)
@@ -423,7 +465,8 @@ def plan(a, topics, words, ranges, source, path, breaks, by_uuid, objs, skipped,
         # extract.py does not read as a pseudocompaction that contains intervals.
         head = {"r": "head", "pseudocompact": "added" if added else "reingest", "src": source,
                 "topics": list(topics), "holds": starts, "at": stamp(), "legend": LEGEND}
-        return (first_line(selected, contained) + "\n" + jline(head) + "\n"
+        own_fork = bool(opening) and any(r.get("r") == "fork" and r.get("own") for r in records)
+        return (first_line(selected, contained, own_fork) + "\n" + jline(head) + "\n"
                 + "".join(extract.jsonl(r) for r in records))
 
     before = rendered | set(contained_in)
@@ -565,7 +608,7 @@ def write(a, topics, words, ranges, target):
             % (agent, pending[0], age))}
 
     # A fork resumes on its parent's conversation; by default up to the parent's newest message.
-    retarget, line_tail = None, ""
+    retarget, tip = None, None
     if ref is not None and not a.keep_fork_point and not a.no_cut:
         parent_file = extract.resolve_transcript(ref.get("parentSessionId") or "")
         pobjs, _ = extract.load(parent_file)
@@ -578,11 +621,11 @@ def write(a, topics, words, ranges, target):
                                             % ref.get("parentSessionId")}
         retarget = {"type": "fork-context-ref", "agentId": agent,
                     "parentSessionId": ref.get("parentSessionId"), "parentLastUuid": tip["uuid"]}
-        point = extract.fork_point(ref)
-        line_tail = (" The conversation this agent inherited from its parent now runs to %s%s."
-                     % (extract.localtime(tip.get("timestamp") or ""),
-                        "; before this pseudocompaction it ended at %s"
-                        % extract.localtime(point.get("timestamp") or "") if point else ""))
+    # The summary of a worker says which agent reads it; a fork's resume puts its parent's
+    # conversation in front of the summary, so the summary also says that conversation is not the
+    # agent's and where it ends.
+    opening = (who_line(agent, ref, tip, extract.fork_point(ref) if ref is not None else None,
+                        added=a.no_cut) if sidechain else "")
 
     who = "agent %s" % agent if sidechain else "the session"
     if a.no_cut:
@@ -604,10 +647,10 @@ def write(a, topics, words, ranges, target):
     if a.truncate:
         report, summary = ({"ok": True, "dry_run": a.dry_run,
                             "message": "%s only a notice." % holds[1 if a.dry_run else 0]},
-                           truncate_summary(target, line_tail))
+                           truncate_summary(target, opening))
     else:
         report, summary = plan(a, topics, words, ranges, target, path, breaks, by_uuid, objs,
-                               skipped, belongs, budget, line_tail, room_note, holds,
+                               skipped, belongs, budget, opening, room_note, holds,
                                added=a.no_cut)
     if not report["ok"]:
         return {**report, "message": "Not written: " + report["message"]}
