@@ -491,10 +491,9 @@ class WriteTests(unittest.TestCase):
                          ("compact_boundary", "aw1", True))
         self.assertEqual((summary["parentUuid"], summary["agentId"]), (boundary["uuid"], "aw1"))
         content = summary["message"]["content"].splitlines()
-        self.assertTrue(content[0].startswith("[pseudocompact] You are the resumed subagent aw1, "
-                                              "not the lead."))
+        self.assertTrue(content[0].startswith("[pseudocompact] You are subagent aw1."))
         self.assertEqual(json.loads(content[-1])["r"], "resume")
-        self.assertIn("already running as subagent aw1", json.loads(content[-1])["t"])
+        self.assertTrue(json.loads(content[-1])["t"].startswith("You are subagent aw1."))
         self.assertIn("  resume      SendMessage to aw1; it starts from the summary", out)
 
     def test_a_fork_gets_a_new_fork_context_ref_and_the_summary_without_a_boundary(self):
@@ -513,7 +512,9 @@ class WriteTests(unittest.TestCase):
         path = self.agent_file("agent-fork-af1.jsonl", [
             {"type": "fork-context-ref", "agentId": "af1", "parentSessionId": self.SESSION,
              "parentLastUuid": "a1"},
-            turn("f1", None, "user", "<fork-boilerplate>\nx\n</fork-boilerplate>\n\nYour directive: go",
+            turn("f0", None, "user", "<fork-boilerplate>\nearlier fork\n</fork-boilerplate>",
+                 isSidechain=True, agentId="af1", sessionId=self.SESSION),
+            turn("f1", "f0", "user", "<fork-boilerplate>\nx\n</fork-boilerplate>\n\nYour directive: go",
                  isSidechain=True, agentId="af1", sessionId=self.SESSION),
             turn("f2", "f1", "assistant", "fork work", isSidechain=True, agentId="af1",
                  sessionId=self.SESSION),
@@ -528,21 +529,18 @@ class WriteTests(unittest.TestCase):
         first, head, *rendered = summary["message"]["content"].split("\n")
         # The summary says which agent reads it, that the conversation in front of it is the
         # parent's, and where the agent's own conversation starts.
-        self.assertTrue(first.startswith("[pseudocompact] You are the resumed subagent af1, not "
-                                         "the lead. The conversation above is inherited from lead "
-                                         "session %s." % self.SESSION), first)
-        self.assertIn("its assistant replies and tool calls are the lead's", first)
-        self.assertIn("It now runs to ", first)
+        identity = "You are subagent af1, the final fork in this history."
+        self.assertTrue(first.startswith(extract.MARKER + identity), first)
+        self.assertIn("from parent session %s and now runs to " % self.SESSION, first)
         self.assertIn("; before this pseudocompaction it ended at ", first)
         self.assertIn(" your context was replaced with interval 1 of 1", first)
         self.assertTrue(first.endswith(pseudocompact.OWN_FORK_NOTE), first)
         records = [json.loads(line) for line in rendered if line]
-        self.assertIn({"i": 2, "r": "fork", "own": True, "t": "x"}, records)
+        self.assertEqual([(r.get("own"), r["i"]) for r in records if r["r"] == "fork"],
+                         [(None, 2), (True, 3)])
         self.assertEqual(records[-2]["t"], "fork work")
         self.assertEqual(records[-1]["r"], "resume")
-        self.assertIn("The records above are history.", records[-1]["t"])
-        self.assertIn("Handle new messages after this summary as this subagent.", records[-1]["t"])
-        self.assertIn("Do not route them to your own agent ID.", records[-1]["t"])
+        self.assertTrue(records[-1]["t"].startswith(identity))
         # With --keep-fork-point, the write does not add a fork-context-ref, so the last one
         # still names u3.
         code, out = self.run_cli(self.SESSION, "--agent", "af1", "--keep-fork-point")
@@ -560,9 +558,9 @@ class WriteTests(unittest.TestCase):
         code, out = self.run_cli(self.SESSION, "--agent", "af1", "--last", "1")
         self.assertEqual(code, 0, out)
         first, head, *rendered = self.records(path)[-1]["message"]["content"].splitlines()
-        self.assertIn("not the lead", first)
+        self.assertIn(identity, first)
         self.assertNotIn(pseudocompact.OWN_FORK_NOTE, first)
-        self.assertIn("already running as subagent af1", json.loads(rendered[-1])["t"])
+        self.assertIn(identity, json.loads(rendered[-1])["t"])
 
     def test_truncated_worker_keeps_its_role(self):
         self.main_session()
@@ -572,9 +570,9 @@ class WriteTests(unittest.TestCase):
         code, out = self.run_cli(self.SESSION, "--agent", "aw1", "--truncate")
         self.assertEqual(code, 0, out)
         notice, head, footer = self.records(path)[-1]["message"]["content"].splitlines()
-        self.assertIn("not the lead", notice)
+        self.assertIn("You are subagent aw1.", notice)
         self.assertEqual(json.loads(head)["pseudocompact"], "truncate")
-        self.assertIn("already running as subagent aw1", json.loads(footer)["t"])
+        self.assertIn("You are subagent aw1.", json.loads(footer)["t"])
 
     def test_no_cut_appends_the_rendering_after_a_workers_newest_record(self):
         self.main_session()
@@ -596,7 +594,7 @@ class WriteTests(unittest.TestCase):
                          ("w3", "aw3", True, "user"))
         self.assertIn("first answer", added["message"]["content"])
         self.assertNotIn("after the compaction", added["message"]["content"])
-        self.assertIn("already running as subagent aw3",
+        self.assertIn("You are subagent aw3.",
                       json.loads(added["message"]["content"].splitlines()[-1])["t"])
         self.assertIn("Reingested: agent aw3's context now also holds interval 1 of 2", out)
         self.assertIn("  resume      SendMessage to aw3; it resumes with its context and the "

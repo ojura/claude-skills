@@ -983,6 +983,13 @@ def interval_marker(iv):
 SUMMARY_RECORDS = object()
 
 
+def own_fork_uuid(path):
+    """The newest fork boilerplate started the worker whose transcript this is."""
+    return next((o.get("uuid") for o in reversed(path)
+                 if o.get("type") == "user" and fork_boilerplate(
+                     message_text((o.get("message") or {}).get("content")))), None)
+
+
 class Renderer:
     """Renders intervals of one conversation under one set of topics."""
 
@@ -1004,11 +1011,7 @@ class Renderer:
         self.results = tool_results(off_path + list(path)) if "tool-results" in topics else {}
         self.tools = collections.Counter()
         self.cache = {}
-        # The message that started this transcript's worker as a fork: the newest message on the
-        # path that starts with the harness's fork boilerplate, or None.
-        self.own_fork = next((o.get("uuid") for o in reversed(path)
-                              if o.get("type") == "user" and fork_boilerplate(
-                                  message_text((o.get("message") or {}).get("content")))), None)
+        self.own_fork = own_fork_uuid(path)
 
     def response_of(self, o):
         """The records of `o`'s response, in file order: those on the path, and those whose

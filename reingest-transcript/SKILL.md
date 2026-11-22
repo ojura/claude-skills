@@ -130,9 +130,7 @@ A parent shrinks a stale or full subagent, or light-resumes a stale fork, in two
 
 For a fork this is the light resume: the resumed request reads the parent's conversation as it is now from the prompt cache, which the parent's own requests keep warm, and adds only the rendering of the fork's own records. A subagent that is not a fork resumes with its own system prompt and the rendering.
 
-A subagent's summary starts with its ID and says that it is the worker, not the lead. A resumed fork reads the lead's conversation before the summary. The opening identifies that conversation as background, distinguishes the lead's replies and tool calls from the worker's, and gives the end of the inherited conversation. If the rendering includes the worker's original `fork` record, the opening also points to it and the directive that follows it.
-
-The last line, a `resume` record, repeats the worker's role just before it reads the new message. It tells the worker to handle new messages itself instead of forwarding them to its own ID. Later renderings copy the conversation records but skip the old `resume` record because it addressed the reader of that summary.
+When a worker has been forked several times, read the history in order. The last fork is the worker you are resuming. If its fork record is included, `"own": true` marks where its own conversation begins.
 
 ## How the conversation is followed
 The script starts at the newest message and follows each message's parent link back to the first message; the branches the conversation left, such as an edited prompt or a retried response, are left out. `--scope main` takes the records without `isSidechain`, the records of a main session's transcript, and `--scope sidechain` the records with it, the records of a worker's transcript. Both follow `logicalParentUuid` where a record has one and `parentUuid` otherwise, which leads through compaction boundaries; subagents can compact on their own, and the sidechain scope follows their boundaries the same way. `<system-reminder>` blocks are removed.

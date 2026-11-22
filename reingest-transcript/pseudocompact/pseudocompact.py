@@ -364,7 +364,13 @@ def truncate_summary(source, opening="", footer=""):
                              tilde(source), jline(head), footer))
 
 
-def who_line(agent, ref, retarget_tip=None, point=None, added=False):
+def worker_identity(agent, forked):
+    if forked:
+        return "You are subagent %s, the final fork in this history." % agent
+    return "You are subagent %s. This summary describes your work." % agent
+
+
+def who_line(identity, ref, retarget_tip=None, point=None, added=False):
     """The start of a worker's summary: which agent reads it, and, for a fork, that the
     conversation in front of the summary is its parent's, which the agent inherited when it was
     forked, and where that conversation ends. `ref` is the fork's last fork-context-ref, or None
@@ -372,9 +378,8 @@ def who_line(agent, ref, retarget_tip=None, point=None, added=False):
     new fork-context-ref ends the inherited conversation, and `point` the one at which it ended
     before. With `added` (--no-cut) the summary follows the agent's own records, so only the
     agent is named."""
-    identity = "You are the resumed subagent %s, not the lead. " % agent
     if ref is None or added:
-        return identity
+        return identity + " "
     when = lambda record: extract.localtime((record or {}).get("timestamp") or "")
     if retarget_tip is not None:
         end = "now runs to %s%s" % (when(retarget_tip), "; before this pseudocompaction it ended at "
@@ -383,24 +388,19 @@ def who_line(agent, ref, retarget_tip=None, point=None, added=False):
         end = "ends at %s, where it ended before" % when(point)
     else:
         end = "ends where it ended before"
-    return (identity + "The conversation above is inherited from lead session %s. Its user "
-            "messages were addressed to the lead; its assistant replies and tool calls are the "
-            "lead's. Use that history as background for your assignment. It %s. "
+    return (identity + " The history above comes from parent session %s and %s. "
             % (ref.get("parentSessionId"), end))
 
 
-def resume_footer(agent):
+def resume_footer(identity):
     """Put the agent's role next to the incoming message, after the rendering."""
     return "\n" + jline({"r": "resume", "t": (
-        "You are already running as subagent %s, not the lead. The records above are history. "
-        "Handle new messages after this summary as this subagent. Do not route them to your own "
-        "agent ID." % agent)})
+        identity + " Continue your own conversation from here.")})
 
 
 # What a worker's summary says when its rendering holds the fork record that started the worker.
-OWN_FORK_NOTE = (" In the records below, your conversation starts at the fork record with own "
-                 "true. The next record contains your original directive. Any earlier turns "
-                 "belong to the worker you were forked from.")
+OWN_FORK_NOTE = (' Your own conversation begins at the fork record marked "own": true. You inherited '
+                 "the earlier records.")
 
 
 # What a report's first line says the summary goes into, as (after a write, in a dry run).
@@ -653,12 +653,15 @@ def write(a, topics, words, ranges, target):
                                             % ref.get("parentSessionId")}
         retarget = {"type": "fork-context-ref", "agentId": agent,
                     "parentSessionId": ref.get("parentSessionId"), "parentLastUuid": tip["uuid"]}
-    # The summary of a worker says which agent reads it; a fork's resume puts its parent's
-    # conversation in front of the summary, so the summary also says that conversation is not the
-    # agent's and where it ends.
-    opening = (who_line(agent, ref, tip, extract.fork_point(ref) if ref is not None else None,
-                        added=a.no_cut) if sidechain else "")
-    footer = resume_footer(agent) if sidechain else ""
+    # Repeat the same identity before and after the rendered history. A fork may be created
+    # from another worker's records even when it does not inherit a live session prefix.
+    opening, footer = "", ""
+    if sidechain:
+        forked = ref is not None or extract.own_fork_uuid(path) is not None
+        identity = worker_identity(agent, forked)
+        point = extract.fork_point(ref) if ref is not None else None
+        opening = who_line(identity, ref, tip, point, added=a.no_cut)
+        footer = resume_footer(identity)
 
     who = "agent %s" % agent if sidechain else "the session"
     if a.no_cut:
