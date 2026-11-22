@@ -1,3 +1,4 @@
+import datetime
 import importlib.util
 import json
 import os
@@ -475,8 +476,20 @@ class WriteTests(unittest.TestCase):
         self.assertIn("the context was cleared and replaced with this notice",
                       summary["message"]["content"])
 
-    def agent_file(self, name, objects):
+    LONG_AGO = "2000-01-01T00:00:00.000Z"
+
+    def agent_file(self, name, objects, written=None):
+        """A worker's transcript. Its records without a timestamp get `written`, by default long
+        ago, so the worker counts as stopped; a test of a worker that is still running passes
+        a recent time."""
+        stamp = written or self.LONG_AGO
+        objects = [o if "timestamp" in o or "uuid" not in o else {**o, "timestamp": stamp}
+                   for o in objects]
         return self.write_file(self.project / self.SESSION / "subagents" / name, objects)
+
+    @staticmethod
+    def now_stamp():
+        return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
     def test_a_worker_gets_the_boundary_and_summary_with_its_agent_id(self):
         self.main_session()
@@ -616,21 +629,95 @@ class WriteTests(unittest.TestCase):
         self.assertEqual([(r["id"], r["name"], r["description"]) for r in rows],
                          [("adone1", "parser", "check the parser")])
 
+    def worker_records(self, agent, *tail):
+        return [turn("w1", None, "user", "brief", isSidechain=True, agentId=agent,
+                     sessionId=self.SESSION), *tail]
+
+    def call(self, uuid, parent, agent, call_id, **input_):
+        return {"uuid": uuid, "parentUuid": parent, "type": "assistant", "isSidechain": True,
+                "agentId": agent, "sessionId": self.SESSION,
+                "message": {"role": "assistant", "id": "m" + uuid, "content": [
+                    {"type": "tool_use", "id": call_id, "name": "Bash", "input": input_}]}}
+
+    def result(self, uuid, parent, agent, call_id, text):
+        return {"uuid": uuid, "parentUuid": parent, "type": "user", "isSidechain": True,
+                "agentId": agent, "sessionId": self.SESSION,
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": call_id, "content": text}]}}
+
     def test_a_worker_waiting_on_a_tool_call_is_refused(self):
         self.main_session()
-        path = self.agent_file("agent-aw2.jsonl", [
-            turn("w1", None, "user", "brief", isSidechain=True, agentId="aw2", sessionId=self.SESSION),
-            {"uuid": "w2", "parentUuid": "w1", "type": "assistant", "isSidechain": True,
-             "agentId": "aw2", "sessionId": self.SESSION,
-             "message": {"role": "assistant", "id": "m1", "content": [
-                 {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "sleep 99"}}]}},
-        ])
+        path = self.agent_file("agent-aw2.jsonl", self.worker_records(
+            "aw2", self.call("w2", "w1", "aw2", "c1", command="sleep 99")),
+            written=self.now_stamp())
         size = path.stat().st_size
         code, out = self.run_cli(self.SESSION, "--agent", "aw2")
         self.assertEqual(code, 1)
-        self.assertIn("may still be running", out)
+        self.assertIn("may be mid-turn, waiting on tool call c1", out)
         self.assertEqual(path.stat().st_size, size)
 
+    def test_a_worker_that_wrote_recently_is_refused_without_a_pending_call(self):
+        # Its newest call has a result, so it may be waiting on the model's next response; the
+        # file's own time does not count, only the time of the worker's newest record.
+        self.main_session()
+        path = self.agent_file("agent-aw4.jsonl", self.worker_records(
+            "aw4", self.call("w2", "w1", "aw4", "c1", command="true"),
+            self.result("w3", "w2", "aw4", "c1", "done")), written=self.now_stamp())
+        size = path.stat().st_size
+        code, out = self.run_cli(self.SESSION, "--agent", "aw4")
+        self.assertEqual(code, 1)
+        self.assertIn("may be mid-turn, waiting on the model's next response", out)
+        self.assertIn("nothing on disk shows one", out)
+        self.assertEqual(path.stat().st_size, size)
+        # Its metadata saying it finished lets the write through.
+        (path.parent / "agent-aw4.meta.json").write_text(json.dumps({"finished": True}))
+        code, out = self.run_cli(self.SESSION, "--agent", "aw4")
+        self.assertEqual(code, 0, out)
+
+    def test_background_work_that_has_not_reported_back_is_refused_even_when_finished(self):
+        self.main_session()
+        started = "Command running in background with ID: bx1. Output is being written to: x"
+        path = self.agent_file("agent-aw5.jsonl", self.worker_records(
+            "aw5", self.call("w2", "w1", "aw5", "c1", command="ctest", run_in_background=True),
+            self.result("w3", "w2", "aw5", "c1", started)))
+        (path.parent / "agent-aw5.meta.json").write_text(json.dumps({"finished": True}))
+        size = path.stat().st_size
+        code, out = self.run_cli(self.SESSION, "--agent", "aw5")
+        self.assertEqual(code, 1)
+        self.assertIn("background work that has not reported back (tool call c1, task bx1)", out)
+        self.assertEqual(path.stat().st_size, size)
+        # Once its notification is in the transcript, the work has ended.
+        records = self.records(path) + [{
+            "uuid": "w4", "parentUuid": "w3", "type": "attachment", "isSidechain": True,
+            "agentId": "aw5", "sessionId": self.SESSION, "timestamp": self.LONG_AGO,
+            "attachment": {"type": "queued_command", "prompt": (
+                "<task-notification>\n<task-id>bx1</task-id>\n<tool-use-id>c1</tool-use-id>\n"
+                "<status>completed</status>\n</task-notification>")}}]
+        self.write_file(path, records)
+        code, out = self.run_cli(self.SESSION, "--agent", "aw5")
+        self.assertEqual(code, 0, out)
+
+    def test_the_undo_line_holds_only_while_nothing_was_appended(self):
+        self.main_session()
+        path = self.agent_file("agent-aw6.jsonl", self.worker_records(
+            "aw6", turn("w2", "w1", "assistant", "done", isSidechain=True, agentId="aw6",
+                        sessionId=self.SESSION)))
+        before = path.stat().st_size
+        completed = subprocess.run([sys.executable, str(SCRIPT), self.SESSION, "--agent", "aw6",
+                                    "--write", "--json"], text=True, capture_output=True,
+                                   env={**os.environ, "HOME": self.home.name})
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        report = json.loads(completed.stdout.splitlines()[0])
+        newest = [r for r in self.records(path) if r.get("uuid")][-1]
+        self.assertEqual(report["undo"], {"truncateTo": before, "whileSize": path.stat().st_size,
+                                          "whileLastUuid": newest["uuid"]})
+        self.assertIn("truncate -s %d " % before, report["message"])
+        self.assertIn("only while the file is still %d bytes" % path.stat().st_size,
+                      report["message"])
+        # A second write, right after the first, reads the worker's own records' times and
+        # not the file's, so the first write's records do not make the worker look busy.
+        code, out = self.run_cli(self.SESSION, "--agent", "aw6")
+        self.assertEqual(code, 0, out)
 
 if __name__ == "__main__":
     unittest.main()

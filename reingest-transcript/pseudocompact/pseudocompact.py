@@ -34,7 +34,14 @@ under the same agent id. The records appended are the ones Claude Code reads on 
   makes the fork's inherited conversation run to its parent's newest message, which the
   parent's own requests keep in the prompt cache; a resume uses the file's last
   fork-context-ref.
-The write only appends records, so the report's `truncate -s` line undoes it.
+The write only appends records, so the report's `truncate -s` line undoes it while nothing has
+been appended after them: the line gives the file's size after the write and the summary's
+uuid, which then is the file's newest uuid.
+
+A worker's transcript is written only when the worker has stopped. The write is refused while
+background work the worker started has not reported back, since its notification resumes the
+worker, and while the worker's own newest record is younger than TOOL_CALL_LIMIT_S, unless its
+metadata says it finished: it may be waiting on a tool call or on the model's next response.
 
 Without --write or --command, this prints the report and the summary, and changes nothing.
 
@@ -257,8 +264,10 @@ def agent_transcript(session_arg, agent_id):
 def stopped_agents(session_arg):
     """The session's agents that have stopped, newest first, for the plugin's --agent
     completion: each one's id (what --agent takes), its name and its description, from its
-    metadata. An agent has stopped when its metadata says it finished, or when its transcript
-    has not changed for TOOL_CALL_LIMIT_S seconds, the longest a tool call runs."""
+    metadata. For the completion, an agent has stopped when its metadata says it finished, or
+    when its transcript has not changed for TOOL_CALL_LIMIT_S seconds, the longest a tool call
+    runs; this reads only the metadata and the file's time. --write applies the full rule in
+    write(), which also reads the transcript for background work that has not reported back."""
     base = extract.resolve_transcript(session_arg)[:-len(".jsonl")]
     now, rows = time.time(), []
     for path in glob.glob(os.path.join(glob.escape(base), "subagents", "**", "agent-*.jsonl"),
@@ -306,6 +315,116 @@ def unanswered_calls(path):
              and (o.get("message") or {}).get("id") == mid] if mid else [newest]
     return [b.get("id") for o in group for b in ((o.get("message") or {}).get("content") or [])
             if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in answered]
+
+
+TASK_NOTICE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
+STARTED_IN_BACKGROUND = re.compile(r"(?:running in background with ID: |agentId: )([\w-]+)")
+
+
+def record_texts(rec):
+    """The text a record carries: a message's string content, its text blocks and tool results,
+    and a queued message's prompt."""
+    texts = []
+    content = (rec.get("message") or {}).get("content")
+    blocks = [content] if isinstance(content, str) else content or []
+    for block in blocks:
+        if isinstance(block, str):
+            texts.append(block)
+        elif isinstance(block, dict):
+            if isinstance(block.get("text"), str):
+                texts.append(block["text"])
+            inner = block.get("content")
+            if isinstance(inner, str):
+                texts.append(inner)
+            elif isinstance(inner, list):
+                texts.extend(b.get("text") for b in inner
+                             if isinstance(b, dict) and isinstance(b.get("text"), str))
+    prompt = (rec.get("attachment") or {}).get("prompt")
+    if isinstance(prompt, str):
+        texts.append(prompt)
+    return texts
+
+
+def background_work(objs, belongs):
+    """The background work a worker started that has not reported back: each a tool_use id with
+    its task id, when its result names one. A call counts as started in the background when its
+    input asks for that (run_in_background) or its result says so (a Bash command's "running in
+    background with ID", an Agent call's "agentId"), and as ended when a task notification names
+    its tool_use id or its task id. Such a notification resumes a worker that has stopped."""
+    mine = [o for o in objs if belongs(o)]
+    results = {}
+    for rec in mine:
+        content = (rec.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                results[block.get("tool_use_id")] = block
+    started = []
+    for rec in mine:
+        if rec.get("type") != "assistant":
+            continue
+        for block in (rec.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            result = results.get(block.get("id"))
+            if result is None or result.get("is_error"):
+                continue
+            said = STARTED_IN_BACKGROUND.search("\n".join(record_texts({"message": {
+                "content": [result]}})))
+            if said or (block.get("input") or {}).get("run_in_background") is True:
+                started.append((block.get("id"), said.group(1) if said else None))
+    ended_calls, ended_tasks = set(), set()
+    for rec in mine:
+        for text in record_texts(rec):
+            for notice in TASK_NOTICE.findall(text):
+                status = re.search(r"<status>([^<]*)</status>", notice)
+                if status and status.group(1).strip() == "running":
+                    continue
+                ended_calls.update(re.findall(r"<tool-use-id>([^<]+)</tool-use-id>", notice))
+                ended_tasks.update(re.findall(r"<task-id>([^<]+)</task-id>", notice))
+    return [(call, task) for call, task in started
+            if call not in ended_calls and (task is None or task not in ended_tasks)]
+
+
+def written_by_pseudocompaction(objs):
+    """The uuids of the records a pseudocompaction wrote: its summary (which starts with the
+    marker) and the compact_boundary above it."""
+    by_uuid = {o.get("uuid"): o for o in objs if o.get("uuid")}
+    written = set()
+    for rec in objs:
+        content = (rec.get("message") or {}).get("content")
+        if rec.get("type") == "user" and isinstance(content, str) and content.startswith(extract.MARKER):
+            written.add(rec["uuid"])
+            parent = by_uuid.get(rec.get("parentUuid"))
+            if parent is not None and parent.get("subtype") == "compact_boundary":
+                written.add(parent["uuid"])
+    return written
+
+
+def last_activity(objs, belongs, target):
+    """When the worker last wrote to its transcript, in seconds since the epoch: the newest
+    timestamp among its own records, leaving out what a pseudocompaction wrote, or the file's
+    modification time when none of them has a timestamp."""
+    skip = written_by_pseudocompaction(objs)
+    times = []
+    for rec in objs:
+        stamp_text = rec.get("timestamp")
+        if belongs(rec) and isinstance(stamp_text, str) and rec.get("uuid") not in skip:
+            try:
+                times.append(datetime.datetime.fromisoformat(
+                    stamp_text.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                continue
+    return max(times) if times else os.path.getmtime(target)
+
+
+def agent_metadata(target):
+    """The worker's metadata file beside its transcript, or {}."""
+    try:
+        with open(target[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
 
 
 def parent_tip(path):
@@ -630,14 +749,35 @@ def write(a, topics, words, ranges, target):
                 "Not written: session %s runs in process %s, which keeps its context in memory. "
                 "Run /pseudocompact in it instead, or end it first."
                 % (session_id, ", ".join(map(str, pids))))}
-    pending = unanswered_calls(path)
-    age = time.time() - os.path.getmtime(target)
-    if sidechain and pending and age < TOOL_CALL_LIMIT_S:
-        return {"ok": False, "message": (
-            "Not written: agent %s's last tool call (%s) does not have a result yet, and its "
-            "transcript changed %d seconds ago, so it may still be running. Wait for it to stop, "
-            "or stop it first."
-            % (agent, pending[0], age))}
+    # A worker runs on its context in memory and appends to its file, so it must have stopped.
+    # Work it started in the background resumes it when it reports back, even after its run
+    # finished; and a worker that wrote within TOOL_CALL_LIMIT_S may be waiting on a tool call
+    # or on the model's next response, whether or not its newest call has a result.
+    if sidechain:
+        background = background_work(objs, extract.in_sidechain)
+        if background:
+            return {"ok": False, "message": (
+                "Not written: agent %s started background work that has not reported back (%s). "
+                "Its notification resumes the agent, which then runs on its context in memory "
+                "and appends after anything written here, even when its metadata says it "
+                "finished. Wait for the notification, or stop that work first."
+                % (agent, ", ".join("tool call %s" % call + (", task %s" % task if task else "")
+                                    for call, task in background)))}
+        finished = agent_metadata(target).get("finished") is True
+        last = last_activity(objs, extract.in_sidechain, target)
+        age = time.time() - last
+        pending = unanswered_calls(path)
+        if not finished and age < TOOL_CALL_LIMIT_S:
+            return {"ok": False, "message": (
+                "Not written: agent %s last wrote to its transcript %d seconds ago (%s), within "
+                "the %d seconds a tool call or a response can take, and its metadata does not say "
+                "it finished, so it may be mid-turn%s. A message on its way to it (SendMessage, a "
+                "teammate) also resumes it, and nothing on disk shows one. Wait until it has "
+                "stopped, or stop it first."
+                % (agent, age, extract.localtime(datetime.datetime.fromtimestamp(
+                    last, datetime.timezone.utc).isoformat()), TOOL_CALL_LIMIT_S,
+                   ", waiting on tool call %s" % pending[0] if pending
+                   else ", waiting on the model's next response"))}
 
     # A fork resumes on its parent's conversation; by default up to the parent's newest message.
     retarget, tip = None, None
@@ -751,12 +891,17 @@ def write(a, topics, words, ranges, target):
         resume = "SendMessage to %s; %s" % (
             agent, "its inherited conversation still ends where it did" if ref is not None
             else "it starts from the summary")
+    new_size = os.path.getsize(target)
     first, rest = (report["message"].split("\n", 1) + [""])[:2]
     report["message"] = "\n".join(
         [("Reingested: " if a.no_cut else "Pseudocompacted: ") + first] + ([rest] if rest else [])
         + field_lines([("written", "%d records at the end of %s" % (len(records), tilde(target))),
-                       ("undo", "truncate -s %d %s" % (old_size, tilde(target))),
+                       ("undo", "truncate -s %d %s, only while the file is still %d bytes and "
+                                "its newest record with a uuid is this write's %s: it also cuts "
+                                "whatever was appended after this write"
+                        % (old_size, tilde(target), new_size, summary_uuid)),
                        ("resume", resume)]))
+    report["undo"] = {"truncateTo": old_size, "whileSize": new_size, "whileLastUuid": summary_uuid}
     return report
 
 
