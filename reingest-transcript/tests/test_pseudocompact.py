@@ -67,6 +67,8 @@ class SummaryTests(unittest.TestCase):
         head = json.loads(lines[1])
         self.assertEqual((head["r"], head["pseudocompact"], head["holds"]), ("head", "reingest", ["u1"]))
         self.assertIn("r says what it is", head["legend"])
+        # The legend gives the command that reads a call's input and result back.
+        self.assertIn("extract.py <src> OUT --topics tool-calls,tool-results", head["legend"])
         records = [json.loads(line) for line in lines[2:]]
         self.assertEqual([(r["r"], r.get("i"), r.get("t")) for r in records],
                          [("interval", None, None), ("user", 1, "first prompt"),

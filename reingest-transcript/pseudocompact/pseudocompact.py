@@ -106,7 +106,11 @@ LEGEND = ("Each line after this one is one JSON record, and r says what it is: u
           "follow a message's recorded parent link, or repaired a compaction whose parent links "
           "loop, saying what it did). i is the number of the line of the transcript in src that "
           "holds the record, or in calls the call. queued true marks a message that arrived while "
-          "a turn was running.")
+          "a turn was running. A call's input and result that the topics left out are still in the "
+          "transcript: python3 -P -B ~/.claude/skills/reingest-transcript/extract.py <src> OUT "
+          "--topics tool-calls,tool-results --intervals <the call's interval k> --cap 0 renders "
+          "them (add --scope sidechain when src is a worker's transcript), and the call is the "
+          "one with the same i.")
 
 
 # The words --meta takes: what to do with the text the harness adds.
