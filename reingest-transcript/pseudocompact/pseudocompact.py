@@ -30,10 +30,12 @@ under the same agent id. The records appended are the ones Claude Code reads on 
 - a fork gets the summary as a user message with a null parentUuid and a logicalParentUuid
   naming its newest message, and no boundary: on a resume Claude Code cuts a worker's request
   at its last compact_boundary, which would cut off the parent's conversation that the
-  fork-context-ref puts in front. Unless --keep-fork-point is given, a new fork-context-ref also
-  makes the fork's inherited conversation run to its parent's newest message, which the
-  parent's own requests keep in the prompt cache; a resume uses the file's last
-  fork-context-ref.
+  fork-context-ref puts in front. A new fork-context-ref can also make the fork's inherited
+  conversation run to its parent's newest message, which the parent's own requests keep in the
+  prompt cache: --no-fork-point always moves it there, --keep-fork-point never does, and
+  --auto-fork-point (the default) moves it while the parent's newest response is younger than
+  the cache lifetime its responses wrote, since a fork's own requests do not keep its old end
+  cached. A resume uses the file's last fork-context-ref.
 The write only appends records, so the report's `truncate -s` line undoes it while nothing has
 been appended after them: the line gives the file's size after the write and the summary's
 uuid, which then is the file's newest uuid.
@@ -62,7 +64,7 @@ Usage:
         [--intervals LIST] [--last N] [--cap 300] [--meta stub|drop|keep] [--budget TOKENS]
         [--dry-run]
     python3 pseudocompact.py <session id | SESSION.jsonl | agent-ID.jsonl> --write [--agent ID]
-        [--keep-fork-point] [--json] [the options above]
+        [--auto-fork-point | --no-fork-point | --keep-fork-point] [--json] [the options above]
     python3 pseudocompact.py <session id> --command=WORDS --answerer=yes|no
         [--budget TOKENS --free TOKENS --limit TOKENS]
 """
@@ -135,9 +137,14 @@ COMMAND_OPTIONS = (
     ("--truncate", None, "replace the context with a short notice instead of a rendering", None),
     ("--agent", "ID", "pseudocompact ID, a subagent of this session that has stopped, instead of "
                       "this conversation; the next SendMessage to it resumes it", ("agents", ())),
+    ("--auto-fork-point", None, "with --agent, for a fork (the default): move the end of its "
+                                "inherited conversation to the parent's newest message while the "
+                                "parent's prompt cache still holds the parent's conversation, and "
+                                "leave it where it is otherwise", None),
+    ("--no-fork-point", None, "with --agent, for a fork: move the end of its inherited "
+                              "conversation to the parent's newest message", None),
     ("--keep-fork-point", None, "with --agent, for a fork: leave the end of its inherited "
-                                "conversation where it is, instead of moving it to the parent's "
-                                "newest message", None),
+                                "conversation where it is", None),
     ("--topics", "LIST", "what to render, comma-separated: user, assistant, thinking, tool-calls, "
                          "tool-call-descr, tool-results, or all (default: user,assistant,"
                          "tool-call-descr)", ("list", extract.TOPICS + ("all",))),
@@ -425,6 +432,53 @@ def agent_metadata(target):
     except (OSError, ValueError):
         return {}
     return meta if isinstance(meta, dict) else {}
+
+
+def parent_cache_warm(pobjs, now=None):
+    """Whether the parent's prompt cache still holds its conversation, with the reason in words:
+    its newest response is younger than the cache lifetime its responses wrote (an hour when any
+    wrote ephemeral_1h, else five minutes). A cache read refreshes that lifetime, so the newest
+    response counts whether it wrote or read. A parent whose transcript records no response with
+    cache use counts as not holding it."""
+    now = time.time() if now is None else now
+    newest, hour = None, False
+    for rec in pobjs:
+        if rec.get("type") != "assistant" or rec.get("isSidechain"):
+            continue
+        usage = (rec.get("message") or {}).get("usage") or {}
+        creation = usage.get("cache_creation") or {}
+        if creation.get("ephemeral_1h_input_tokens"):
+            hour = True
+        if not (usage.get("cache_read_input_tokens") or usage.get("cache_creation_input_tokens")):
+            continue
+        try:
+            when = datetime.datetime.fromisoformat(
+                (rec.get("timestamp") or "").replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        newest = when if newest is None else max(newest, when)
+    if newest is None:
+        return False, ("kept: the parent's transcript records no response that used its prompt "
+                       "cache, so nothing shows its conversation is still cached")
+    lifetime = 3600 if hour else 300
+    age = now - newest
+    span = "hour" if hour else "five minutes"
+    if age < lifetime:
+        return True, ("moved to the parent's newest message: the parent's newest response is %s "
+                      "old, within the %s its cache entries live, so its conversation is read "
+                      "from the cache" % (duration(age), span))
+    return False, ("kept: the parent's newest response is %s old, past the %s its cache entries "
+                   "live, so both ends are uncached and the fork's own is the shorter"
+                   % (duration(age), span))
+
+
+def duration(seconds):
+    """A span of time in words, such as "3 minutes" or "2 hours"."""
+    seconds = int(seconds)
+    for size, unit in ((3600, "hour"), (60, "minute"), (1, "second")):
+        if seconds >= size or size == 1:
+            n = seconds // size
+            return "%d %s%s" % (n, unit, "" if n == 1 else "s")
 
 
 def parent_tip(path):
@@ -779,11 +833,23 @@ def write(a, topics, words, ranges, target):
                    ", waiting on tool call %s" % pending[0] if pending
                    else ", waiting on the model's next response"))}
 
-    # A fork resumes on its parent's conversation; by default up to the parent's newest message.
-    retarget, tip = None, None
-    if ref is not None and not a.keep_fork_point and not a.no_cut:
+    # A fork resumes on its parent's conversation, up to the end its last fork-context-ref names.
+    # --no-fork-point moves that end to the parent's newest message, --keep-fork-point leaves it,
+    # and --auto-fork-point (the default) moves it only while the parent's prompt cache holds the
+    # parent's conversation: a fork's own requests do not keep its old end in the cache.
+    retarget, tip, fork_point_note = None, None, None
+    mode = getattr(a, "fork_point", "auto")
+    if ref is not None and not a.no_cut and mode != "keep":
         parent_file = extract.resolve_transcript(ref.get("parentSessionId") or "")
         pobjs, _ = extract.load(parent_file)
+        if mode == "auto":
+            warm, fork_point_note = parent_cache_warm(pobjs)
+            mode = "move" if warm else "keep"
+        else:
+            fork_point_note = "moved to the parent's newest message, as --no-fork-point asks"
+    elif ref is not None and not a.no_cut:
+        fork_point_note = "kept where it was, as --keep-fork-point asks"
+    if ref is not None and not a.no_cut and mode == "move":
         ppath, _ = extract.active_path(pobjs)
         tip = parent_tip(ppath)
         if tip is None:
@@ -832,8 +898,10 @@ def write(a, topics, words, ranges, target):
         return {**report, "message": "Not written: " + report["message"]}
     if report.get("nothing"):
         return {**report, "message": "Nothing written: " + report["message"]}
+    fork_point_rows = [("fork point", fork_point_note)] if fork_point_note else []
     if a.dry_run:
-        return {**report, "message": "Dry run, nothing written: " + report["message"]}
+        return {**report, "message": "\n".join(["Dry run, nothing written: " + report["message"]]
+                                                + field_lines(fork_point_rows))}
 
     fields = {k: leaf[k] for k in CONTEXT_FIELDS if k in leaf}
     if sidechain:
@@ -900,6 +968,7 @@ def write(a, topics, words, ranges, target):
                                 "its newest record with a uuid is this write's %s: it also cuts "
                                 "whatever was appended after this write"
                         % (old_size, tilde(target), new_size, summary_uuid)),
+                       *fork_point_rows,
                        ("resume", resume)]))
     report["undo"] = {"truncateTo": old_size, "whileSize": new_size, "whileLastUuid": summary_uuid}
     return report
@@ -966,14 +1035,10 @@ def command_options(words):
     if c.truncate and any(getattr(c, f) is not None for f in ("topics", "intervals", "last", "cap", "meta")):
         raise Refusal("--truncate writes only a notice, so it does not take --topics, --intervals, "
                       "--last, --cap or --meta")
-    if c.keep_fork_point and c.agent is None:
-        raise Refusal("--keep-fork-point goes with --agent")
     if c.no_cut and c.truncate:
         raise Refusal("--no-cut adds a rendering to the context, and --truncate replaces the "
                       "context with a notice, so they do not go together")
-    if c.no_cut and c.keep_fork_point:
-        raise Refusal("--keep-fork-point goes with a cut: --no-cut leaves a fork's inherited "
-                      "conversation where it is")
+    c.fork_point = fork_point_mode(c, Refusal)
     if c.meta is not None and c.meta not in META_MODES:
         raise Refusal("--meta takes %s or %s, not %s" % (", ".join(META_MODES[:-1]),
                                                          META_MODES[-1], c.meta))
@@ -984,6 +1049,27 @@ def command_options(words):
                 raise Refusal("--%s takes a whole number, not %s" % (flag, value))
             setattr(c, flag, int(value))
     return c
+
+
+FORK_POINT_FLAGS = (("auto_fork_point", "--auto-fork-point", "auto"),
+                    ("no_fork_point", "--no-fork-point", "move"),
+                    ("keep_fork_point", "--keep-fork-point", "keep"))
+
+
+def fork_point_mode(options, error):
+    """What a write does with a fork's fork point, from the options: "auto" (the default),
+    "move" or "keep". The three flags exclude each other, and each goes with --agent and with a
+    cut, since --no-cut leaves a fork's inherited conversation where it is."""
+    given = [flag for attr, flag, _ in FORK_POINT_FLAGS if getattr(options, attr, False)]
+    if len(given) > 1:
+        raise error("%s and %s do not go together" % (given[0], given[1]))
+    if given and getattr(options, "agent", None) is None:
+        raise error("%s goes with --agent" % given[0])
+    if given and getattr(options, "no_cut", False):
+        raise error("%s goes with a cut: --no-cut leaves a fork's inherited conversation where "
+                    "it is" % given[0])
+    return next((mode for attr, _, mode in FORK_POINT_FLAGS if getattr(options, attr, False)),
+                "auto")
 
 
 def parser_error(message):
@@ -1019,7 +1105,7 @@ def run_command(session, words, budget, answerer, free=None, limit=None):
     try:
         c = command_options(words)
         a = argparse.Namespace(
-            agent=c.agent, keep_fork_point=c.keep_fork_point, truncate=c.truncate,
+            agent=c.agent, fork_point=c.fork_point, truncate=c.truncate,
             no_cut=c.no_cut, dry_run=c.dry_run, intervals=c.intervals, last=c.last,
             cap=300 if c.cap is None else c.cap, meta=c.meta or "stub", budget=budget,
             limit=limit, write=c.agent is not None, json=True)
@@ -1120,7 +1206,8 @@ def main():
     ap.add_argument("--agent")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--keep-fork-point", action="store_true")
+    for _, flag, _ in FORK_POINT_FLAGS:
+        ap.add_argument(flag, action="store_true")
     ap.add_argument("--truncate", action="store_true")
     ap.add_argument("--no-cut", action="store_true")
     ap.add_argument("--topics", default=",".join(extract.DEFAULT_TOPICS))
@@ -1153,10 +1240,13 @@ def main():
             a.intervals or ("missing" if a.no_cut else "missing,live"))
         if a.last is not None and a.last < 1:
             raise ValueError("--last takes a number of intervals from 1 up")
-        if (a.agent or a.keep_fork_point or a.json or a.no_cut) and not a.write:
-            raise ValueError("--agent, --keep-fork-point, --no-cut and --json go with --write")
-        if a.no_cut and (a.truncate or a.keep_fork_point):
-            raise ValueError("--no-cut does not go with --truncate or --keep-fork-point")
+        fork_flags = [flag for attr, flag, _ in FORK_POINT_FLAGS if getattr(a, attr)]
+        if (a.agent or fork_flags or a.json or a.no_cut) and not a.write:
+            raise ValueError("--agent, %s, --no-cut and --json go with --write"
+                             % ", ".join(flag for _, flag, _ in FORK_POINT_FLAGS))
+        if a.no_cut and a.truncate:
+            raise ValueError("--no-cut does not go with --truncate")
+        a.fork_point = fork_point_mode(a, ValueError)
         if a.write:
             target = (agent_transcript(a.session, a.agent) if a.agent
                       else extract.resolve_transcript(a.session))

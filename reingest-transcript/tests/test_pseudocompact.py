@@ -146,6 +146,8 @@ class CommandTests(unittest.TestCase):
             "--everything": "--everything is not an option of /pseudocompact.",
             "--truncate --topics user": "--truncate writes only a notice",
             "--keep-fork-point": "--keep-fork-point goes with --agent.",
+            "--agent a1 --no-fork-point --keep-fork-point":
+                "--no-fork-point and --keep-fork-point do not go together.",
             "--last two": "--last takes a whole number, not two.",
             "--meta some": "--meta takes stub, drop or keep, not some.",
             "--topics tools": "Unknown topic tools",
@@ -532,8 +534,9 @@ class WriteTests(unittest.TestCase):
             turn("f2", "f1", "assistant", "fork work", isSidechain=True, agentId="af1",
                  sessionId=self.SESSION),
         ])
-        code, out = self.run_cli(self.SESSION, "--agent", "af1")
+        code, out = self.run_cli(self.SESSION, "--agent", "af1", "--no-fork-point")
         self.assertEqual(code, 0, out)
+        self.assertIn("  fork point  moved to the parent's newest message, as --no-fork-point asks", out)
         ref, summary = self.records(path)[-2:]
         self.assertEqual((ref["type"], ref["parentLastUuid"]), ("fork-context-ref", "u3"))
         self.assertEqual((summary["type"], summary["parentUuid"], summary["logicalParentUuid"]),
@@ -628,6 +631,59 @@ class WriteTests(unittest.TestCase):
         rows = json.loads(completed.stdout)
         self.assertEqual([(r["id"], r["name"], r["description"]) for r in rows],
                          [("adone1", "parser", "check the parser")])
+
+    def fork_with_parent(self, agent, response_age, lifetime="ephemeral_1h_input_tokens"):
+        """A parent whose newest response, `response_age` seconds old (None: no response that
+        used the cache), wrote its cache with `lifetime`, and a fork of it whose fork point
+        is the parent's first message."""
+        response = {"uuid": "a1", "parentUuid": "u1", "type": "assistant", "isSidechain": False,
+                    "sessionId": self.SESSION,
+                    "message": {"role": "assistant", "id": "pm1", "content": "main answer"}}
+        if response_age is not None:
+            when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+                seconds=response_age)
+            response["timestamp"] = when.isoformat().replace("+00:00", "Z")
+            response["message"]["usage"] = {"cache_read_input_tokens": 9000,
+                                            "cache_creation_input_tokens": 100,
+                                            "cache_creation": {lifetime: 100}}
+        self.write_file(self.project / ("%s.jsonl" % self.SESSION), [
+            turn("u1", None, "user", "main prompt", sessionId=self.SESSION,
+                 origin={"kind": "human"}), response,
+            {"type": "last-prompt", "lastPrompt": "main prompt", "leafUuid": "a1",
+             "sessionId": self.SESSION}])
+        return self.agent_file("agent-%s.jsonl" % agent, [
+            {"type": "fork-context-ref", "agentId": agent, "parentSessionId": self.SESSION,
+             "parentLastUuid": "u1"},
+            turn("f1", None, "user", "<fork-boilerplate>\nx\n</fork-boilerplate>\n\nYour directive: go",
+                 isSidechain=True, agentId=agent, sessionId=self.SESSION),
+            turn("f2", "f1", "assistant", "fork work", isSidechain=True, agentId=agent,
+                 sessionId=self.SESSION)])
+
+    def fork_points(self, path):
+        return [r["parentLastUuid"] for r in self.records(path) if r.get("type") == "fork-context-ref"]
+
+    def test_auto_moves_the_fork_point_while_the_parents_cache_holds_its_conversation(self):
+        path = self.fork_with_parent("aa1", response_age=120)
+        code, out = self.run_cli(self.SESSION, "--agent", "aa1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.fork_points(path), ["u1", "a1"])
+        self.assertIn("  fork point  moved to the parent's newest message: the parent's newest "
+                      "response is 2 minutes old, within the hour its cache entries live", out)
+
+    def test_auto_keeps_the_fork_point_once_the_parents_cache_has_expired(self):
+        for agent, age, lifetime, reason in (
+                ("aa2", 2 * 3600, "ephemeral_1h_input_tokens", "is 2 hours old, past the hour"),
+                ("aa3", 600, "ephemeral_5m_input_tokens", "is 10 minutes old, past the five minutes"),
+                ("aa4", None, None, "records no response that used its prompt cache")):
+            path = self.fork_with_parent(agent, age, lifetime)
+            code, out = self.run_cli(self.SESSION, "--agent", agent, "--dry-run")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Dry run, nothing written", out)
+            self.assertIn("  fork point  kept", out)
+            self.assertIn(reason, out)
+            code, out = self.run_cli(self.SESSION, "--agent", agent)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.fork_points(path), ["u1"], agent)
 
     def worker_records(self, agent, *tail):
         return [turn("w1", None, "user", "brief", isSidechain=True, agentId=agent,
