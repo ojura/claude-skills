@@ -1192,7 +1192,8 @@ class Renderer:
                 if keep:
                     out.append({**rec, "k": k_of.get(rec.get("start"))})
                 continue
-            if keep and rec.get("r") not in ("copied", "head"):
+            # The resume footer addresses the reader of that summary, not a turn in the interval.
+            if keep and rec.get("r") not in ("copied", "head", "resume"):
                 rec = self.under_topics(rec)
                 if rec is not None:
                     out.append(rec)
