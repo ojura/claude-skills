@@ -146,8 +146,8 @@ class CommandTests(unittest.TestCase):
             "--everything": "--everything is not an option of /pseudocompact.",
             "--truncate --topics user": "--truncate writes only a notice",
             "--keep-fork-point": "--keep-fork-point goes with --agent.",
-            "--agent a1 --no-fork-point --keep-fork-point":
-                "--no-fork-point and --keep-fork-point do not go together.",
+            "--agent a1 --reparent-fork-point --keep-fork-point":
+                "--reparent-fork-point and --keep-fork-point do not go together.",
             "--last two": "--last takes a whole number, not two.",
             "--meta some": "--meta takes stub, drop or keep, not some.",
             "--topics tools": "Unknown topic tools",
@@ -534,9 +534,9 @@ class WriteTests(unittest.TestCase):
             turn("f2", "f1", "assistant", "fork work", isSidechain=True, agentId="af1",
                  sessionId=self.SESSION),
         ])
-        code, out = self.run_cli(self.SESSION, "--agent", "af1", "--no-fork-point")
+        code, out = self.run_cli(self.SESSION, "--agent", "af1", "--reparent-fork-point")
         self.assertEqual(code, 0, out)
-        self.assertIn("  fork point  moved to the parent's newest message, as --no-fork-point asks", out)
+        self.assertIn("  fork point  moved to the parent's newest message, as --reparent-fork-point asks", out)
         ref, summary = self.records(path)[-2:]
         self.assertEqual((ref["type"], ref["parentLastUuid"]), ("fork-context-ref", "u3"))
         self.assertEqual((summary["type"], summary["parentUuid"], summary["logicalParentUuid"]),

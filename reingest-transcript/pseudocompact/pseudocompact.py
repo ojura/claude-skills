@@ -32,7 +32,7 @@ under the same agent id. The records appended are the ones Claude Code reads on 
   at its last compact_boundary, which would cut off the parent's conversation that the
   fork-context-ref puts in front. A new fork-context-ref can also make the fork's inherited
   conversation run to its parent's newest message, which the parent's own requests keep in the
-  prompt cache: --no-fork-point always moves it there, --keep-fork-point never does, and
+  prompt cache: --reparent-fork-point always moves it there, --keep-fork-point never does, and
   --auto-fork-point (the default) moves it while the parent's newest response is younger than
   the cache lifetime its responses wrote, since a fork's own requests do not keep its old end
   cached. A resume uses the file's last fork-context-ref.
@@ -64,7 +64,7 @@ Usage:
         [--intervals LIST] [--last N] [--cap 300] [--meta stub|drop|keep] [--budget TOKENS]
         [--dry-run]
     python3 pseudocompact.py <session id | SESSION.jsonl | agent-ID.jsonl> --write [--agent ID]
-        [--auto-fork-point | --no-fork-point | --keep-fork-point] [--json] [the options above]
+        [--auto-fork-point | --reparent-fork-point | --keep-fork-point] [--json] [the options above]
     python3 pseudocompact.py <session id> --command=WORDS --answerer=yes|no
         [--budget TOKENS --free TOKENS --limit TOKENS]
 """
@@ -141,7 +141,7 @@ COMMAND_OPTIONS = (
                                 "inherited conversation to the parent's newest message while the "
                                 "parent's prompt cache still holds the parent's conversation, and "
                                 "leave it where it is otherwise", None),
-    ("--no-fork-point", None, "with --agent, for a fork: move the end of its inherited "
+    ("--reparent-fork-point", None, "with --agent, for a fork: move the end of its inherited "
                               "conversation to the parent's newest message", None),
     ("--keep-fork-point", None, "with --agent, for a fork: leave the end of its inherited "
                                 "conversation where it is", None),
@@ -834,9 +834,10 @@ def write(a, topics, words, ranges, target):
                    else ", waiting on the model's next response"))}
 
     # A fork resumes on its parent's conversation, up to the end its last fork-context-ref names.
-    # --no-fork-point moves that end to the parent's newest message, --keep-fork-point leaves it,
-    # and --auto-fork-point (the default) moves it only while the parent's prompt cache holds the
-    # parent's conversation: a fork's own requests do not keep its old end in the cache.
+    # --reparent-fork-point moves that end to the parent's newest message, --keep-fork-point
+    # leaves it, and --auto-fork-point (the default) moves it only while the parent's prompt
+    # cache holds the parent's conversation: a fork's own requests do not keep its old end in
+    # the cache.
     retarget, tip, fork_point_note = None, None, None
     mode = getattr(a, "fork_point", "auto")
     if ref is not None and not a.no_cut and mode != "keep":
@@ -844,12 +845,12 @@ def write(a, topics, words, ranges, target):
         pobjs, _ = extract.load(parent_file)
         if mode == "auto":
             warm, fork_point_note = parent_cache_warm(pobjs)
-            mode = "move" if warm else "keep"
+            mode = "reparent" if warm else "keep"
         else:
-            fork_point_note = "moved to the parent's newest message, as --no-fork-point asks"
+            fork_point_note = "moved to the parent's newest message, as --reparent-fork-point asks"
     elif ref is not None and not a.no_cut:
         fork_point_note = "kept where it was, as --keep-fork-point asks"
-    if ref is not None and not a.no_cut and mode == "move":
+    if ref is not None and not a.no_cut and mode == "reparent":
         ppath, _ = extract.active_path(pobjs)
         tip = parent_tip(ppath)
         if tip is None:
@@ -1052,13 +1053,13 @@ def command_options(words):
 
 
 FORK_POINT_FLAGS = (("auto_fork_point", "--auto-fork-point", "auto"),
-                    ("no_fork_point", "--no-fork-point", "move"),
+                    ("reparent_fork_point", "--reparent-fork-point", "reparent"),
                     ("keep_fork_point", "--keep-fork-point", "keep"))
 
 
 def fork_point_mode(options, error):
     """What a write does with a fork's fork point, from the options: "auto" (the default),
-    "move" or "keep". The three flags exclude each other, and each goes with --agent and with a
+    "reparent" or "keep". The three flags exclude each other, and each goes with --agent and with a
     cut, since --no-cut leaves a fork's inherited conversation where it is."""
     given = [flag for attr, flag, _ in FORK_POINT_FLAGS if getattr(options, attr, False)]
     if len(given) > 1:
