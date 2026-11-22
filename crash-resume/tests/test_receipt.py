@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the receipt daemon's decisions. Run: python3 -I -B tests/test_receipt.py"""
 import collections
+import io
 import os
 import sys
 import tempfile
@@ -404,6 +405,150 @@ class Recorder(unittest.TestCase):
         self.script = [receipt(1, ['a'])]
         r.scan()
         self.assertFalse(self.store.current.exists())
+
+
+def swarm_receipt(agent_ids, socket='claude-swarm-9', taken=1.0):
+    r = receipt(1, ['a'], ['u1'], taken=taken)
+    r['swarms'] = [{'socket': socket, 'server_pid': 3, 'layouts': [],
+                    'panes': [{'pane': f'%{i}', 'pid': 100 + i, 'agent_id': a, 'team': 't', 'proxy': False}
+                              for i, a in enumerate(agent_ids)]}]
+    return r
+
+
+class Pending(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.dir.name)
+        self.pending = tr.PendingTeammates(self.tmp / 'pending.json')
+        self.source = self.tmp / 'source.json'
+        tr.write_synced(self.source, swarm_receipt(['m1@t', 'm2@t']))
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_pending_teammates_stay_in_receipts_until_they_run(self):
+        self.pending.add(self.source, ['m1@t', 'm2@t'])
+        [swarm] = self.pending.swarms([])
+        self.assertEqual((swarm['socket'], swarm['pending_from'], [p['agent_id'] for p in swarm['panes']]),
+                         ('claude-swarm-9', str(self.source), ['m1@t', 'm2@t']))
+        live = [{'socket': 'claude-swarm-77', 'panes': [{'pane': '%0', 'pid': 5, 'agent_id': 'm1@t'}]}]
+        [swarm] = self.pending.swarms(live)
+        self.assertEqual([p['agent_id'] for p in swarm['panes']], ['m2@t'])
+        self.assertEqual(list(self.pending.read()), ['m2@t'])
+
+    def test_an_entry_ends_with_its_receipt(self):
+        self.pending.add(self.source, ['m1@t'])
+        self.source.unlink()
+        self.assertEqual(self.pending.swarms([]), [])
+        self.assertFalse(self.pending.path.exists())
+
+    def test_the_receipt_keeps_pending_teammates(self):
+        os.environ['XDG_STATE_HOME'] = str(self.tmp)
+        try:
+            tr.PendingTeammates().add(self.source, ['m2@t'])
+            watch = type('Watch', (), {'bus_name': 'test', 'server': None, 'server_identity': lambda self: None,
+                                       'set_server': lambda self, *a: None})()
+            swarms = type('Swarms', (), {'swarms': lambda self, procs: []})()
+            got = tr.snapshot(watch, swarms)
+        finally:
+            del os.environ['XDG_STATE_HOME']
+        self.assertEqual([(s['socket'], [p['agent_id'] for p in s['panes']]) for s in got['swarms']],
+                         [('claude-swarm-9', ['m2@t'])])
+        self.assertEqual(tr.summary(got)['teammates'], 1)
+
+
+class SwarmSocket(unittest.TestCase):
+    def test_names_from_L_and_from_S_in_the_swarm_directory(self):
+        here = str(tr.swarm_dir() / 'claude-swarm-82004')
+        self.assertEqual(tr.swarm_socket_name(['tmux', '-L', 'claude-swarm-1', 'new-session']), 'claude-swarm-1')
+        self.assertEqual(tr.swarm_socket_name(['tmux', '-S', here, 'new-session']), 'claude-swarm-82004')
+        self.assertIsNone(tr.swarm_socket_name(['tmux', '-S', '/elsewhere/claude-swarm-1', 'new-session']))
+        self.assertIsNone(tr.swarm_socket_name(['tmux', '-L', 'default']))
+
+
+def bare_restore(rec, path, **args):
+    r = object.__new__(restore.Restore)
+    r.args = type('Args', (), dict({'receipt': str(path), 'window': None, 'session': None, 'dry_run': False,
+                                    'teammates_only': True}, **args))()
+    r.receipt, r.log, r.server_pid = rec, io.StringIO(), 1
+    r.result = {'receipt': str(path), 'windows_opened': 0, 'tabs_opened': 0, 'leads': [], 'teammates': [],
+                'notes': [], 'leads_needing_spawn': []}
+    r.pending_rendezvous = {}
+    return r
+
+
+class LeadStart(unittest.TestCase):
+    def setUp(self):
+        self.saved = tr.inventory.running_sessions, tr.read_procs, restore.LEAD_START_LIMIT, restore.time.sleep
+        restore.time.sleep = lambda s: None
+        restore.LEAD_START_LIMIT = 5
+        tr.read_procs = lambda: {}
+
+    def tearDown(self):
+        tr.inventory.running_sessions, tr.read_procs, restore.LEAD_START_LIMIT, restore.time.sleep = self.saved
+
+    def wait(self, leaders, running):
+        """leaders and running give, poll by poll, the tab's first process and the running sessions."""
+        r = bare_restore({}, '/x')
+        r.tab_leader = lambda screen, procs: leaders.pop(0) if len(leaders) > 1 else leaders[0]
+        tr.inventory.running_sessions = lambda: running.pop(0) if len(running) > 1 else running[0]
+        plan = {'screen': 's', 'lead': {'session': 'u1'}}
+        r.wait_for_leads([plan])
+        return plan['lead']['status']
+
+    def test_a_tab_without_its_process_yet_is_still_starting(self):
+        script = type('P', (), {'argv': ['/bin/zsh', '/x/restore-tab.sh', 't', 'direct']})()
+        self.assertEqual(self.wait([None, None, script, script], [{}, {}, {}, {'u1': 9}]), 'started')
+
+    def test_a_tab_that_closes_gives_up(self):
+        script = type('P', (), {'argv': ['/bin/zsh', '/x/restore-tab.sh', 't', 'direct']})()
+        self.assertEqual(self.wait([None, script, None], [{}]), 'its tab closed before claude started')
+
+    def test_a_tab_back_at_a_shell_did_not_start(self):
+        shell = type('P', (), {'argv': ['zsh', '-i']})()
+        self.assertEqual(self.wait([None, shell], [{}]), 'restore-tab.sh did not start claude; its tab shows why')
+
+
+class TeammatesOnly(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.dir.name)
+        os.environ['XDG_STATE_HOME'] = str(self.tmp)
+        self.saved = tr.inventory.running_sessions
+
+    def tearDown(self):
+        tr.inventory.running_sessions = self.saved
+        del os.environ['XDG_STATE_HOME']
+        self.dir.cleanup()
+
+    def test_resumes_teammates_of_running_leads_without_tabs(self):
+        rec = swarm_receipt(['m1@t'])
+        rec['windows'][0]['tabs'][0]['claude']['team'] = 't'
+        path = self.tmp / 'r.json'
+        tr.write_synced(path, rec)
+        tr.inventory.running_sessions = lambda: {'u1': 42}
+        r = bare_restore(rec, path)
+        calls = []
+        r.resume_teammates = lambda teams, live: calls.append((teams, live)) or {'claude-swarm-9': 'claude-swarm-42'}
+        r.open_windows = lambda planned: self.fail('teammates-only opened tabs')
+        result = r.run()
+        self.assertEqual(calls, [({'t'}, {'t'})])
+        self.assertEqual(result['swarms_now'], {'claude-swarm-9': 'claude-swarm-42'})
+        self.assertEqual(tr.PendingTeammates().read(), {'m1@t': str(path.absolute())})
+        self.assertIn('Swarm claude-swarm-9 now runs on claude-swarm-42: tmux -L claude-swarm-42 attach',
+                      restore.report(result, io.StringIO()))
+
+    def test_a_tab_on_an_unlisted_swarm_names_the_receipt_that_lists_it(self):
+        store = tr.ReceiptStore()
+        older = store.archive(swarm_receipt(['m1@t'], taken=10), 'the terminal server ended')
+        rec = receipt(1, ['a', 'b'], ['u1'], taken=20)
+        rec['windows'][0]['tabs'][1].update(kind='swarm-attach', swarm={'socket': 'claude-swarm-9'})
+        path = store.archive(rec, 'the daemon started and its terminal server no longer ran')
+        r = bare_restore(rec, path)
+        r.note_unlisted_swarms(r.select())
+        [note] = r.result['notes']
+        self.assertIn('claude-swarm-9', note)
+        self.assertIn(f'{older} lists them: restore-receipt.py {older} --teammates-only', note)
 
 
 if __name__ == '__main__':

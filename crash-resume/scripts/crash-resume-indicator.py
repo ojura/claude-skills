@@ -222,6 +222,10 @@ class Indicator:
         busy = self.restore is not None
         self.item(menu, f'Resume everything: {self.counts_text(receipt)}', lambda: self.start_restore(path, []),
                   not busy)
+        teammates = tr.summary(receipt)['teammates']
+        if teammates:
+            self.item(menu, f'Resume only the teammates ({teammates}), for leads that run again',
+                      lambda: self.start_restore(path, ['--teammates-only']), not busy)
         if receipt.get('terminal', {}).get('grouping') == 'not determinable':
             self.item(menu, 'Window grouping was not determinable: tabs keep their order', sensitive=False)
         for number, window in enumerate(receipt.get('windows', ()), 1):

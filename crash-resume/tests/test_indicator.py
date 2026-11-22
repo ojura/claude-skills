@@ -127,6 +127,19 @@ class Menu(unittest.TestCase):
         self.assertEqual(argv[3:7], [str(SCRIPTS / 'restore-receipt.py'), str(path), '--session',
                                      '55555555-5555-4555-8555-555555555555'])
 
+    def test_teammates_only_item_restores_the_teammates_of_its_receipt(self):
+        store = self.indicator.recorder.store
+        swarmed = receipt(500, ['66666666-6666-4666-8666-666666666666'])
+        swarmed['swarms'] = [{'socket': 'claude-swarm-1', 'panes': [
+            {'pane': '%0', 'pid': 7, 'agent_id': 'mate@session-66666666', 'team': 'session-66666666'}]}]
+        path = store.archive(swarmed, 'the terminal server ended')
+        self.indicator.build()
+        items = self.items()
+        self.assertNotIn('Resume only the teammates (0), for leads that run again', items)
+        items['Resume only the teammates (1), for leads that run again'].activate()
+        argv = FakePopen.started[-1]
+        self.assertEqual(argv[3:6], [str(SCRIPTS / 'restore-receipt.py'), str(path), '--teammates-only'])
+
     def test_delete_removes_the_slot_from_the_menu(self):
         self.items()['Save a snapshot now'].activate()
         self.items()['Delete this snapshot'].activate()

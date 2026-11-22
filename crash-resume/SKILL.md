@@ -91,7 +91,9 @@ To restore from the receipt:
 3. Run it from the menu, or `restore-receipt.py <receipt>` with `--window N` (the window's
    number in the receipt, from 1) or `--session <uuid>`, each repeatable. From the menu, its
    log and a JSON summary go to `~/.local/state/crash-resume/restores/`, and a notification
-   shows the result.
+   shows the result. When the leads run again but their teammates do not,
+   `--teammates-only` (in the menu, "Resume only the teammates") resumes the teammates
+   without opening tabs and reports the server each swarm runs on now.
 4. Its report lists the leads that need a teammate spawn before they read their team's
    mail (step 4 below), teammates it did not resume with the reason, and notes, such as a
    lead that ran without `CLAUDE_INTERNAL_ASSISTANT_TEAM_NAME` after a resume: its process
@@ -111,6 +113,16 @@ What `restore-receipt.py` does, following steps 2 to 5 below:
   effort that `crash-inventory.py --sessions --json` reads from its transcript, the flags
   of its old command line that agent-resume forwards to a resumed session, and its launch
   directory. A session that runs already is left alone and its tab is not opened.
+- Before it opens a tab, it records the teammates it brings back in
+  `~/.local/state/crash-resume/pending-teammates.json`, each with the receipt that lists it.
+  Every receipt the daemon writes keeps those of them that do not run, as that receipt
+  records them, until they run again. A crash during a restore therefore leaves a receipt
+  that still lists the teammates: the receipt of the reopened tabs lists the swarm tabs, but
+  the swarm servers do not run yet. When a receipt has a tab attached to a swarm that it
+  does not list, the restore says so and names the newest receipt that lists it.
+- A lead counts as started once its session runs. Its tab's process can take seconds to
+  appear when many tabs open at once; only a tab that closes, or that is back at an
+  interactive shell because `restore-tab.sh` refused, counts as not started.
 - Teammates come back one at a time with agent-resume after their leads run, each with a
   dry run first and with `--model` or `--effort` where the dry run's command differs from
   the transcript. A teammate is left alone when its lead is in the receipt but did not

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Bring back the windows, tabs, Claude Code sessions and tmux teammates of a receipt.
 
-usage: restore-receipt.py <receipt.json> [--window N]... [--session UUID]... [--dry-run]
-                          [--summary FILE] [--notify] [--bus-name NAME]
+usage: restore-receipt.py <receipt.json> [--window N]... [--session UUID]... [--teammates-only]
+                          [--dry-run] [--summary FILE] [--notify] [--bus-name NAME]
 
 Without --window or --session it restores the whole receipt. --window takes a window's
 number in the receipt, counted from 1 in the receipt's order (most recently focused first);
 --session restores one Claude Code session in a window of its own, with the tabs that were
 attached to its team's swarm. Each brings back the teammates of the leads it starts.
+--teammates-only opens no tab and resumes the teammates of the chosen part of the receipt,
+for when the leads run again but their teammates do not; it reports the server each swarm
+runs on now.
 
 It follows the crash-resume skill's process:
 - Each window opens with all its tabs in their order, over D-Bus: the first tab makes the
@@ -17,6 +20,10 @@ It follows the crash-resume skill's process:
   tab. A lead runs as a plain session through restore-tab.sh with its team name and proxy
   choice, and with the model and effort that crash-inventory.py reads from its transcript.
 - A session that runs already is left alone and its tab is not opened again.
+- Before it opens a tab, it records the teammates it brings back in
+  ~/.local/state/crash-resume/pending-teammates.json. The daemon keeps each of them in the
+  receipts it writes until the teammate runs again, so a restore that a crash cuts short
+  does not leave a receipt without its teammates.
 - Teammates come back with agent-resume one at a time, after their lead runs. A teammate
   of a team that does not have a lead in the receipt starts with --caller-env, through
   with-proxy.sh when it used the proxy.
@@ -324,6 +331,7 @@ class Restore:
         """Wait until each started lead's session runs, or its tab gave up: restore-tab.sh
         ends in an interactive shell when it refuses to start claude."""
         waiting = {plan['lead']['session']: plan for plan in plans}
+        seen = set()  # sessions whose tab process has shown up; it can take seconds when many tabs start
         deadline = time.monotonic() + LEAD_START_LIMIT
         while waiting and time.monotonic() < deadline:
             running = tr.inventory.running_sessions()
@@ -334,8 +342,13 @@ class Restore:
                     del waiting[session]
                     continue
                 leader = self.tab_leader(plan.get('screen'), procs)
-                if leader is None or tr.is_shell(leader.argv):
+                if leader is not None and not tr.is_shell(leader.argv):
+                    seen.add(session)
+                elif leader is not None:
                     plan['lead']['status'] = 'restore-tab.sh did not start claude; its tab shows why'
+                    del waiting[session]
+                elif session in seen:
+                    plan['lead']['status'] = 'its tab closed before claude started'
                     del waiting[session]
             if waiting:
                 time.sleep(0.5)
@@ -417,8 +430,52 @@ class Restore:
 
     # -- the whole run --------------------------------------------------------------------
 
+    def agent_ids(self, teams):
+        return [p['agent_id'] for s in self.receipt.get('swarms', []) for p in s['panes']
+                if p.get('agent_id') and p.get('team') in teams]
+
+    def note_unlisted_swarms(self, windows):
+        """Tell about tabs attached to a swarm that the receipt does not list, and name the
+        newest other receipt that lists its teammates."""
+        listed = {s['socket'] for s in self.receipt.get('swarms', []) if any(p.get('agent_id') for p in s['panes'])}
+        missing = sorted({t['swarm']['socket'] for w in windows for t in w['tabs']
+                          if t['kind'] == 'swarm-attach' and t['swarm']['socket'] not in listed})
+        if not missing:
+            return
+        store = tr.ReceiptStore()
+        others = sorted(store.archives() + store.saves(), key=lambda item: item[1].get('taken_epoch', 0), reverse=True)
+        here = Path(self.args.receipt).absolute()
+        for socket in missing:
+            source = next((path for path, r in others if path.absolute() != here and any(
+                s['socket'] == socket and any(p.get('agent_id') for p in s['panes']) for s in r.get('swarms', ()))), None)
+            self.note(f'A tab was attached to swarm {socket}, but this receipt does not list its teammates, so they '
+                      f'are not resumed. ' + (f'{source} lists them: restore-receipt.py {source} --teammates-only'
+                                              if source else 'Neither does any other receipt.'))
+
+    def run_teammates_only(self, windows, teams):
+        """Resume the teammates of the chosen part of the receipt without opening tabs; a
+        teammate's team counts as live when the receipt's lead of that team runs now."""
+        running = tr.inventory.running_sessions()
+        live = {t['claude']['team'] for w in windows for t in w['tabs']
+                if t['kind'] == 'claude' and not t['claude'].get('agent_id') and t['claude'].get('team')
+                and t['claude'].get('session') in running}
+        print(f'resuming the teammates of {len(teams)} teams without opening tabs', file=self.log, flush=True)
+        if not self.args.dry_run:
+            tr.PendingTeammates().add(self.args.receipt, self.agent_ids(teams))
+        sockets = self.resume_teammates(teams, live)
+        self.result['swarms_now'] = sockets
+        with_mates = {t['team'] for t in self.result['teammates'] if t.get('status') == 'resumed'}
+        self.result['leads_needing_spawn'] = [
+            {'session': t['claude']['session'], 'title': tr.plain_title(t.get('title')), 'team': t['claude']['team']}
+            for w in windows for t in w['tabs'] if t['kind'] == 'claude' and t['claude'].get('team') in with_mates
+            and not t['claude'].get('agent_id') and t['claude'].get('session') in running]
+        return self.result
+
     def run(self):
         windows = self.select()
+        if self.args.teammates_only:
+            self.note_unlisted_swarms(windows)
+            return self.run_teammates_only(windows, self.teams_of(windows))
         flag_table = passthrough_flags()
         running = tr.inventory.running_sessions()
         sessions = {t['claude']['session'] for w in windows for t in w['tabs']
@@ -435,6 +492,9 @@ class Restore:
             if plans:
                 planned.append({'number': window['number'], 'tabs': plans})
         teams = self.teams_of(windows)
+        self.note_unlisted_swarms(windows)
+        if not self.args.dry_run:
+            tr.PendingTeammates().add(self.args.receipt, self.agent_ids(teams))
         leads = [p for w in planned for p in w['tabs'] if p['lead']]
         print(f'restoring {len(planned)} windows with {sum(len(w["tabs"]) for w in planned)} tabs and '
               f'{len(leads)} leads, and the teammates of {len(teams)} teams', file=self.log, flush=True)
@@ -488,6 +548,7 @@ def report(result, log):
              f'{len(mates_failed)} were not resumed.']
     lines += [f'Lead not started: "{x["title"]}" ({x["session"]}): {x.get("status")}' for x in failed]
     lines += [f'Teammate not resumed: {x["agent_id"]}: {x.get("status")}' for x in mates_failed]
+    lines += [f'Swarm {old} now runs on {new}: tmux -L {new} attach' for old, new in sorted(result.get('swarms_now', {}).items())]
     if result['leads_needing_spawn']:
         lines.append("These leads read their team's mail only after they spawn a teammate themselves, "
                      'for example a no-op Haiku teammate:')
@@ -502,6 +563,8 @@ def main():
     parser.add_argument('receipt')
     parser.add_argument('--window', type=int, action='append', help='window number in the receipt, from 1')
     parser.add_argument('--session', action='append', help='full uuid of a Claude Code session in the receipt')
+    parser.add_argument('--teammates-only', action='store_true',
+                        help='resume the teammates without opening tabs, for leads that run already')
     parser.add_argument('--dry-run', action='store_true', help='print the plan; open nothing, start nothing')
     parser.add_argument('--summary', help='write the result as JSON to this file')
     parser.add_argument('--notify', action='store_true', help='show the result as a desktop notification')

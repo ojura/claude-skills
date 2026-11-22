@@ -25,6 +25,7 @@ tabs, in notebook order. The windows that existed before the daemon started, and
 had focus since, are in an order that the daemon has not seen; group_tabs says when that
 leaves the split open.
 """
+import fcntl
 import importlib.machinery
 import importlib.util
 import itertools
@@ -520,6 +521,15 @@ def tmux(name, *args):
     return out.stdout if out.returncode == 0 else None
 
 
+def swarm_socket_name(argv):
+    """The swarm socket a tmux command line names with -L, or with -S in the swarm directory."""
+    name = flag_value(argv, '-L')
+    if not name:
+        sock = flag_value(argv, '-S')
+        name = Path(sock).name if sock and Path(sock).parent == swarm_dir() else None
+    return name if name and name.startswith(SWARM_PREFIX) else None
+
+
 class SwarmWatch:
     """The tmux swarm servers and the agent in each pane. tmux is asked again only when the
     server processes or their pane processes changed."""
@@ -530,9 +540,9 @@ class SwarmWatch:
     def swarms(self, procs):
         servers = {}
         for p in procs.values():
-            if p.argv and os.path.basename(p.argv[0]) == 'tmux':
-                name = flag_value(p.argv, '-L')
-                if name and name.startswith(SWARM_PREFIX) and p.session == p.pid:
+            if p.argv and os.path.basename(p.argv[0]) == 'tmux' and p.session == p.pid:
+                name = swarm_socket_name(p.argv)
+                if name:
                     servers[name] = p
         children = {}
         for p in procs.values():
@@ -614,6 +624,7 @@ def snapshot(watch, swarms):
     receipt = {'format': FORMAT, 'taken_epoch': now, 'taken_at': local_time(now), 'host': socket.gethostname(),
                'boot_id': boot_id(), 'terminal': {'bus_name': watch.bus_name, 'running': identity is not None},
                'windows': [], 'swarms': swarms.swarms(procs)}
+    receipt['swarms'] += PendingTeammates().swarms(receipt['swarms'])
     if identity is None:
         return receipt
     try:
@@ -730,6 +741,80 @@ def write_synced(path, data):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+class PendingTeammates:
+    """The teammates restore-receipt.py is bringing back: agent id -> the receipt that records
+    it. restore-receipt.py adds its teammates before it opens a tab. Each receipt the daemon
+    writes then lists those of them that do not run, as recorded in their own receipt, so a
+    restore that a crash cuts short, or a teammate that did not come back, leaves them in the
+    next receipt instead of a receipt without them. An entry ends when its teammate runs
+    again, or when its receipt is deleted."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else state_dir() / 'pending-teammates.json'
+
+    def read(self):
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def edit(self, change):
+        """Apply change to the entries under a lock, since the daemon and a restore both write."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path.with_name(self.path.name + '.lock'), 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = self.read()
+            new = change(dict(entries))
+            if new != entries:
+                if new:
+                    write_synced(self.path, new)
+                else:
+                    self.path.unlink(missing_ok=True)
+            return new
+
+    def add(self, receipt_path, agent_ids):
+        source = str(Path(receipt_path).absolute())
+        return self.edit(lambda entries: {**entries, **{a: source for a in agent_ids}})
+
+    def remove(self, agent_ids):
+        drop = set(agent_ids)
+        return self.edit(lambda entries: {a: p for a, p in entries.items() if a not in drop})
+
+    def swarms(self, live_swarms):
+        """Swarm entries, as their receipts record them, for the pending teammates that do
+        not run in live_swarms. Entries of teammates that run, or that their receipt does not
+        list, end here."""
+        entries = self.read()
+        if not entries:
+            return []
+        live = {p.get('agent_id') for s in live_swarms for p in s['panes'] if p.get('agent_id')}
+        receipts, found, done = {}, {}, set()
+        for agent_id, source in entries.items():
+            if agent_id in live:
+                done.add(agent_id)
+                continue
+            if source not in receipts:
+                try:
+                    receipts[source] = json.loads(Path(source).read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    receipts[source] = None
+            recorded = receipts[source] or {}
+            match = next(((s, p) for s in recorded.get('swarms', ()) for p in s['panes']
+                          if p.get('agent_id') == agent_id), None)
+            if match is None:
+                done.add(agent_id)
+                continue
+            swarm, pane = match
+            entry = found.setdefault((source, swarm['socket']), {
+                'socket': swarm['socket'], 'server_pid': None, 'layouts': swarm.get('layouts', []),
+                'panes': [], 'pending_from': source})
+            entry['panes'].append(pane)
+        if done:
+            self.remove(done)
+        return list(found.values())
 
 
 class ReceiptStore:
