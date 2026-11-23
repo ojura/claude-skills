@@ -341,7 +341,12 @@ injecting into a worker or relying on data crossing a JavaScript hook.
 - `page-preparation.md` defines the supported page method.
 - `research/` retains the proof record and the unsupported selection prototype.
 - `atspi_bus.py` reads accessibility trees with plain D-Bus calls and contacts only
-  the applications its caller picks by process. crash-resume's receipt daemon uses it too.
+  the applications its caller picks by process. It keeps a caller's event
+  registrations and subscriptions, and makes them again on each new connection.
+  Two programs outside this skill import it: crash-resume's receipt daemon, and
+  `scripts/ui-preservation.py` in the user's Chat On Steroids fork
+  (`~/src/chat-on-steroids`). A change to its functions or `Node` methods has to
+  keep both working.
 - `clear_modals.py` implements AT-SPI consent/restore pressing. It also runs as
   a manual tool: one scan by default, or `--wait` for a bounded wait. Its early
   accessibility health observation is diagnostic; it continues waiting for a

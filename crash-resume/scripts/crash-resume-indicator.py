@@ -355,12 +355,15 @@ def main():
         print()
         return
 
+    # atspi_bus makes the registration and the subscription again on every connection it
+    # opens, and opens a new one when the connection closes; its log lines say when.
+    tr.atspi_bus.log = log
     try:
         tr.atspi_bus.register_event('window:activate')
         tr.atspi_bus.subscribe('org.a11y.atspi.Event.Window', 'Activate', recorder.on_activate)
     except GLib.Error as error:
-        log(f'window focus events are not available ({error.message}); only the scans see which '
-            'window has focus, so the window grouping can stay not determinable')
+        log(f'window focus events are not available yet ({error.message}); they start when the accessibility '
+            'bus answers, and until then only the scans see which window has focus')
     recorder.start()
 
     def scan():

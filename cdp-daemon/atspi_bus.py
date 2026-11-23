@@ -13,6 +13,10 @@ owns each through the bus daemon. Neither request reaches an application, so a
 caller can choose by process which applications to read, and only those get calls.
 Events arrive as D-Bus signals and are matched on the sender's process the same way.
 
+Event registrations and signal subscriptions belong to one connection. The module
+keeps a list of them and makes each again on every connection it opens, and when the
+connection closes while a caller wants events, it opens a new one from the main loop.
+
 Node has libatspi's method names for the calls its users make, so code written
 against libatspi accessibles reads the same.
 """
@@ -33,33 +37,119 @@ STATE_ACTIVE = 1
 STATE_EDITABLE = 7
 STATE_SHOWING = 25
 CALL_TIMEOUT_MS = 2000
+RECONNECT_SECONDS = 5.0
+# callable(message): a caller that keeps a log sets it to hear when the connection closes
+# and when a new one has its registrations and subscriptions again
+log = None
 
 _bus = None
+_events = []  # event types registered with the registry, such as 'window:activate'
+_subscriptions = []  # (interface, member, callback)
+_reconnect = None  # the GLib source of a pending reconnect
+
+
+def _report(message):
+    if log is not None:
+        log(message)
+
+
+def _open():
+    address = os.environ.get('AT_SPI_BUS_ADDRESS')
+    if not address:
+        session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        address = session.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress', None,
+                                    GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS,
+                                    None).unpack()[0]
+    return Gio.DBusConnection.new_for_address_sync(
+        address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+        | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+
+
+def _register(connection, event_type):
+    connection.call_sync(REGISTRY, REGISTRY_PATH, REGISTRY, 'RegisterEvent', GLib.Variant('(s)', (event_type,)),
+                         None, Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None)
+
+
+def _subscribe(connection, interface, member, callback):
+    connection.signal_subscribe(None, interface, member, None, None, Gio.DBusSignalFlags.NONE,
+                                lambda _c, sender, path, _i, _m, _p: callback(sender, path))
 
 
 def bus():
     """The accessibility bus connection: AT_SPI_BUS_ADDRESS when set, else the address
-    org.a11y.Bus gives on the session bus. Reused until close()."""
+    org.a11y.Bus gives on the session bus. Reused until it closes. A new connection gets
+    every event registration and subscription made so far before it is returned."""
     global _bus
     if _bus is None or _bus.is_closed():
-        address = os.environ.get('AT_SPI_BUS_ADDRESS')
-        if not address:
-            session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            address = session.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress', None,
-                                        GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS,
-                                        None).unpack()[0]
-        _bus = Gio.DBusConnection.new_for_address_sync(
-            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        connection = _open()
+        try:
+            for event_type in _events:
+                _register(connection, event_type)
+            for subscription in _subscriptions:
+                _subscribe(connection, *subscription)
+        except GLib.Error:
+            connection.close_sync(None)
+            raise
+        connection.connect('closed', _on_closed)
+        _bus = connection
     return _bus
 
 
 def close():
-    """Close the accessibility bus connection; the next call opens a new one."""
+    """Close the accessibility bus connection; the next call opens a new one, with the
+    event registrations and subscriptions made so far."""
     global _bus
     connection, _bus = _bus, None
     if connection is not None and not connection.is_closed():
         connection.close_sync(None)
+
+
+def _on_closed(connection, _peer_vanished, error):
+    """The connection closed without close(): with events wanted, open a new one."""
+    if connection is _bus and (_events or _subscriptions):
+        _report(f'the accessibility bus connection closed ({error.message if error else "without an error"}); '
+                f'opening a new one in {RECONNECT_SECONDS:g} s')
+        _schedule_reconnect()
+
+
+def _schedule_reconnect():
+    global _reconnect
+    if _reconnect is None:
+        _reconnect = GLib.timeout_add(int(RECONNECT_SECONDS * 1000), _try_reconnect, [False])
+
+
+def _try_reconnect(failed_before):
+    global _reconnect
+    try:
+        bus()
+    except GLib.Error as error:
+        if not failed_before[0]:
+            _report(f'opening the accessibility bus failed ({error.message}); '
+                    f'trying again every {RECONNECT_SECONDS:g} s')
+            failed_before[0] = True
+        return GLib.SOURCE_CONTINUE
+    _reconnect = None
+    _report('the accessibility bus connection is open again, with its event registrations and subscriptions')
+    return GLib.SOURCE_REMOVE
+
+
+def _make(action):
+    """Make a registration or subscription that the lists already hold. Without an open
+    connection, bus() opens one and makes all of them. When it fails on the open
+    connection, that connection is closed, so the next one makes it again; in both cases a
+    failure starts the reconnect, which keeps trying from the main loop."""
+    try:
+        if _bus is None or _bus.is_closed():
+            bus()
+            return
+        try:
+            action(_bus)
+        except GLib.Error:
+            close()
+            raise
+    except GLib.Error:
+        _schedule_reconnect()
+        raise
 
 
 def call(bus_name, path, interface, method, args=None, reply='()'):
@@ -103,16 +193,22 @@ def application_of(pid):
 
 
 def register_event(event_type):
-    """Ask the registry to have applications send event_type, such as 'window:activate'.
-    The registration lasts as long as this connection."""
-    call(REGISTRY, REGISTRY_PATH, REGISTRY, 'RegisterEvent', GLib.Variant('(s)', (event_type,)), None)
+    """Ask the registry to have applications send event_type, such as 'window:activate',
+    on this connection and on every later one. A GLib.Error means the current connection
+    does not have it yet; the registration is still made on the next connection."""
+    if event_type not in _events:
+        _events.append(event_type)
+        _make(lambda connection: _register(connection, event_type))
 
 
 def subscribe(interface, member, callback):
     """Call callback(sender, object path) for each AT-SPI event signal, such as
-    ('org.a11y.atspi.Event.Window', 'Activate'), in the thread-default main context."""
-    return bus().signal_subscribe(None, interface, member, None, None, Gio.DBusSignalFlags.NONE,
-                                  lambda _c, sender, path, _i, _m, _p: callback(sender, path))
+    ('org.a11y.atspi.Event.Window', 'Activate'), on this connection and on every later one.
+    The callback runs in the main context that was the thread default when the connection
+    opened."""
+    subscription = (interface, member, callback)
+    _subscriptions.append(subscription)
+    _make(lambda connection: _subscribe(connection, *subscription))
 
 
 class StateSet:
