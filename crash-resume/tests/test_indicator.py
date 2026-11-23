@@ -35,6 +35,22 @@ def receipt(taken, sessions):
             'windows': [{'frame': 'F', 'selected': 0, 'tabs': tabs}], 'swarms': []}
 
 
+USER_LINE = json.dumps({'type': 'user', 'message': {'role': 'user', 'content': 'carry on'}})
+COMMAND_LINE = json.dumps({'type': 'user', 'message': {'role': 'user', 'content':
+                           '<command-name>/model</command-name>\n<command-args>opus</command-args>'}})
+
+
+def transcript(projects, session, *lines):
+    path = Path(projects) / '-tmp' / f'{session}.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(line + '\n' for line in lines))
+
+
+def swarm(socket, agent_id, **extra):
+    return {'socket': socket, 'server_pid': 7, 'layouts': [], **extra,
+            'panes': [{'pane': '%0', 'pid': 8, 'agent_id': agent_id, 'team': agent_id.split('@')[1]}]}
+
+
 class FakePopen:
     started = []
 
@@ -47,6 +63,13 @@ class Menu(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         os.environ['XDG_STATE_HOME'] = self.dir.name
+        self.projects = Path(self.dir.name) / 'projects'
+        self.saved_projects = tr.inventory.PROJECTS
+        tr.inventory.PROJECTS = str(self.projects)
+        tr.inventory.user_message_seen.clear()
+        for session in ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222',
+                        '33333333-3333-4333-8333-333333333333'):
+            transcript(self.projects, session, USER_LINE)
         store = tr.ReceiptStore(Path(self.dir.name) / 'receipts')
         self.old = store.archive(receipt(100, ['11111111-1111-4111-8111-111111111111']), 'the terminal server ended')
         self.new = store.archive(receipt(200, ['22222222-2222-4222-8222-222222222222',
@@ -65,6 +88,8 @@ class Menu(unittest.TestCase):
 
     def tearDown(self):
         tr.snapshot = self.saved_snapshot
+        tr.inventory.PROJECTS = self.saved_projects
+        tr.inventory.user_message_seen.clear()
         self.dir.cleanup()
 
     def labels(self, menu):
@@ -81,7 +106,8 @@ class Menu(unittest.TestCase):
     def test_menu_lists_the_newest_receipt_and_the_older_one(self):
         labels = [label for label, _ in self.labels(self.indicator.indicator.get_menu())]
         self.assertTrue(labels[0].startswith('Receipt taken '), labels[0])
-        self.assertIn(f'From {tr.local_time(200)}, kept when the terminal server ended', labels)
+        self.assertIn(f'From {tr.local_time(200)}, kept when the terminal server ended: '
+                      '2 of 2 Claude sessions and 0 of 0 teammates not running', labels)
         self.assertIn('Resume everything: 1 windows, 3 tabs, 2 Claude sessions, 0 teammates', labels)
         self.assertIn('Window 1: 3 tabs, 2 Claude: lead 0, lead 1', labels)
         self.assertIn('Resume lead 1 (33333333)', labels)
@@ -161,6 +187,67 @@ class Menu(unittest.TestCase):
         self.items()['Save a snapshot now'].activate()
         self.assertEqual(self.store.saves(), [])
         self.assertEqual(self.notifications(), [['Snapshot not saved', 'No terminal tab or tmux teammate is open.']])
+
+    def first_kept(self):
+        """The label of the receipt the menu offers first, and the labels in the older list."""
+        menu = self.indicator.indicator.get_menu()
+        top = [item.get_label() for item in menu.get_children() if hasattr(item, 'get_label') and item.get_label()]
+        first = next(label for label in top if label.startswith('From '))
+        older = next((item.get_submenu() for item in menu.get_children()
+                      if hasattr(item, 'get_label') and item.get_label() == 'Older receipts'), None)
+        return first, [item.get_label() for item in older.get_children()] if older else []
+
+    def test_a_newer_receipt_with_nothing_to_resume_goes_to_the_older_list(self):
+        # A session started and quit before its first message, one that only ran /model, and
+        # shell tabs alone: the receipts written after a crash hold such things.
+        transcript(self.projects, '66666666-6666-4666-8666-666666666666', COMMAND_LINE)
+        self.store.archive(receipt(250, ['66666666-6666-4666-8666-666666666666']), 'every tab closed')
+        self.store.archive(receipt(260, ['77777777-7777-4777-8777-777777777777']), 'every tab closed')
+        self.store.archive(receipt(270, []), 'every tab closed')
+        self.indicator.refresh()
+        first, older = self.first_kept()
+        self.assertEqual(first, f'From {tr.local_time(200)}, kept when the terminal server ended: '
+                                '2 of 2 Claude sessions and 0 of 0 teammates not running')
+        self.assertEqual(older, [
+            f'From {tr.local_time(270)}, kept when every tab closed: no Claude sessions or teammates',
+            f'From {tr.local_time(260)}, kept when every tab closed: nothing in it needs resuming now',
+            f'From {tr.local_time(250)}, kept when every tab closed: nothing in it needs resuming now',
+            f'From {tr.local_time(100)}, kept when the terminal server ended: '
+            '1 of 1 Claude sessions and 0 of 0 teammates not running'])
+        items = self.items()
+        items['Resume lead 1 (33333333)'].activate()
+        self.assertEqual(FakePopen.started[-1][4], str(self.new))
+
+    def test_sessions_that_run_again_move_the_offer_to_an_older_receipt(self):
+        self.indicator.recorder.last = receipt(300, ['22222222-2222-4222-8222-222222222222',
+                                                     '33333333-3333-4333-8333-333333333333'])
+        self.indicator.refresh()
+        self.assertEqual(self.first_kept()[0], f'From {tr.local_time(100)}, kept when the terminal server ended: '
+                                               '1 of 1 Claude sessions and 0 of 0 teammates not running')
+        self.indicator.recorder.last = receipt(300, ['11111111-1111-4111-8111-111111111111',
+                                                     '22222222-2222-4222-8222-222222222222',
+                                                     '33333333-3333-4333-8333-333333333333'])
+        self.indicator.refresh()
+        self.assertEqual(self.first_kept()[0], f'From {tr.local_time(200)}, kept when the terminal server ended: '
+                                               'nothing in it needs resuming now')
+
+    def test_a_teammate_counts_until_it_runs_in_a_live_swarm(self):
+        kept = receipt(280, [])
+        kept['swarms'] = [swarm('claude-swarm-1', 'mate@session-aaaaaaaa')]
+        path = self.store.archive(kept, 'the terminal server ended')
+        label = (f'From {tr.local_time(280)}, kept when the terminal server ended: '
+                 '0 of 0 Claude sessions and 1 of 1 teammates not running')
+        self.indicator.refresh()
+        self.assertEqual(self.first_kept()[0], label)
+        # A swarm entry that a restore keeps in the receipt while it brings the teammate back
+        # does not run.
+        self.indicator.recorder.last['swarms'] = [swarm('claude-swarm-1', 'mate@session-aaaaaaaa', server_pid=None,
+                                                        pending_from=str(path))]
+        self.indicator.refresh()
+        self.assertEqual(self.first_kept()[0], label)
+        self.indicator.recorder.last['swarms'] = [swarm('claude-swarm-2', 'mate@session-aaaaaaaa')]
+        self.indicator.refresh()
+        self.assertTrue(self.first_kept()[0].startswith(f'From {tr.local_time(200)}, '))
 
 
 if __name__ == '__main__':

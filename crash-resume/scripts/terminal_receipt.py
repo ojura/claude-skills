@@ -717,6 +717,30 @@ def has_work(receipt):
     return bool(s['tabs'] or s['teammates'])
 
 
+def running_now(current):
+    """The Claude Code sessions and teammates that run now, from the daemon's current receipt.
+    Its swarm entries for teammates a restore is still bringing back do not run."""
+    current = current or {}
+    sessions = {t['claude']['session'] for w in current.get('windows', ()) for t in w['tabs']
+                if t['kind'] == 'claude' and (t.get('claude') or {}).get('session')}
+    teammates = {p['agent_id'] for s in current.get('swarms', ()) if not s.get('pending_from')
+                 for p in s['panes'] if p.get('agent_id')}
+    return sessions, teammates
+
+
+def not_running(receipt, current):
+    """What of receipt does not run now: its Claude Code sessions that have a message from the
+    user in their transcript and that the current receipt does not list, and its teammates
+    that the current receipt does not list as running, with the totals of both."""
+    sessions, teammates = running_now(current)
+    receipt_sessions = [t['claude']['session'] for w in receipt.get('windows', ()) for t in w['tabs']
+                        if t['kind'] == 'claude' and (t.get('claude') or {}).get('session')]
+    receipt_teammates = {p['agent_id'] for s in receipt.get('swarms', ()) for p in s['panes'] if p.get('agent_id')}
+    return {'sessions': sum(1 for u in receipt_sessions if u not in sessions and inventory.has_user_message(u)),
+            'sessions_total': len(receipt_sessions),
+            'teammates': len(receipt_teammates - teammates), 'teammates_total': len(receipt_teammates)}
+
+
 # ---------------------------------------------------------------------------------------
 # The store
 

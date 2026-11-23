@@ -49,8 +49,14 @@ before the logout is the one archived at the next login.
 A scan that finds tabs or sessions gone is written only when the next scan, three seconds
 later, still finds the same server, so a crash in progress does not replace the receipt
 from before it. The top-bar icon's menu shows when the current receipt was taken and offers
-the newest archived receipt: everything, one window, or one session. Older ones are in a
-submenu.
+an archived receipt to resume: everything, one window, or one session. It offers the newest
+one that holds something not running now, meaning a teammate that the current receipt does
+not list as running, or a Claude Code session that it does not list and that has a message
+from the user in its transcript. The receipts written after a crash hold only what was opened
+since, such as a session started and quit before its first message, so they do not push the
+receipt from before the crash down the list. Without such a receipt it offers the newest.
+Each entry says how many of its sessions and teammates do not run, and the other receipts
+are in a submenu.
 
 "Save a snapshot now" in the menu scans the terminals and keeps the result in
 `receipts/saves/` as a save slot, and a notification says what it holds. Save slots are

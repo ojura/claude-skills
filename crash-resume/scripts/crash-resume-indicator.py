@@ -15,6 +15,9 @@ or when the daemon starts and finds a receipt of a server that no longer runs (a
 reboot, a logout and new login, or a GNOME Shell crash), the receipt moves to
 receipts/archive/ before anything is written over it, and the indicator's menu offers to
 resume it: everything, a window, or one Claude Code session. restore-receipt.py does the restore.
+The menu offers the newest archived receipt that holds something not running now: a teammate,
+or a Claude Code session with a message from the user in its transcript. The others are in a
+submenu, each with how many of its sessions and teammates do not run.
 
 "Save a snapshot now" in the menu scans the terminals and keeps the result in
 receipts/saves/ as a save slot, which stays until the user deletes it from the menu. The
@@ -158,7 +161,7 @@ class Indicator:
         self.indicator.set_title('Crash resume')
         self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
         self.header = None
-        self.counts = None  # (archived receipts, save slots) in the menu
+        self.state = None  # what the menu shows of the archive and the save slots; see menu_state
         recorder.changed.append(self.refresh)
         self.build()
 
@@ -181,15 +184,32 @@ class Indicator:
             text += ' (window grouping not determinable yet)'
         return text
 
-    def counts_now(self):
+    def menu_state(self):
+        """The archived receipts with what of each does not run now, and the save slots. The
+        menu is built again when this changes, as when a restored session starts."""
         store = self.recorder.store
-        return len(list(store.archive_dir.glob('*.json'))), len(list(store.saves_dir.glob('*.json')))
+        archives = [(path, receipt, tr.not_running(receipt, self.recorder.last)) for path, receipt in store.archives()]
+        saves = store.saves()
+        key = (tuple((str(path), tuple(sorted(m.items()))) for path, _, m in archives), tuple(str(p) for p, _ in saves))
+        return archives, saves, key
 
     def refresh(self):
-        if self.counts_now() != self.counts:
+        if self.menu_state()[2] != self.state:
             self.build()
         elif self.header is not None:
             self.header.set_label(self.header_text())
+
+    @staticmethod
+    def missing_text(m):
+        if m['sessions'] or m['teammates']:
+            return (f'{m["sessions"]} of {m["sessions_total"]} Claude sessions and {m["teammates"]} of '
+                    f'{m["teammates_total"]} teammates not running')
+        if m['sessions_total'] or m['teammates_total']:
+            return 'nothing in it needs resuming now'
+        return 'no Claude sessions or teammates'
+
+    def kept_label(self, receipt, m):
+        return f'From {receipt["taken_at"]}, kept when {receipt.get("archive_reason")}: {self.missing_text(m)}'
 
     @staticmethod
     def counts_text(receipt):
@@ -259,19 +279,21 @@ class Indicator:
         self.header = self.item(menu, self.header_text(), sensitive=False)
         self.item(menu, 'Save a snapshot now', self.save_snapshot)
         menu.append(Gtk.SeparatorMenuItem())
-        archives, saves = self.recorder.store.archives(), self.recorder.store.saves()
-        self.counts = (len(archives), len(saves))
+        archives, saves, self.state = self.menu_state()
+        # The newest kept receipt with a Claude session or a teammate that does not run now
+        # comes first, so the receipts written after a crash, which hold only what was opened
+        # since, do not push it into the older list; without one, the newest.
+        first = next((i for i, (_, _, m) in enumerate(archives) if m['sessions'] or m['teammates']), 0)
         if archives:
-            path, receipt = archives[0]
-            self.item(menu, f'From {receipt["taken_at"]}, kept when {receipt.get("archive_reason")}',
-                      sensitive=False)
+            path, receipt, m = archives[first]
+            self.item(menu, self.kept_label(receipt, m), sensitive=False)
             self.receipt_menu(menu, path, receipt)
         else:
             self.item(menu, 'No receipt from before a crash yet', sensitive=False)
         if len(archives) > 1:
             older = Gtk.Menu()
-            for path, receipt in archives[1:]:
-                entry = Gtk.MenuItem(label=f'From {receipt["taken_at"]}, kept when {receipt.get("archive_reason")}')
+            for path, receipt, m in archives[:first] + archives[first + 1:]:
+                entry = Gtk.MenuItem(label=self.kept_label(receipt, m))
                 sub = Gtk.Menu()
                 self.receipt_menu(sub, path, receipt)
                 entry.set_submenu(sub)

@@ -2,6 +2,7 @@
 """Unit tests for the receipt daemon's decisions. Run: python3 -I -B tests/test_receipt.py"""
 import collections
 import io
+import json
 import os
 import sys
 import tempfile
@@ -442,6 +443,75 @@ def swarm_receipt(agent_ids, socket='claude-swarm-9', taken=1.0):
                     'panes': [{'pane': f'%{i}', 'pid': 100 + i, 'agent_id': a, 'team': 't', 'proxy': False}
                               for i, a in enumerate(agent_ids)]}]
     return r
+
+
+class NotRunning(unittest.TestCase):
+    U1, U2, U3 = ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222',
+                  '33333333-3333-4333-8333-333333333333')
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.saved = tr.inventory.PROJECTS
+        tr.inventory.PROJECTS = self.dir.name
+        tr.inventory.user_message_seen.clear()
+
+    def tearDown(self):
+        tr.inventory.PROJECTS = self.saved
+        tr.inventory.user_message_seen.clear()
+        self.dir.cleanup()
+
+    def transcript(self, session, *records):
+        path = Path(self.dir.name) / '-tmp' / f'{session}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+
+    @staticmethod
+    def user(content, **extra):
+        return {'type': 'user', 'message': {'role': 'user', 'content': content}, **extra}
+
+    def test_what_counts_as_a_message_from_the_user(self):
+        counts = {
+            'typed text': self.user('carry on'),
+            'text block': self.user([{'type': 'text', 'text': 'look at this'}]),
+            'image': self.user([{'type': 'image', 'source': {}}]),
+        }
+        ignored = {
+            'meta record': self.user('Caveat', isMeta=True),
+            'compaction summary': self.user('This session is being continued', isCompactSummary=True),
+            'local command': self.user('<command-name>/model</command-name>\n<command-args>opus</command-args>'),
+            'command output': self.user('<local-command-stdout>Set model to opus</local-command-stdout>'),
+            'tool result': self.user([{'type': 'tool_result', 'tool_use_id': 't', 'content': 'ok'}]),
+            'empty': self.user('  '),
+            'assistant': {'type': 'assistant', 'message': {'content': 'hello'}},
+        }
+        for name, record in counts.items():
+            self.assertTrue(tr.inventory.is_user_message(record), name)
+        for name, record in ignored.items():
+            self.assertFalse(tr.inventory.is_user_message(record), name)
+
+    def test_transcripts(self):
+        self.transcript(self.U1, {'type': 'mode'}, {'type': 'cost-state'})
+        self.transcript(self.U2, {'type': 'system'}, self.user('carry on'))
+        self.assertFalse(tr.inventory.has_user_message(self.U1))
+        self.assertTrue(tr.inventory.has_user_message(self.U2))
+        self.assertFalse(tr.inventory.has_user_message(self.U3))  # no transcript
+        self.assertFalse(tr.inventory.has_user_message('../../etc/passwd'))
+
+    def test_not_running_counts_sessions_with_a_message_and_teammates_outside_live_swarms(self):
+        for u in (self.U1, self.U2):
+            self.transcript(u, self.user('carry on'))
+        kept = receipt(1, ['a', 'b', 'c'], [self.U1, self.U2, self.U3])
+        kept['swarms'] = [{'socket': 'claude-swarm-1', 'server_pid': 7, 'layouts': [], 'panes': [
+            {'pane': '%0', 'pid': 8, 'agent_id': 'x@session-1'}, {'pane': '%1', 'pid': 9, 'agent_id': 'y@session-1'}]}]
+        current = receipt(1, ['d'], [self.U2])
+        current['swarms'] = [
+            {'socket': 'claude-swarm-2', 'server_pid': 5, 'layouts': [], 'panes': [{'pane': '%0', 'pid': 6, 'agent_id': 'x@session-1'}]},
+            {'socket': 'claude-swarm-1', 'server_pid': None, 'pending_from': '/r.json', 'layouts': [],
+             'panes': [{'pane': '%1', 'pid': 9, 'agent_id': 'y@session-1'}]}]
+        self.assertEqual(tr.not_running(kept, current),
+                         {'sessions': 1, 'sessions_total': 3, 'teammates': 1, 'teammates_total': 2})
+        self.assertEqual(tr.not_running(kept, None),
+                         {'sessions': 2, 'sessions_total': 3, 'teammates': 2, 'teammates_total': 2})
 
 
 class Pending(unittest.TestCase):

@@ -89,6 +89,53 @@ def first_timestamp(path):
     return None
 
 
+def transcript_path(session):
+    """The transcript of a full session id, or None."""
+    if not UUID.fullmatch(session or ''):
+        return None
+    found = glob.glob(os.path.join(PROJECTS, '*', f'{session}.jsonl'))
+    return found[0] if found else None
+
+
+# Local commands such as /model and /exit come as user records with this markup.
+COMMAND_MARKUP = ('<command-name>', '<command-message>', '<local-command-')
+user_message_seen = set()  # sessions found to have one; a transcript keeps its messages
+
+
+def is_user_message(d):
+    """Whether a transcript record is a message the user sent: text or an image, not a meta
+    record, a compaction summary, tool results or a local command."""
+    if d.get('type') != 'user' or d.get('isMeta') or d.get('isCompactSummary'):
+        return False
+    content = (d.get('message') if isinstance(d.get('message'), dict) else {}).get('content')
+    if isinstance(content, str):
+        return bool(content.strip()) and not content.lstrip().startswith(COMMAND_MARKUP)
+    items = content if isinstance(content, list) else []
+    return any(isinstance(item, dict) and (item.get('type') == 'image' or (
+        item.get('type') == 'text' and not item.get('text', '').lstrip().startswith(COMMAND_MARKUP)))
+        for item in items)
+
+
+def has_user_message(session):
+    """Whether the session's transcript has a message the user sent. A session started and
+    quit before the first message has none, and resuming it brings back an empty session."""
+    if session in user_message_seen:
+        return True
+    path = transcript_path(session)
+    if not path:
+        return False
+    with open(path, 'rb') as fh:
+        for raw in fh:
+            try:
+                d = json.loads(raw.strip(b'\0'))
+            except ValueError:
+                continue
+            if isinstance(d, dict) and is_user_message(d):
+                user_message_seen.add(session)
+                return True
+    return False
+
+
 def trailing_nuls(path):
     with open(path, 'rb') as fh:
         fh.seek(max(0, os.path.getsize(path) - 65536))
