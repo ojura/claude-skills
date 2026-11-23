@@ -30,9 +30,7 @@ TESTS = Path(__file__).absolute().parent
 SCRIPTS = TESTS.parent / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import terminal_receipt as tr  # noqa: E402
-import gi  # noqa: E402
-gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi, Gio  # noqa: E402
+from gi.repository import Gio  # noqa: E402
 
 tabs = tr.load_script('tab-in-window.py')
 U1 = '00000000-0000-4000-8000-0000000000a1'
@@ -145,22 +143,21 @@ class Live:
         return sorted(([t['kind'] for t in w['tabs']] for w in receipt.get('windows', ())), key=len, reverse=True)
 
     def terminal_text(self, server_pid, frame_tabs, index):
-        desktop = Atspi.get_desktop(0)
-        for i in range(desktop.get_child_count()):
-            app = desktop.get_child_at_index(i)
-            if app is None or app.get_process_id() != server_pid:
+        """The text of a tab's terminal, read from the test server's application only."""
+        app = tr.atspi_bus.application_of(server_pid)
+        if app is None:
+            return ''
+        for j in range(app.get_child_count()):
+            frame = app.get_child_at_index(j)
+            tab_list = tr.TerminalWatch._tab_list(frame)
+            if tab_list is None or tab_list.get_child_count() != frame_tabs:
                 continue
-            for j in range(app.get_child_count()):
-                frame = app.get_child_at_index(j)
-                tab_list = tr.TerminalWatch._tab_list(frame)
-                if tab_list is None or tab_list.get_child_count() != frame_tabs:
-                    continue
-                stack = [tab_list.get_child_at_index(index)]
-                while stack:
-                    node = stack.pop()
-                    if node.get_role_name() == 'terminal':
-                        return Atspi.Text.get_text(node, 0, Atspi.Text.get_character_count(node))
-                    stack.extend(node.get_child_at_index(k) for k in range(node.get_child_count()))
+            stack = [tab_list.get_child_at_index(index)]
+            while stack:
+                node = stack.pop()
+                if node.get_role_name() == 'terminal':
+                    return node.get_text()
+                stack.extend(node.get_child_at_index(k) for k in range(node.get_child_count()))
         return ''
 
     # -- the test -------------------------------------------------------------------------

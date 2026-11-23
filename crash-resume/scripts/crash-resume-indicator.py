@@ -43,7 +43,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).absolute().parent
 sys.path.insert(0, str(HERE))
 import terminal_receipt as tr  # noqa: E402
-from gi.repository import Atspi, Gio, GLib  # noqa: E402
+from gi.repository import Gio, GLib  # noqa: E402
 
 RESTORE = HERE / 'restore-receipt.py'
 # Tab titles change while Claude Code works; on their own they refresh the receipt this often.
@@ -70,6 +70,7 @@ class Recorder:
         self.loss_seen = False
         self.stopping = False
         self.changed = []  # callbacks after a write or an archive
+        self.senders = {}  # accessibility bus name -> process id
 
     def start(self):
         current = self.store.read()
@@ -83,12 +84,19 @@ class Recorder:
             self.last = current
             self.watch.set_server(identity, current.get('windows'))
 
-    def on_activate(self, event):
+    def on_activate(self, sender, path):
+        """A window:activate event from sender, an application's bus name. Only the bus
+        daemon is asked which process sent it, so the other applications are not contacted."""
         try:
-            if self.watch.server and event.source and event.source.get_process_id() == self.watch.server[0]:
-                self.watch.on_activate(event.source.path)
+            if self.watch.server and self.sender_pid(sender) == self.watch.server[0]:
+                self.watch.on_activate(path)
         except GLib.Error:
             pass
+
+    def sender_pid(self, sender):
+        if sender not in self.senders:  # a unique bus name is never given to another connection
+            self.senders[sender] = tr.atspi_bus.owner_pid(sender)
+        return self.senders[sender]
 
     def scan(self):
         if self.stopping:
@@ -347,9 +355,12 @@ def main():
         print()
         return
 
-    Atspi.init()
-    listener = Atspi.EventListener.new(recorder.on_activate)
-    listener.register('window:activate')
+    try:
+        tr.atspi_bus.register_event('window:activate')
+        tr.atspi_bus.subscribe('org.a11y.atspi.Event.Window', 'Activate', recorder.on_activate)
+    except GLib.Error as error:
+        log(f'window focus events are not available ({error.message}); only the scans see which '
+            'window has focus, so the window grouping can stay not determinable')
     recorder.start()
 
     def scan():
@@ -387,7 +398,7 @@ def main():
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, stop)
     log(f'watching {args.bus_name}; receipts in {store.root}')
     loop.run()
-    del indicator, listener
+    del indicator
     os._exit(0)
 
 

@@ -18,11 +18,14 @@ windows first, and each window's notebook in tab order, and returns the list rev
 That gives every tab's position, but not where one window's tabs end.
 
 AT-SPI gives each window (a frame) with its tab count, and a window:activate event when a
-window gets focus. GTK moves a window to the front of its list on the same focus-in, and
-puts a new window at the front. TerminalWatch keeps a copy of that order from the events,
-so splitting the reversed search list by the tab counts in that order gives each window's
-tabs, in notebook order. The windows that existed before the daemon started, and have not
-had focus since, are in an order that the daemon has not seen; group_tabs says when that
+window gets focus. The daemon reads them through cdp-daemon's atspi_bus.py, which
+contacts only the terminal server's application; libatspi would ask every application on
+the desktop for its accessibility cache, and GNOME Shell can crash while it answers. GTK
+moves a window to the front of its list on the same focus-in, and puts a new window at
+the front. TerminalWatch keeps a copy of that order from the events, so splitting the
+reversed search list by the tab counts in that order gives each window's tabs, in
+notebook order. The windows that existed before the daemon started, and have not had
+focus since, are in an order that the daemon has not seen; group_tabs says when that
 leaves the split open.
 """
 import fcntl
@@ -39,12 +42,11 @@ import sys
 import time
 from pathlib import Path
 
-import gi
-
-gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi, Gio, GLib  # noqa: E402
+from gi.repository import Gio, GLib
 
 HERE = Path(__file__).absolute().parent
+sys.path.insert(0, str(HERE.parent.parent / 'cdp-daemon'))
+import atspi_bus  # noqa: E402
 TERMINAL = 'org.gnome.Terminal'
 SCREEN_PREFIX = '/org/gnome/Terminal/screen/'
 FORMAT = 1
@@ -276,7 +278,7 @@ class TerminalWatch:
         self.mru, self.known = [], 0
         self.prior = {}
         self.observed = False
-        self.app = None
+        self.app = None  # the server's bus name on the accessibility bus
         self.leaders = {}  # (pid, start) of a tab's first process -> screen uuid
 
     def _call(self, path, interface, method, args, reply):
@@ -333,23 +335,18 @@ class TerminalWatch:
         return list(reversed(ids)), {m['id']: m.get('name', '') for m in metas}
 
     def _application(self):
+        """The terminal server's accessibility root, a new Node each time so its windows are
+        read again. Only the registry and the bus daemon are asked which application the
+        server registered."""
         pid = self.server[0]
         try:
-            if self.app is not None and self.app.get_process_id() == pid:
-                return self.app
+            if self.app is not None and atspi_bus.owner_pid(self.app) == pid:
+                return atspi_bus.Node(self.app, atspi_bus.ROOT_PATH)
         except GLib.Error:
             pass
-        self.app = None
-        desktop = Atspi.get_desktop(0)
-        for i in range(desktop.get_child_count()):
-            app = desktop.get_child_at_index(i)
-            try:
-                if app is not None and app.get_process_id() == pid:
-                    self.app = app
-                    break
-            except GLib.Error:
-                continue
-        return self.app
+        node = atspi_bus.application_of(pid)
+        self.app = node.bus_name if node else None
+        return node
 
     @staticmethod
     def _tab_list(node, depth=0):
@@ -381,12 +378,12 @@ class TerminalWatch:
                 continue
             selected = None
             try:
-                child = Atspi.Selection.get_selected_child(tabs, 0)
+                child = tabs.get_selected_child(0)
                 selected = child.get_index_in_parent() if child is not None else None
             except GLib.Error:
                 pass
             found[frame.path] = {'count': tabs.get_child_count(), 'selected': selected,
-                                 'active': frame.get_state_set().contains(Atspi.StateType.ACTIVE)}
+                                 'active': frame.has_state(atspi_bus.STATE_ACTIVE)}
         return found
 
     def _note_frames(self, frames):

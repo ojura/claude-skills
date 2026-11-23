@@ -65,11 +65,14 @@ process it starts in each tab, so every process in a tab belongs to its tab exac
 terminal's GNOME Shell search provider lists every tab's uuid, windows in the order they
 last had focus and each window's tabs in tab order; AT-SPI gives each window's tab count
 and tells the daemon when a window gets focus, which is when GTK moves it to the front of
-that order. Windows that existed before the daemon started and have not had focus since
-are in an order the daemon has not seen: with two or more of them holding different
-numbers of tabs, the receipt says "window grouping not determinable" (the menu shows it)
-and keeps every tab in order, but where one of those windows ends is a guess until each of
-them, or all but one, has had focus once. The search provider exists only while
+that order. The daemon reads AT-SPI through `cdp-daemon/atspi_bus.py`, which contacts
+only the terminal server's application: libatspi would ask every application on the
+desktop for its accessibility cache, and GNOME Shell can crash while it answers. Windows
+that existed before the daemon started and have not had focus since are in an order the
+daemon has not seen: with two or more of them holding different numbers of tabs, the
+receipt says "window grouping not determinable" (the menu shows it) and keeps every tab
+in order, but where one of those windows ends is a guess until each of them, or all but
+one, has had focus once. The search provider exists only while
 `gsettings get org.gnome.Terminal.Legacy.Settings shell-integration-enabled` is true.
 
 To restore from the receipt:
