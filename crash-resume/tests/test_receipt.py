@@ -220,6 +220,35 @@ noop     append-fix@session-788f79ee is already running in pane %0 (pid 432837)
         self.assertTrue(facts['running'])
         self.assertEqual(tr.flag_value(facts['command'], '--model'), 'claude-opus-5-5')
         self.assertEqual(tr.flag_value(facts['command'], '--effort'), 'max')
+        self.assertEqual(facts['records'], [])
+
+    # agent-resume's dry run of a teammate that runs in another pane than the one it chose, after its
+    # team config lost the teammate's entry.
+    live_elsewhere = """agent    native-start@session-788f79ee
+session  745cf8fc-ad69-4468-a934-c1ab205cd4ab
+via      live pid 2379804 launched as native-start@session-788f79ee
+socket   claude-swarm-80848  [live pane %7 of pid 2386387] (live, 0 clients attached)
+pane     %7
+command  /home/juraj/.local/bin/claude --resume 745cf8fc-ad69-4468-a934-c1ab205cd4ab --agent-id \\
+           native-start@session-788f79ee --model claude-opus-5-5 --effort xhigh
+
+  would record native-start@session-788f79ee in /home/juraj/.claude/teams/session-788f79ee/config.json
+  would seed /home/juraj/.claude/teams/session-788f79ee/inboxes/native-start.json with []
+agent-resume: native-start@session-788f79ee is not listed in any team config; falling back to name@team parsing
+agent-resume: session 745cf8fc-ad69-4468-a934-c1ab205cd4ab is live as pid 2379804, in pane %4 on claude-swarm-80848; pass --force to run a
+  ↳ second copy
+"""
+
+    def test_a_teammate_live_in_another_pane_runs_and_needs_its_config_entry(self):
+        facts = restore.dry_run_facts(self.live_elsewhere)
+        self.assertTrue(facts['running'])
+        self.assertEqual(len(facts['records']), 2)
+        self.assertTrue(facts['records'][0].startswith('would record native-start@session-788f79ee'))
+
+    def test_a_launch_plan_is_not_running(self):
+        text = self.live_elsewhere.split('agent-resume: session')[0].replace('via      live pid 2379804 launched as',
+                                                                             'via      agentName+teamName stamps')
+        self.assertFalse(restore.dry_run_facts(text)['running'])
 
 
 def receipt(pid, screens, sessions=(), taken=1.0, boot='b'):
@@ -549,6 +578,61 @@ class TeammatesOnly(unittest.TestCase):
         [note] = r.result['notes']
         self.assertIn('claude-swarm-9', note)
         self.assertIn(f'{older} lists them: restore-receipt.py {older} --teammates-only', note)
+
+
+class RunningTeammates(unittest.TestCase):
+    """A teammate that runs is left running; when its team config lost its entry, agent-resume writes
+    the entry and the inbox again, and the report says so."""
+
+    def setUp(self):
+        self.saved = restore.run, restore.inventory_facts
+        restore.inventory_facts = lambda sessions, log: {}
+        self.calls = []
+
+    def tearDown(self):
+        restore.run, restore.inventory_facts = self.saved
+
+    def resume(self, dry_text, real_status=0, dry_run=False):
+        def run(argv, log):
+            self.calls.append(argv)
+            return (0, dry_text) if '--dry-run' in argv else (real_status, '')
+        restore.run = run
+        r = bare_restore(swarm_receipt(['native-start@t']), '/x', dry_run=dry_run)
+        r.resume_teammates({'t'}, {'t'})
+        return r
+
+    def real_runs(self):
+        return [argv for argv in self.calls if '--dry-run' not in argv]
+
+    def test_a_running_teammate_missing_from_its_config_gets_its_entry_written(self):
+        r = self.resume(DryRun.live_elsewhere)
+        [mate] = r.result['teammates']
+        self.assertEqual((mate['status'], mate['config']), ('already running', 'written'))
+        [real] = self.real_runs()
+        self.assertEqual(real[-3:], ['agent-resume', 'native-start@t', '--no-attach'])
+        lines = restore.report(r.result, io.StringIO())
+        self.assertIn('0 teammates resumed, 1 were already running, 0 were not resumed.', lines[0])
+        self.assertIn('Teammate already running, missing from its team config: native-start@t: '
+                      'its entry and inbox were written again.', lines)
+
+    def test_a_failed_write_says_the_lead_cannot_reach_it(self):
+        r = self.resume(DryRun.live_elsewhere, real_status=1)
+        [mate] = r.result['teammates']
+        self.assertEqual(mate['status'], 'already running')
+        self.assertIn("writing its entry failed, agent-resume failed with status 1; its lead's messages do not "
+                      'reach it.', restore.report(r.result, io.StringIO())[-1])
+
+    def test_a_running_teammate_in_its_config_is_left_alone(self):
+        r = self.resume(DryRun.text)
+        [mate] = r.result['teammates']
+        self.assertEqual(mate['status'], 'already running')
+        self.assertNotIn('config', mate)
+        self.assertEqual(self.real_runs(), [])
+
+    def test_a_dry_run_only_says_the_entry_would_be_written(self):
+        r = self.resume(DryRun.live_elsewhere, dry_run=True)
+        self.assertEqual(self.real_runs(), [])
+        self.assertIn('native-start@t: already running; its team config entry would be written', r.log.getvalue())
 
 
 if __name__ == '__main__':

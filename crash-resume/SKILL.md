@@ -130,7 +130,10 @@ What `restore-receipt.py` does, following steps 2 to 5 below:
   dry run first and with `--model` or `--effort` where the dry run's command differs from
   the transcript. A teammate is left alone when its lead is in the receipt but did not
   start; a teammate of a team without a lead in the receipt starts with `--caller-env`,
-  through `with-proxy.sh` when it used the proxy.
+  through `with-proxy.sh` when it used the proxy. A teammate that runs already keeps
+  running. When its team config lacks its entry or its inbox, its lead's messages do not
+  reach it, and the restore runs agent-resume for it once more, which writes both without
+  restarting it; the report lists those teammates.
 - A tab attached to a swarm runs `swarm-attach.sh`, which waits for the restore to name the
   server agent-resume put the swarm on, or the surviving server, and attaches to it.
 - A tab that ran another command opens with that command typed at the prompt, ready to run

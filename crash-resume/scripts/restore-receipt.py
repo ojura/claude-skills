@@ -140,10 +140,21 @@ def inventory_facts(sessions, log):
     return {row['session']: row for row in rows}
 
 
+# agent-resume's already_running() says a teammate runs in one of two ways: "<agent> is already running in
+# pane <pane>" when it sits in the pane agent-resume chose, and "session <uuid> is live as pid <pid>" when
+# it runs somewhere else, as after its team config lost the entry that names its pane.
+RUNNING = re.compile(r'\bis already running\b|\bsession \S+ is live as pid \d+')
+# Lines of a dry run that would write the teammate's entry in its team config or create its inbox. A
+# real run writes them for a teammate that runs too, without restarting it.
+RECORDS = re.compile(r'^\s*would (record|seed) ')
+
+
 def dry_run_facts(text):
-    """The session, socket and planned command of an agent-resume dry run."""
-    facts = {'session': None, 'socket': None, 'command': [], 'running': 'already running' in text}
+    """The session, socket and planned command of an agent-resume dry run, whether the teammate runs
+    already, and the team config and inbox writes the run would make."""
     lines = text.splitlines()
+    facts = {'session': None, 'socket': None, 'command': [], 'running': RUNNING.search(text) is not None,
+             'records': [line.strip() for line in lines if RECORDS.match(line)]}
     for i, line in enumerate(lines):
         m = re.match(r'^session\s+(\S+)', line)
         if m and tr.UUID.fullmatch(m.group(1)):
@@ -391,10 +402,19 @@ class Restore:
             elif dry['running']:
                 entry.update(status='already running', socket=dry['socket'])
                 sockets.setdefault(entry['old_socket'], dry['socket'])
+                if dry['records']:
+                    # The teammate runs, but its team config lacks its entry or its inbox, so its lead's
+                    # messages do not reach it. agent-resume writes both and leaves the process alone.
+                    if self.args.dry_run:
+                        entry['config'] = 'would be written'
+                    else:
+                        written, _ = run(interactive(base), self.log)
+                        entry['config'] = 'written' if written == 0 else f'agent-resume failed with status {written}'
             if 'status' in entry:
                 self.result['teammates'].append(entry)
                 if self.args.dry_run:
-                    print(f'{entry["agent_id"]}: {entry["status"]}', file=self.log)
+                    config = f'; its team config entry {entry["config"]}' if 'config' in entry else ''
+                    print(f'{entry["agent_id"]}: {entry["status"]}{config}', file=self.log)
                 continue
             row = facts.get(dry['session'] or '', {})
             model, effort = tr.flag_value(dry['command'], '--model'), tr.flag_value(dry['command'], '--effort')
@@ -548,6 +568,16 @@ def report(result, log):
              f'{len(mates_failed)} were not resumed.']
     lines += [f'Lead not started: "{x["title"]}" ({x["session"]}): {x.get("status")}' for x in failed]
     lines += [f'Teammate not resumed: {x["agent_id"]}: {x.get("status")}' for x in mates_failed]
+    for x in mates_running:
+        if x.get('config') == 'written':
+            lines.append(f'Teammate already running, missing from its team config: {x["agent_id"]}: '
+                         'its entry and inbox were written again.')
+        elif x.get('config') == 'would be written':
+            lines.append(f'Teammate already running, missing from its team config: {x["agent_id"]}: '
+                         'a restore writes its entry and inbox again.')
+        elif x.get('config'):
+            lines.append(f'Teammate already running, missing from its team config: {x["agent_id"]}: '
+                         f'writing its entry failed, {x["config"]}; its lead\'s messages do not reach it.')
     lines += [f'Swarm {old} now runs on {new}: tmux -L {new} attach' for old, new in sorted(result.get('swarms_now', {}).items())]
     if result['leads_needing_spawn']:
         lines.append("These leads read their team's mail only after they spawn a teammate themselves, "
