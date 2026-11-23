@@ -50,11 +50,13 @@ A scan that finds tabs or sessions gone is written only when the next scan, thre
 later, still finds the same server, so a crash in progress does not replace the receipt
 from before it. The top-bar icon's menu shows when the current receipt was taken and offers
 an archived receipt to resume: everything, one window, or one session. It offers the newest
-one that holds something not running now, meaning a teammate that the current receipt does
-not list as running, or a Claude Code session that it does not list and that has a message
-from the user in its transcript. The receipts written after a crash hold only what was opened
-since, such as a session started and quit before its first message, so they do not push the
-receipt from before the crash down the list. Without such a receipt it offers the newest.
+one that holds something not running now: a teammate, or a Claude Code session with a reply
+from a model in its transcript. Running means a live Claude Code process with that session id
+or agent id, as `crash-inventory.py` finds it and `restore-receipt.py` skips it, wherever it
+runs: a terminal tab, a tmux pane, an IDE or the background. The receipts written after a
+crash hold only what was opened since, such as a session started and quit before the model
+replied, so they do not push the receipt from before the crash down the list. Without such a
+receipt it offers the newest.
 Each entry says how many of its sessions and teammates do not run, and the other receipts
 are in a submenu.
 

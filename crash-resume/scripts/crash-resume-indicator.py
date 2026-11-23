@@ -16,7 +16,7 @@ reboot, a logout and new login, or a GNOME Shell crash), the receipt moves to
 receipts/archive/ before anything is written over it, and the indicator's menu offers to
 resume it: everything, a window, or one Claude Code session. restore-receipt.py does the restore.
 The menu offers the newest archived receipt that holds something not running now: a teammate,
-or a Claude Code session with a message from the user in its transcript. The others are in a
+or a Claude Code session with a reply from a model in its transcript. The others are in a
 submenu, each with how many of its sessions and teammates do not run.
 
 "Save a snapshot now" in the menu scans the terminals and keeps the result in
@@ -188,14 +188,16 @@ class Indicator:
         """The archived receipts with what of each does not run now, and the save slots. The
         menu is built again when this changes, as when a restored session starts."""
         store = self.recorder.store
-        archives = [(path, receipt, tr.not_running(receipt, self.recorder.last)) for path, receipt in store.archives()]
+        running = tr.inventory.running_sessions()
+        archives = [(path, receipt, tr.not_running(receipt, running)) for path, receipt in store.archives()]
         saves = store.saves()
         key = (tuple((str(path), tuple(sorted(m.items()))) for path, _, m in archives), tuple(str(p) for p, _ in saves))
         return archives, saves, key
 
     def refresh(self):
-        if self.menu_state()[2] != self.state:
-            self.build()
+        state = self.menu_state()
+        if state[2] != self.state:
+            self.build(state)
         elif self.header is not None:
             self.header.set_label(self.header_text())
 
@@ -273,13 +275,13 @@ class Indicator:
             entry.set_submenu(sub)
             menu.append(entry)
 
-    def build(self):
+    def build(self, state=None):
         Gtk = self.Gtk
         menu = Gtk.Menu()
         self.header = self.item(menu, self.header_text(), sensitive=False)
         self.item(menu, 'Save a snapshot now', self.save_snapshot)
         menu.append(Gtk.SeparatorMenuItem())
-        archives, saves, self.state = self.menu_state()
+        archives, saves, self.state = state or self.menu_state()
         # The newest kept receipt with a Claude session or a teammate that does not run now
         # comes first, so the receipts written after a crash, which hold only what was opened
         # since, do not push it into the older list; without one, the newest.

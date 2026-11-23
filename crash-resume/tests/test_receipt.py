@@ -453,11 +453,11 @@ class NotRunning(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.saved = tr.inventory.PROJECTS
         tr.inventory.PROJECTS = self.dir.name
-        tr.inventory.user_message_seen.clear()
+        tr.inventory.model_reply_seen.clear()
 
     def tearDown(self):
         tr.inventory.PROJECTS = self.saved
-        tr.inventory.user_message_seen.clear()
+        tr.inventory.model_reply_seen.clear()
         self.dir.cleanup()
 
     def transcript(self, session, *records):
@@ -469,48 +469,45 @@ class NotRunning(unittest.TestCase):
     def user(content, **extra):
         return {'type': 'user', 'message': {'role': 'user', 'content': content}, **extra}
 
-    def test_what_counts_as_a_message_from_the_user(self):
-        counts = {
-            'typed text': self.user('carry on'),
-            'text block': self.user([{'type': 'text', 'text': 'look at this'}]),
-            'image': self.user([{'type': 'image', 'source': {}}]),
-        }
+    @staticmethod
+    def assistant(model, text='hello'):
+        return {'type': 'assistant', 'message': {'role': 'assistant', 'model': model,
+                                                 'content': [{'type': 'text', 'text': text}]}}
+
+    def test_what_counts_as_a_model_reply(self):
+        counts = {'Claude': self.assistant('claude-opus-5-5'), 'through the proxy': self.assistant('gpt-6-astra')}
         ignored = {
-            'meta record': self.user('Caveat', isMeta=True),
-            'compaction summary': self.user('This session is being continued', isCompactSummary=True),
-            'local command': self.user('<command-name>/model</command-name>\n<command-args>opus</command-args>'),
-            'command output': self.user('<local-command-stdout>Set model to opus</local-command-stdout>'),
-            'tool result': self.user([{'type': 'tool_result', 'tool_use_id': 't', 'content': 'ok'}]),
-            'empty': self.user('  '),
-            'assistant': {'type': 'assistant', 'message': {'content': 'hello'}},
+            "Claude Code's own notice": self.assistant('<synthetic>', 'No response requested.'),
+            'without a model': {'type': 'assistant', 'message': {'content': 'hello'}},
+            'typed text': self.user('carry on'),
+            'skill command': self.user('<command-name>/loop</command-name>\n<command-args>5m</command-args>'),
         }
         for name, record in counts.items():
-            self.assertTrue(tr.inventory.is_user_message(record), name)
+            self.assertTrue(tr.inventory.is_model_reply(record), name)
         for name, record in ignored.items():
-            self.assertFalse(tr.inventory.is_user_message(record), name)
+            self.assertFalse(tr.inventory.is_model_reply(record), name)
 
     def test_transcripts(self):
-        self.transcript(self.U1, {'type': 'mode'}, {'type': 'cost-state'})
-        self.transcript(self.U2, {'type': 'system'}, self.user('carry on'))
-        self.assertFalse(tr.inventory.has_user_message(self.U1))
-        self.assertTrue(tr.inventory.has_user_message(self.U2))
-        self.assertFalse(tr.inventory.has_user_message(self.U3))  # no transcript
-        self.assertFalse(tr.inventory.has_user_message('../../etc/passwd'))
+        self.transcript(self.U1, {'type': 'mode'}, self.user('<command-name>/model</command-name>'),
+                        self.assistant('<synthetic>', 'No response requested.'))
+        self.transcript(self.U2, {'type': 'system'}, self.user('<command-name>/code-review</command-name>'),
+                        self.assistant('claude-opus-5-5'))
+        self.assertFalse(tr.inventory.has_model_reply(self.U1))
+        self.assertTrue(tr.inventory.has_model_reply(self.U2))
+        self.assertFalse(tr.inventory.has_model_reply(self.U3))  # no transcript
+        self.assertFalse(tr.inventory.has_model_reply('../../etc/passwd'))
 
-    def test_not_running_counts_sessions_with_a_message_and_teammates_outside_live_swarms(self):
+    def test_not_running_counts_sessions_with_a_reply_and_teammates_that_do_not_run(self):
         for u in (self.U1, self.U2):
-            self.transcript(u, self.user('carry on'))
+            self.transcript(u, self.user('carry on'), self.assistant('claude-opus-5-5'))
         kept = receipt(1, ['a', 'b', 'c'], [self.U1, self.U2, self.U3])
         kept['swarms'] = [{'socket': 'claude-swarm-1', 'server_pid': 7, 'layouts': [], 'panes': [
             {'pane': '%0', 'pid': 8, 'agent_id': 'x@session-1'}, {'pane': '%1', 'pid': 9, 'agent_id': 'y@session-1'}]}]
-        current = receipt(1, ['d'], [self.U2])
-        current['swarms'] = [
-            {'socket': 'claude-swarm-2', 'server_pid': 5, 'layouts': [], 'panes': [{'pane': '%0', 'pid': 6, 'agent_id': 'x@session-1'}]},
-            {'socket': 'claude-swarm-1', 'server_pid': None, 'pending_from': '/r.json', 'layouts': [],
-             'panes': [{'pane': '%1', 'pid': 9, 'agent_id': 'y@session-1'}]}]
-        self.assertEqual(tr.not_running(kept, current),
+        # U2 runs, in a tab or anywhere else; x runs; y does not.
+        running = {self.U2: 41, 'x@session-1': 42}
+        self.assertEqual(tr.not_running(kept, running),
                          {'sessions': 1, 'sessions_total': 3, 'teammates': 1, 'teammates_total': 2})
-        self.assertEqual(tr.not_running(kept, None),
+        self.assertEqual(tr.not_running(kept, {}),
                          {'sessions': 2, 'sessions_total': 3, 'teammates': 2, 'teammates_total': 2})
 
 
@@ -527,18 +524,17 @@ class Pending(unittest.TestCase):
 
     def test_pending_teammates_stay_in_receipts_until_they_run(self):
         self.pending.add(self.source, ['m1@t', 'm2@t'])
-        [swarm] = self.pending.swarms([])
+        [swarm] = self.pending.swarms({})
         self.assertEqual((swarm['socket'], swarm['pending_from'], [p['agent_id'] for p in swarm['panes']]),
                          ('claude-swarm-9', str(self.source), ['m1@t', 'm2@t']))
-        live = [{'socket': 'claude-swarm-77', 'panes': [{'pane': '%0', 'pid': 5, 'agent_id': 'm1@t'}]}]
-        [swarm] = self.pending.swarms(live)
+        [swarm] = self.pending.swarms({'m1@t': 5})  # m1 runs again, in a swarm or anywhere else
         self.assertEqual([p['agent_id'] for p in swarm['panes']], ['m2@t'])
         self.assertEqual(list(self.pending.read()), ['m2@t'])
 
     def test_an_entry_ends_with_its_receipt(self):
         self.pending.add(self.source, ['m1@t'])
         self.source.unlink()
-        self.assertEqual(self.pending.swarms([]), [])
+        self.assertEqual(self.pending.swarms({}), [])
         self.assertFalse(self.pending.path.exists())
 
     def test_the_receipt_keeps_pending_teammates(self):

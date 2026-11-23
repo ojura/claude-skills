@@ -35,7 +35,8 @@ def receipt(taken, sessions):
             'windows': [{'frame': 'F', 'selected': 0, 'tabs': tabs}], 'swarms': []}
 
 
-USER_LINE = json.dumps({'type': 'user', 'message': {'role': 'user', 'content': 'carry on'}})
+REPLY_LINE = json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'model': 'claude-opus-5-5',
+                                                           'content': [{'type': 'text', 'text': 'done'}]}})
 COMMAND_LINE = json.dumps({'type': 'user', 'message': {'role': 'user', 'content':
                            '<command-name>/model</command-name>\n<command-args>opus</command-args>'}})
 
@@ -66,10 +67,14 @@ class Menu(unittest.TestCase):
         self.projects = Path(self.dir.name) / 'projects'
         self.saved_projects = tr.inventory.PROJECTS
         tr.inventory.PROJECTS = str(self.projects)
-        tr.inventory.user_message_seen.clear()
+        tr.inventory.model_reply_seen.clear()
+        # What runs now, as crash-inventory.running_sessions() finds it: session and agent ids.
+        self.running = {'44444444-4444-4444-8444-444444444444': 1}
+        self.saved_running = tr.inventory.running_sessions
+        tr.inventory.running_sessions = lambda procs=None, registry=None: self.running
         for session in ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222',
                         '33333333-3333-4333-8333-333333333333'):
-            transcript(self.projects, session, USER_LINE)
+            transcript(self.projects, session, REPLY_LINE)
         store = tr.ReceiptStore(Path(self.dir.name) / 'receipts')
         self.old = store.archive(receipt(100, ['11111111-1111-4111-8111-111111111111']), 'the terminal server ended')
         self.new = store.archive(receipt(200, ['22222222-2222-4222-8222-222222222222',
@@ -89,7 +94,8 @@ class Menu(unittest.TestCase):
     def tearDown(self):
         tr.snapshot = self.saved_snapshot
         tr.inventory.PROJECTS = self.saved_projects
-        tr.inventory.user_message_seen.clear()
+        tr.inventory.running_sessions = self.saved_running
+        tr.inventory.model_reply_seen.clear()
         self.dir.cleanup()
 
     def labels(self, menu):
@@ -219,19 +225,17 @@ class Menu(unittest.TestCase):
         self.assertEqual(FakePopen.started[-1][4], str(self.new))
 
     def test_sessions_that_run_again_move_the_offer_to_an_older_receipt(self):
-        self.indicator.recorder.last = receipt(300, ['22222222-2222-4222-8222-222222222222',
-                                                     '33333333-3333-4333-8333-333333333333'])
+        # Sessions run again wherever they run: the menu counts processes, not the current receipt.
+        self.running = {'22222222-2222-4222-8222-222222222222': 2, '33333333-3333-4333-8333-333333333333': 3}
         self.indicator.refresh()
         self.assertEqual(self.first_kept()[0], f'From {tr.local_time(100)}, kept when the terminal server ended: '
                                                '1 of 1 Claude sessions and 0 of 0 teammates not running')
-        self.indicator.recorder.last = receipt(300, ['11111111-1111-4111-8111-111111111111',
-                                                     '22222222-2222-4222-8222-222222222222',
-                                                     '33333333-3333-4333-8333-333333333333'])
+        self.running['11111111-1111-4111-8111-111111111111'] = 4
         self.indicator.refresh()
         self.assertEqual(self.first_kept()[0], f'From {tr.local_time(200)}, kept when the terminal server ended: '
                                                'nothing in it needs resuming now')
 
-    def test_a_teammate_counts_until_it_runs_in_a_live_swarm(self):
+    def test_a_teammate_counts_until_it_runs(self):
         kept = receipt(280, [])
         kept['swarms'] = [swarm('claude-swarm-1', 'mate@session-aaaaaaaa')]
         path = self.store.archive(kept, 'the terminal server ended')
@@ -239,13 +243,14 @@ class Menu(unittest.TestCase):
                  '0 of 0 Claude sessions and 1 of 1 teammates not running')
         self.indicator.refresh()
         self.assertEqual(self.first_kept()[0], label)
-        # A swarm entry that a restore keeps in the receipt while it brings the teammate back
-        # does not run.
+        # A swarm entry that a restore keeps in the current receipt while it brings the teammate
+        # back is not a process, so the teammate still does not run.
         self.indicator.recorder.last['swarms'] = [swarm('claude-swarm-1', 'mate@session-aaaaaaaa', server_pid=None,
                                                         pending_from=str(path))]
         self.indicator.refresh()
         self.assertEqual(self.first_kept()[0], label)
-        self.indicator.recorder.last['swarms'] = [swarm('claude-swarm-2', 'mate@session-aaaaaaaa')]
+        # A teammate runs again when its process does, in a swarm or in the background.
+        self.running['mate@session-aaaaaaaa'] = 9
         self.indicator.refresh()
         self.assertTrue(self.first_kept()[0].startswith(f'From {tr.local_time(200)}, '))
 

@@ -74,6 +74,7 @@ def load_script(path):
 
 
 inventory = load_script('crash-inventory.py')
+flag_value = inventory.flag_value
 
 
 def state_dir():
@@ -154,16 +155,6 @@ def tty_name(tty_nr):
     if 136 <= major <= 143:
         return f'/dev/pts/{(major - 136) * 256 + minor}'
     return f'{major}:{minor}' if tty_nr else None
-
-
-def flag_value(argv, *names):
-    for i, arg in enumerate(argv):
-        for name in names:
-            if arg == name and i + 1 < len(argv):
-                return argv[i + 1]
-            if arg.startswith(name + '='):
-                return arg.split('=', 1)[1]
-    return None
 
 
 def is_shell(argv):
@@ -618,10 +609,13 @@ def snapshot(watch, swarms):
     if identity != watch.server:
         watch.set_server(identity)
     procs = read_procs()
+    registry = inventory.live_registry()
     receipt = {'format': FORMAT, 'taken_epoch': now, 'taken_at': local_time(now), 'host': socket.gethostname(),
                'boot_id': boot_id(), 'terminal': {'bus_name': watch.bus_name, 'running': identity is not None},
                'windows': [], 'swarms': swarms.swarms(procs)}
-    receipt['swarms'] += PendingTeammates().swarms(receipt['swarms'])
+    pending = PendingTeammates()
+    if pending.path.exists():
+        receipt['swarms'] += pending.swarms(inventory.running_sessions(procs, registry))
     if identity is None:
         return receipt
     try:
@@ -632,7 +626,6 @@ def snapshot(watch, swarms):
         return None
     windows, how, titles = read
     receipt['terminal'].update(pid=identity[0], start=identity[1], grouping=how)
-    registry = inventory.live_registry()
     leaders = tab_leaders(identity[0], procs, watch.leaders)
     by_session = {}
     for p in procs.values():
@@ -717,28 +710,17 @@ def has_work(receipt):
     return bool(s['tabs'] or s['teammates'])
 
 
-def running_now(current):
-    """The Claude Code sessions and teammates that run now, from the daemon's current receipt.
-    Its swarm entries for teammates a restore is still bringing back do not run."""
-    current = current or {}
-    sessions = {t['claude']['session'] for w in current.get('windows', ()) for t in w['tabs']
-                if t['kind'] == 'claude' and (t.get('claude') or {}).get('session')}
-    teammates = {p['agent_id'] for s in current.get('swarms', ()) if not s.get('pending_from')
-                 for p in s['panes'] if p.get('agent_id')}
-    return sessions, teammates
-
-
-def not_running(receipt, current):
-    """What of receipt does not run now: its Claude Code sessions that have a message from the
-    user in their transcript and that the current receipt does not list, and its teammates
-    that the current receipt does not list as running, with the totals of both."""
-    sessions, teammates = running_now(current)
+def not_running(receipt, running):
+    """What of receipt does not run now, with running from inventory.running_sessions(): its
+    Claude Code sessions that do not run and have a reply from a model in their transcript, and
+    its teammates that do not run, with the totals of both."""
     receipt_sessions = [t['claude']['session'] for w in receipt.get('windows', ()) for t in w['tabs']
                         if t['kind'] == 'claude' and (t.get('claude') or {}).get('session')]
     receipt_teammates = {p['agent_id'] for s in receipt.get('swarms', ()) for p in s['panes'] if p.get('agent_id')}
-    return {'sessions': sum(1 for u in receipt_sessions if u not in sessions and inventory.has_user_message(u)),
+    return {'sessions': sum(1 for u in receipt_sessions if u not in running and inventory.has_model_reply(u)),
             'sessions_total': len(receipt_sessions),
-            'teammates': len(receipt_teammates - teammates), 'teammates_total': len(receipt_teammates)}
+            'teammates': sum(1 for a in receipt_teammates if a not in running),
+            'teammates_total': len(receipt_teammates)}
 
 
 # ---------------------------------------------------------------------------------------
@@ -804,17 +786,16 @@ class PendingTeammates:
         drop = set(agent_ids)
         return self.edit(lambda entries: {a: p for a, p in entries.items() if a not in drop})
 
-    def swarms(self, live_swarms):
+    def swarms(self, running):
         """Swarm entries, as their receipts record them, for the pending teammates that do
-        not run in live_swarms. Entries of teammates that run, or that their receipt does not
-        list, end here."""
+        not run, with running from inventory.running_sessions(). Entries of teammates that run,
+        wherever they run, or that their receipt does not list, end here."""
         entries = self.read()
         if not entries:
             return []
-        live = {p.get('agent_id') for s in live_swarms for p in s['panes'] if p.get('agent_id')}
         receipts, found, done = {}, {}, set()
         for agent_id, source in entries.items():
-            if agent_id in live:
+            if agent_id in running:
                 done.add(agent_id)
                 continue
             if source not in receipts:

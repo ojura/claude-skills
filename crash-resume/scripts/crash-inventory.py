@@ -97,41 +97,38 @@ def transcript_path(session):
     return found[0] if found else None
 
 
-# Local commands such as /model and /exit come as user records with this markup.
-COMMAND_MARKUP = ('<command-name>', '<command-message>', '<local-command-')
-user_message_seen = set()  # sessions found to have one; a transcript keeps its messages
+model_reply_seen = set()  # sessions found to have one; a transcript keeps its records
 
 
-def is_user_message(d):
-    """Whether a transcript record is a message the user sent: text or an image, not a meta
-    record, a compaction summary, tool results or a local command."""
-    if d.get('type') != 'user' or d.get('isMeta') or d.get('isCompactSummary'):
+def is_model_reply(d):
+    """Whether a transcript record is a reply from a model. Claude Code writes its own notices,
+    such as an API error or "No response requested.", as assistant records with the model
+    "<synthetic>"."""
+    if d.get('type') != 'assistant':
         return False
-    content = (d.get('message') if isinstance(d.get('message'), dict) else {}).get('content')
-    if isinstance(content, str):
-        return bool(content.strip()) and not content.lstrip().startswith(COMMAND_MARKUP)
-    items = content if isinstance(content, list) else []
-    return any(isinstance(item, dict) and (item.get('type') == 'image' or (
-        item.get('type') == 'text' and not item.get('text', '').lstrip().startswith(COMMAND_MARKUP)))
-        for item in items)
+    model = (d.get('message') if isinstance(d.get('message'), dict) else {}).get('model')
+    return bool(model) and model != '<synthetic>'
 
 
-def has_user_message(session):
-    """Whether the session's transcript has a message the user sent. A session started and
-    quit before the first message has none, and resuming it brings back an empty session."""
-    if session in user_message_seen:
+def has_model_reply(session):
+    """Whether the session's transcript has a reply from a model, which shows that the session
+    did work. A session started and quit before its first message, or one where only local
+    commands such as /model ran, has none, and resuming it brings back an empty session."""
+    if session in model_reply_seen:
         return True
     path = transcript_path(session)
     if not path:
         return False
     with open(path, 'rb') as fh:
         for raw in fh:
+            if b'"assistant"' not in raw:
+                continue
             try:
                 d = json.loads(raw.strip(b'\0'))
             except ValueError:
                 continue
-            if isinstance(d, dict) and is_user_message(d):
-                user_message_seen.add(session)
+            if isinstance(d, dict) and is_model_reply(d):
+                model_reply_seen.add(session)
                 return True
     return False
 
@@ -357,21 +354,42 @@ def live_registry():
     return live
 
 
-def running_sessions():
-    """Live processes by session id (from the registry and --resume in a command line) and by
-    agent id (from --agent-id, which a teammate that Claude Code spawned has without --resume)."""
-    running = {d['sessionId']: pid for pid, d in live_registry().items()}
+def flag_value(argv, *names):
+    """The value of the first of names in argv, given as a separate argument or after '='."""
+    for i, arg in enumerate(argv):
+        for name in names:
+            if arg == name and i + 1 < len(argv):
+                return argv[i + 1]
+            if arg.startswith(name + '='):
+                return arg.split('=', 1)[1]
+    return None
+
+
+def command_lines():
     for cmdline in glob.glob('/proc/[0-9]*/cmdline'):
-        pid = int(cmdline.split('/')[2])
         try:
             args = [a.decode('utf-8', 'replace') for a in open(cmdline, 'rb').read().split(b'\0')]
         except OSError:
             continue
-        if not is_claude(pid, args):
+        yield int(cmdline.split('/')[2]), args
+
+
+def running_sessions(procs=None, registry=None):
+    """Live Claude Code processes by session id (from the registry and --resume in a command
+    line) and by agent id (from --agent-id, which a teammate that Claude Code spawned has
+    without --resume). This is what crash-resume counts as running, wherever the process runs:
+    a terminal tab, a tmux pane, an IDE or the background. procs, a mapping of pid to an object
+    with argv as terminal_receipt.read_procs() returns, and registry, live_registry()'s result,
+    save reading them again."""
+    running = {d['sessionId']: pid for pid, d in (live_registry() if registry is None else registry).items()}
+    lines = command_lines() if procs is None else ((pid, p.argv) for pid, p in procs.items())
+    for pid, args in lines:
+        resume, agent_id = flag_value(args, '--resume', '-r'), flag_value(args, '--agent-id')
+        if not (resume and UUID.fullmatch(resume) or agent_id) or not is_claude(pid, args):
             continue
-        for i, arg in enumerate(args[:-1]):
-            if arg == '--resume' and UUID.fullmatch(args[i + 1]) or arg == '--agent-id':
-                running.setdefault(args[i + 1], pid)
+        for key in (resume if resume and UUID.fullmatch(resume) else None, agent_id):
+            if key:
+                running.setdefault(key, pid)
     return running
 
 
