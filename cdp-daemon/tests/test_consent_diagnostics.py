@@ -59,14 +59,15 @@ def load_modals():
     gi = types.ModuleType('gi')
     gi.require_version = mock.Mock()
     repository = types.ModuleType('gi.repository')
-    repository.Atspi = mock.Mock()
+    repository.Gio = mock.Mock()
     repository.GLib = mock.Mock()
-    repository.GLib.MainContext.default.return_value.pending.return_value = False
     filename = Path(__file__).resolve().parents[1] / 'clear_modals.py'
     spec = importlib.util.spec_from_file_location('owned_test_clear_modals', filename)
     module = importlib.util.module_from_spec(spec)
     with mock.patch.dict(sys.modules, {'gi': gi, 'gi.repository': repository}):
         spec.loader.exec_module(module)
+    # The tests give the scan an owned tree in place of the accessibility bus.
+    module.desktop = mock.Mock()
     return module
 
 
@@ -83,7 +84,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
         prompts = [Node('Restore pages?' if node.name == 'Restore' else 'Allow remote debugging?',
                         'alert' if node.name == 'Restore' else 'dialog', children=[node])
                    for node in nodes]
-        self.modals.Atspi.get_desktop.return_value = Node(children=[Node('Google Chrome', children=prompts)])
+        self.modals.desktop.return_value = Node(children=[Node('Google Chrome', children=prompts)])
         self.daemon.begin_consent_attempt(150)
         return self.modals.scan_and_press(self.daemon.begin_consent_scan())
 
@@ -245,7 +246,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
         self.daemon.press_wanted.set()
         fake = types.SimpleNamespace(scan_and_press=mock.Mock(return_value=1),
                                      chrome_accessibility_health=mock.Mock())
-        fake.GLib, fake.Atspi = self.modals.GLib, self.modals.Atspi
+        fake.GLib, fake.close = self.modals.GLib, mock.Mock()
         with mock.patch.dict(sys.modules, {'clear_modals': fake}):
             with mock.patch.object(self.daemon, 'presser_wait', side_effect=StopPresser) as sleep:
                 with self.assertRaises(StopPresser):
@@ -289,7 +290,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
                 if operation == 'get_child_count':
                     owner = application
                 setattr(owner, operation, mock.Mock(side_effect=RuntimeError('private query text')))
-                self.modals.Atspi.get_desktop.return_value = desktop
+                self.modals.desktop.return_value = desktop
                 self.modals.scan_and_press(self.daemon.begin_consent_scan())
                 self.assertEqual(self.events('scan_finished')[-1]['query_errors'], 1)
         self.assertNotIn('private query text', json.dumps(self.events()))
@@ -341,7 +342,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
                 failures.append(error)
 
         fake = types.SimpleNamespace(scan_and_press=scan, chrome_accessibility_health=health)
-        fake.GLib, fake.Atspi = self.modals.GLib, self.modals.Atspi
+        fake.GLib, fake.close = self.modals.GLib, mock.Mock()
         with mock.patch.dict(sys.modules, {'clear_modals': fake}):
             with mock.patch.object(self.daemon, 'presser_wait', side_effect=StopPresser):
                 with mock.patch.object(self.daemon.time, 'monotonic_ns', side_effect=lambda: clock[0]):
@@ -382,7 +383,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
 
         health = mock.Mock(return_value=(True, False))
         fake = types.SimpleNamespace(scan_and_press=scan, chrome_accessibility_health=health)
-        fake.GLib, fake.Atspi = self.modals.GLib, self.modals.Atspi
+        fake.GLib, fake.close = self.modals.GLib, mock.Mock()
         with mock.patch.dict(sys.modules, {'clear_modals': fake}):
             with mock.patch.object(self.daemon, 'presser_wait', side_effect=sleep):
                 with self.assertRaises(StopPresser):
@@ -403,7 +404,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
 
         fake = types.SimpleNamespace(scan_and_press=scan,
             chrome_accessibility_health=mock.Mock(side_effect=RuntimeError('private health failure')))
-        fake.GLib, fake.Atspi = self.modals.GLib, self.modals.Atspi
+        fake.GLib, fake.close = self.modals.GLib, mock.Mock()
         with mock.patch.dict(sys.modules, {'clear_modals': fake}):
             with mock.patch.object(self.daemon, 'presser_wait', side_effect=StopPresser) as sleep:
                 with self.assertRaises(StopPresser):
@@ -416,7 +417,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
         self.assertNotIn('private health failure', json.dumps(self.events()))
 
     def scan_native_tree(self, *children):
-        self.modals.Atspi.get_desktop.return_value = Node(children=[Node('Google Chrome', children=children)])
+        self.modals.desktop.return_value = Node(children=[Node('Google Chrome', children=children)])
         self.daemon.begin_consent_attempt(150)
         return self.modals.scan_and_press(self.daemon.begin_consent_scan())
 
@@ -429,7 +430,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
             return []
 
         chrome.get_relation_set = mock.Mock(side_effect=expose_controls)
-        self.modals.Atspi.get_desktop.return_value = Node(children=[chrome])
+        self.modals.desktop.return_value = Node(children=[chrome])
         self.assertEqual(self.modals.scan_and_press(self.daemon.begin_consent_scan()), 1)
         chrome.get_relation_set.assert_called_once_with()
         self.assertEqual(button.calls, 1)
@@ -445,7 +446,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
         other = Node('Another application', 'application')
         for node in (chrome, document, other, native_button, page_button):
             node.get_relation_set = mock.Mock(return_value=[])
-        self.modals.Atspi.get_desktop.return_value = Node(children=[other, chrome])
+        self.modals.desktop.return_value = Node(children=[other, chrome])
 
         self.assertEqual(self.modals.scan_and_press(self.daemon.begin_consent_scan()), 1)
         chrome.get_relation_set.assert_called_once_with()
@@ -458,7 +459,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
         chrome = Node('Google Chrome', 'application', children=[
             Node('Allow remote debugging?', 'dialog', children=[button])])
         chrome.get_relation_set = mock.Mock(side_effect=RuntimeError('private relation details'))
-        self.modals.Atspi.get_desktop.return_value = Node(children=[chrome])
+        self.modals.desktop.return_value = Node(children=[chrome])
 
         self.assertEqual(self.modals.scan_and_press(self.daemon.begin_consent_scan()), 1)
         chrome.get_relation_set.assert_called_once_with()
@@ -470,7 +471,7 @@ class ConsentDiagnosticsTests(unittest.TestCase):
     def test_health_observation_does_not_activate_chrome(self):
         chrome = Node('Google Chrome', 'application')
         chrome.get_relation_set = mock.Mock(return_value=[])
-        self.modals.Atspi.get_desktop.return_value = Node(children=[chrome])
+        self.modals.desktop.return_value = Node(children=[chrome])
 
         self.assertEqual(self.modals.chrome_accessibility_health(), (True, False))
         chrome.get_relation_set.assert_not_called()

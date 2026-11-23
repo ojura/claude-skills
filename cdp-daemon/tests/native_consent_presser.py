@@ -14,6 +14,19 @@ ROOT = Path(os.environ["CDP_NATIVE_FIXTURE_ROOT"]).resolve()
 assert ROOT.parent == Path("/tmp") and ROOT.name.startswith("cdp-native-prompts.")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import clear_modals as modals
+import gi
+gi.require_version("Atspi", "2.0")
+# The inspection reads states with libatspi. That is safe here because the
+# private accessibility bus holds only the owned Chrome; clear_modals itself
+# does not use libatspi.
+from gi.repository import Atspi, GLib
+
+
+def pump(seconds=0.2):
+    """Let libatspi process the registry's application signals."""
+    context, end = GLib.MainContext.default(), time.monotonic() + seconds
+    while time.monotonic() < end and context.pending():
+        context.iteration(False)
 
 pid = int(sys.argv[1])
 profile = Path(sys.argv[2]).resolve()
@@ -35,8 +48,8 @@ assert (Path("/proc") / str(pid) / "exe").resolve().name == "chrome"
 registration_started = time.monotonic()
 deadline = registration_started + 10
 while True:
-    modals._pump_glib()
-    desktop = modals.Atspi.get_desktop(0)
+    pump()
+    desktop = Atspi.get_desktop(0)
     applications = []
     for index in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(index)
@@ -98,14 +111,14 @@ def inspect():
                     "prompt_kinds": [item[1] for item in ancestors
                                      if item[1] in ("consent", "crash_recovery")],
                     "under_document": any(item[1] == "document" for item in ancestors),
-                    "showing": states.contains(modals.Atspi.StateType.SHOWING),
+                    "showing": states.contains(Atspi.StateType.SHOWING),
                     "press_action": any(actions.get_action_name(index) == "press"
                                         for index in range(actions.get_n_actions())),
                 })
             if role == "page tab":
                 states = node.get_state_set()
                 tabs.append({
-                    "selected": states.contains(modals.Atspi.StateType.SELECTED),
+                    "selected": states.contains(Atspi.StateType.SELECTED),
                     "owned_control": name.startswith("Owned") if isinstance(name, str) else False,
                     "object_path": getattr(node, "path", None),
                 })

@@ -25,9 +25,9 @@ class PresserDispatchTests(unittest.TestCase):
         self.threads = []
         self.sources = []
         self.fake = types.SimpleNamespace(
-            GLib=GLib, Atspi=types.SimpleNamespace(exit=self.exited),
+            GLib=GLib, close=self.closed,
             scan_and_press=self.scan, chrome_accessibility_health=self.health)
-        self.exit_threads = []
+        self.close_threads = []
         self.scan_threads = []
         self.health_threads = []
         self.raise_scan = False
@@ -49,8 +49,8 @@ class PresserDispatchTests(unittest.TestCase):
         self.health_threads.append(threading.get_ident())
         return True, False
 
-    def exited(self):
-        self.exit_threads.append(threading.get_ident())
+    def closed(self):
+        self.close_threads.append(threading.get_ident())
 
     def start(self):
         thread = threading.Thread(target=self.daemon.presser_main)
@@ -88,8 +88,8 @@ class PresserDispatchTests(unittest.TestCase):
         self.daemon.press_wanted.clear()
         self.daemon.press_wanted.stop()
         thread.join(3)
-        self.assertEqual(set(self.scan_threads + self.health_threads + self.exit_threads), {thread.ident})
-        self.assertEqual(self.exit_threads, [thread.ident])
+        self.assertEqual(set(self.scan_threads + self.health_threads + self.close_threads), {thread.ident})
+        self.assertEqual(self.close_threads, [thread.ident])
         self.assertIsNone(self.daemon.press_wanted.context)
 
     def test_request_before_context_binding_is_not_lost(self):
@@ -101,7 +101,7 @@ class PresserDispatchTests(unittest.TestCase):
         self.daemon.press_wanted.stop()
         self.daemon.presser_main()
         self.assertEqual(self.scan_threads, [])
-        self.assertEqual(self.exit_threads, [threading.get_ident()])
+        self.assertEqual(self.close_threads, [threading.get_ident()])
         self.assertTrue(GLib.MainContext.default().acquire())
         GLib.MainContext.default().release()
 
@@ -111,7 +111,7 @@ class PresserDispatchTests(unittest.TestCase):
         thread.join(3)
         self.assertFalse(thread.is_alive())
         self.assertEqual(self.scan_threads, [])
-        self.assertEqual(self.exit_threads, [thread.ident])
+        self.assertEqual(self.close_threads, [thread.ident])
 
     def test_disarm_cancels_scan_timer_and_rearm_scans_immediately(self):
         self.start()
@@ -195,23 +195,23 @@ class PresserDispatchTests(unittest.TestCase):
             self.threads[0].join(3)
             self.assertTrue(all(source.is_destroyed() for source in timers))
 
-    def test_context_owned_by_another_thread_prevents_atspi_calls(self):
+    def test_context_owned_by_another_thread_prevents_accessibility_calls(self):
         fake_context = mock.Mock()
         fake_context.acquire.return_value = False
         self.fake.GLib = types.SimpleNamespace(MainContext=types.SimpleNamespace(default=lambda: fake_context))
         self.daemon.presser_main()
         self.assertEqual(self.scan_threads, [])
-        self.assertEqual(self.exit_threads, [])
+        self.assertEqual(self.close_threads, [])
         self.assertEqual(self.daemon.consent_snapshot()['events'][-1]['event'], 'presser_dispatch_failed')
         fake_context.release.assert_not_called()
 
-    def test_dispatch_error_releases_atspi_and_context(self):
+    def test_dispatch_error_closes_the_accessibility_bus_and_releases_context(self):
         self.daemon.press_wanted.dispatch = mock.Mock(side_effect=RuntimeError('private dispatch error'))
         self.daemon.presser_main()
         events = self.daemon.consent_snapshot()['events']
         self.assertEqual(events[-1]['event'], 'presser_dispatch_failed')
         self.assertEqual(events[-1]['error_type'], 'RuntimeError')
-        self.assertEqual(self.exit_threads, [threading.get_ident()])
+        self.assertEqual(self.close_threads, [threading.get_ident()])
         self.assertIsNone(self.daemon.press_wanted.context)
 
 

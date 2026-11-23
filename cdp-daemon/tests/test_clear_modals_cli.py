@@ -32,7 +32,7 @@ class ClearModalsCliTests(unittest.TestCase):
         self.renderer_visible = False
         self.prompt_at = None
         self.button = Node('Allow', 'push button')
-        self.modals.Atspi.get_desktop.side_effect = self.desktop
+        self.modals.desktop.side_effect = self.desktop
         self.health_results = []
         original_health = self.modals.chrome_accessibility_health
 
@@ -48,8 +48,7 @@ class ClearModalsCliTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def desktop(self, index):
-        self.assertEqual(index, 0)
+    def desktop(self):
         prompt_available = self.prompt_at is not None and self.clock.now >= self.prompt_at
         if not self.chrome_initially_visible and not prompt_available:
             return Node()

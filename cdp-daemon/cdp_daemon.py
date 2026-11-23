@@ -31,12 +31,14 @@ Test:   curl 127.0.0.1:7799/status | jq
 
 The HTTP server starts before connection acquisition so /status can report
 acquisition progress and failure. The Allow press runs in-process: one dedicated
-thread (all AT-SPI stays on it)
+thread (all accessibility calls stay on it)
 imports clear_modals as a library and keeps scanning/pressing for the whole
 connect attempt, streaming its findings into this log. Accessibility health is
 a live diagnostic recorded on each scheduled check; a failed health observation
-does not stop later scans because AT-SPI visibility can change. The same thread
-dispatches GLib between scans and while idle to drain AT-SPI cache signals.
+does not stop later scans because Chrome's accessibility tree can change. The
+same thread waits in GLib's poll between scans, so state changes wake it.
+clear_modals contacts only Chrome on the accessibility bus; see its docstring
+for why it does not use libatspi.
 Each attempt holds exactly ONE WebSocket upgrade open for the
 acquisition budget. One pending upgrade presents at most one Allow dialog.
 Chrome completes it when consent is granted by the presser or a person.
@@ -244,9 +246,8 @@ def set_state(state, diag=""):
 
 
 # === Connect + Allow flow ===
-# One thread owns AT-SPI calls and dispatches its GLib context even between
-# acquisition attempts. libatspi subscribes to cache signals on initialization;
-# parking that thread on a Python event leaves the bus queuing those signals.
+# One thread owns the accessibility calls and waits in its GLib context between
+# acquisition attempts, so a state change wakes its blocking poll.
 class PresserRequest(threading.Event):
     def __init__(self):
         super().__init__()
@@ -362,7 +363,7 @@ def presser_main():
     finally:
         press_wanted.bind(None, None)
         try:
-            clear_modals.Atspi.exit()
+            clear_modals.close()
         finally:
             context.release()
 
@@ -814,8 +815,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True})
                 press_wanted.stop()
                 # Give the owner thread the existing response-flush interval to
-                # release AT-SPI. Process exit also closes a stuck native call's
-                # connections, so shutdown remains available during acquisition.
+                # close its accessibility bus connection. Process exit also closes
+                # a stuck native call's connections, so shutdown remains available
+                # during acquisition.
                 threading.Thread(target=lambda: (time.sleep(0.1), os._exit(0))).start()
             else:
                 self._send(404, {"error": "not found"})

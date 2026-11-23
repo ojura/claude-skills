@@ -17,9 +17,9 @@ connections can raise another **Allow remote debugging?** dialog.
   directory. The daemon discovers the port and browser WebSocket path from
   `~/.config/google-chrome/DevToolsActivePort`, falling back to
   `127.0.0.1:43809` when the file is unavailable.
-- Automatic consent pressing requires `python3-gi` with `gi.repository.Atspi`.
-  Chrome must be registered with the desktop's AT-SPI bus. The presser requests
-  native accessibility through the application-root query described below.
+- Automatic consent pressing requires `python3-gi` (Gio and GLib). Chrome must
+  be registered with the desktop's AT-SPI bus. The presser requests native
+  accessibility through the application-root query described below.
 - Managed page preparation additionally requires the bundled browser-side state
   extension. The browser-level `Extensions.loadUnpacked` command installs it on
   endpoints that support the operation; omit `sessionId`. The helper's ordinary
@@ -42,8 +42,14 @@ startup at that bind, so another process does not acquire Chrome without owning
 the API endpoint. Startup failures close the listener. Once the server is
 running, `/status` reports connection progress and failure while acquisition
 continues. One dedicated presser thread imports
-`clear_modals` and performs the AT-SPI calls. During acquisition it repeatedly
-finds native alert/dialog containers titled **Allow remote debugging?** or
+`clear_modals` and performs the AT-SPI calls. They are plain D-Bus calls on the
+accessibility bus, and only applications that run in a Chrome process receive
+them: the registry lists the applications and the bus daemon gives the process
+that owns each, and neither request reaches an application. libatspi is not
+used, because its `Atspi.get_desktop()` asks every application for its whole
+accessibility cache (`GetItems`), and GNOME Shell 46 can crash with SIGSEGV
+while it answers, which ends the graphical session. During acquisition the presser
+repeatedly finds native alert/dialog containers titled **Allow remote debugging?** or
 **Restore pages?**, then invokes their Allow or Restore buttons. Renderer document
 subtrees are excluded, so web content cannot qualify by imitating those titles.
 A browser window's Restore button is outside these prompt containers and is
@@ -63,21 +69,17 @@ mode for its current process; it outlives the presser. A query failure is counte
 in `accessibility_query_error` and scanning continues. Health-only observations
 do not issue this activation query.
 
-The same thread dispatches GLib's default context while connected or parked.
-libatspi installs cache-signal subscriptions on initialization, so dispatch must
-continue even when consent scanning is inactive. Idle dispatch blocks until bus
-traffic or an acquisition/shutdown request wakes it; it does not poll. During
-acquisition the existing half-second scan interval also dispatches signals.
-Disarming an acquisition cancels its interval source without closing AT-SPI.
-A scan, health query or native action that blocks also stops this thread from
-dispatching signals. The bus can fill its queue and reject signals during that
-call. When the call returns, dispatch resumes and drains the accepted messages;
-it cannot recover rejected signals. If the call never returns, the connection
-remains undrained until process shutdown closes it.
-The thread calls `Atspi.exit` once when it stops. A dispatch failure is recorded
-as `presser_dispatch_failed` and closes that thread's AT-SPI connection. Shutdown
-wakes the thread for cleanup; the existing process-exit deadline also closes its
-connections if a native call has not returned.
+Between scans and while parked, the same thread waits in GLib's default context.
+An acquisition or shutdown request wakes its blocking poll; it does not poll on a
+timer while idle. During acquisition the half-second scan interval is a timer
+source in that context, and disarming an acquisition cancels it. `clear_modals`
+does not subscribe to any signal, so nothing queues on the accessibility bus
+while the thread waits or a call blocks. Each D-Bus call has a two-second
+timeout. The thread closes its accessibility bus connection (`clear_modals.close`)
+once when it stops. A dispatch failure is recorded as `presser_dispatch_failed`
+and closes that connection. Shutdown wakes the thread for cleanup; the existing
+process-exit deadline also closes the connection if a native call has not
+returned.
 
 Chrome itself requests window activation when creating its consent dialog.
 The presser does not issue window-activation commands. Reusing the persistent

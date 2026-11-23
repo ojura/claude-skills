@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """Press Chrome's "Allow remote debugging?" and crash-recovery "Restore"
-button(s) via AT-SPI.
+button(s) through Chrome's accessibility tree.
 
 Uses Chrome's native accessibility tree to find recognized alert/dialog
 containers and invoke their intended buttons. It skips renderer documents.
+
+It reads the tree with plain D-Bus calls on the accessibility bus and contacts
+only applications that run in a Chrome process. libatspi is not used: its
+Atspi.get_desktop() asks every application on the desktop for its whole
+accessibility cache (GetItems), and GNOME Shell 46 can crash with SIGSEGV
+while it answers that request, which ends the whole graphical session. The
+registry lists the applications and the bus daemon says which process owns
+each; neither request reaches an application.
   - "Allow remote debugging?" -> "Allow" on consent-controlled CDP connections.
   - "Restore pages?" -> "Restore" after a Chrome crash.
 
@@ -23,24 +31,138 @@ The daemon no longer subprocesses this; it imports scan_and_press /
 chrome_accessibility_health directly (in-process presser thread). The CLI
 remains for manual/debug use.
 """
-import sys, time
-import gi
-gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi, GLib
+import os, sys, time
+from gi.repository import Gio, GLib
+
+REGISTRY = 'org.a11y.atspi.Registry'
+ROOT_PATH = '/org/a11y/atspi/accessible/root'
+NULL_PATH = '/org/a11y/atspi/null'
+ACCESSIBLE = 'org.a11y.atspi.Accessible'
+ACTION = 'org.a11y.atspi.Action'
+# Applications that run in a process with this executable name are treated as Chrome.
+CHROME_EXECUTABLE = 'chrome'
+CALL_TIMEOUT_MS = 2000
+
+_bus = None
 
 
-def _pump_glib(seconds=0.2):
-    """Drain pending GLib main-context events so libatspi processes its
-    D-Bus cache/registry signals (app register/deregister, children-changed).
+def _a11y_bus():
+    """The accessibility bus connection: AT_SPI_BUS_ADDRESS when set, else the
+    address org.a11y.Bus gives on the session bus. Reused until close()."""
+    global _bus
+    if _bus is None or _bus.is_closed():
+        address = os.environ.get('AT_SPI_BUS_ADDRESS')
+        if not address:
+            session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            address = session.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress', None,
+                                        GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS,
+                                        None).unpack()[0]
+        _bus = Gio.DBusConnection.new_for_address_sync(
+            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    return _bus
 
-    The standalone scanner does not run a main loop between calls. Dispatch
-    before reading the desktop so application and tree changes reach its cache.
-    The daemon also dispatches this context between scans and while idle.
-    Bound this pass by `seconds` so continuous signals cannot prevent a scan."""
-    ctx = GLib.MainContext.default()
-    end = time.monotonic() + seconds
-    while time.monotonic() < end and ctx.pending():
-        ctx.iteration(False)
+
+def close():
+    """Close the accessibility bus connection; the next call opens a new one."""
+    global _bus
+    bus, _bus = _bus, None
+    if bus is not None and not bus.is_closed():
+        bus.close_sync(None)
+
+
+def _call(bus_name, path, interface, method, args=None, reply='()'):
+    return _a11y_bus().call_sync(bus_name, path, interface, method, args,
+                                 GLib.VariantType(reply) if reply else None,
+                                 Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None)
+
+
+def _process_exe(pid):
+    """The executable name of a process, or None when it cannot be read."""
+    try:
+        return os.path.basename(os.readlink(f'/proc/{pid}/exe')).removesuffix(' (deleted)')
+    except OSError:
+        return None
+
+
+def _owner_pid(bus_name):
+    return _call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                 'GetConnectionUnixProcessID', GLib.Variant('(s)', (bus_name,)), '(u)').unpack()[0]
+
+
+class Node:
+    """One accessible object, read with plain D-Bus calls to its own application.
+
+    The method names are libatspi's, for the subset the scan uses. Each node
+    reads its child list once."""
+
+    def __init__(self, bus_name, path):
+        self.bus_name, self.path = bus_name, path
+        self._children = None
+
+    def _property(self, interface, name):
+        return _call(self.bus_name, self.path, 'org.freedesktop.DBus.Properties', 'Get',
+                     GLib.Variant('(ss)', (interface, name)), '(v)').unpack()[0]
+
+    def get_name(self):
+        return self._property(ACCESSIBLE, 'Name')
+
+    def get_role_name(self):
+        return _call(self.bus_name, self.path, ACCESSIBLE, 'GetRoleName', reply='(s)').unpack()[0]
+
+    def _child_refs(self):
+        if self._children is None:
+            self._children = _call(self.bus_name, self.path, ACCESSIBLE, 'GetChildren',
+                                   reply='(a(so))').unpack()[0]
+        return self._children
+
+    def get_child_count(self):
+        return len(self._child_refs())
+
+    def get_child_at_index(self, index):
+        bus_name, path = self._child_refs()[index]
+        return None if path == NULL_PATH else Node(bus_name, path)
+
+    def get_relation_set(self):
+        return _call(self.bus_name, self.path, ACCESSIBLE, 'GetRelationSet', reply=None).unpack()
+
+    def get_action_iface(self):
+        return self
+
+    def get_n_actions(self):
+        return self._property(ACTION, 'NActions')
+
+    def get_action_name(self, index):
+        return _call(self.bus_name, self.path, ACTION, 'GetName', GLib.Variant('(i)', (index,)), '(s)').unpack()[0]
+
+    def do_action(self, index):
+        return _call(self.bus_name, self.path, ACTION, 'DoAction', GLib.Variant('(i)', (index,)), '(b)').unpack()[0]
+
+
+class Desktop:
+    """The registry's applications that run in a Chrome process, in registry order."""
+
+    def __init__(self, applications):
+        self.applications = applications
+
+    def get_child_count(self):
+        return len(self.applications)
+
+    def get_child_at_index(self, index):
+        return self.applications[index]
+
+
+def desktop():
+    """List the applications that run in a Chrome process. Only the registry and
+    the bus daemon are asked; the other applications are not contacted."""
+    applications = []
+    for bus_name, path in _call(REGISTRY, ROOT_PATH, ACCESSIBLE, 'GetChildren', reply='(a(so))').unpack()[0]:
+        try:
+            if _process_exe(_owner_pid(bus_name)) == CHROME_EXECUTABLE:
+                applications.append(Node(bus_name, path))
+        except GLib.Error:
+            continue  # the application left the bus while the list was read
+    return Desktop(applications)
 
 # These are native Chrome prompt titles, not titles from rendered web pages.
 PROMPTS = {
@@ -169,8 +291,7 @@ def find_prompt_buttons(node, report, counts, prompt=None, depth=0, max_depth=30
 
 def scan_and_press(reporter=None):
     """Invoke buttons from recognized native Chrome prompts; count completed calls."""
-    _pump_glib()
-    desk = Atspi.get_desktop(0)
+    desk = desktop()
     completed = 0
     applications = 0
     matched = 0
@@ -220,8 +341,7 @@ def chrome_accessibility_health():
     RENDERER_ROLES = {'document web', 'document frame', 'document',
                       'web view', 'heading', 'paragraph', 'link',
                       'text container'}
-    _pump_glib()
-    desk = Atspi.get_desktop(0)
+    desk = desktop()
     found = False
     has_renderer = False
     def has_renderer_node(node, depth=0, max_depth=12):
