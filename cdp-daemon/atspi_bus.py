@@ -1,0 +1,183 @@
+"""Read accessibility trees over the AT-SPI bus with plain D-Bus calls, one chosen
+application at a time.
+
+libatspi asks an application for its whole accessibility cache (GetItems) the first
+time it touches that application: Atspi.get_desktop() does it for every application
+on the desktop, and every event libatspi delivers does it for the sending application
+(get_application in at-spi2-core's atspi/atspi-misc.c). GNOME Shell 46 can crash with
+SIGSEGV while it answers that request, walking a cache entry that points to a freed
+object, and the crash ends the graphical session.
+
+This module lists the applications through the registry and finds the process that
+owns each through the bus daemon. Neither request reaches an application, so a
+caller can choose by process which applications to read, and only those get calls.
+Events arrive as D-Bus signals and are matched on the sender's process the same way.
+
+Node has libatspi's method names for the calls its users make, so code written
+against libatspi accessibles reads the same.
+"""
+import os
+
+from gi.repository import Gio, GLib
+
+REGISTRY = 'org.a11y.atspi.Registry'
+REGISTRY_PATH = '/org/a11y/atspi/registry'
+ROOT_PATH = '/org/a11y/atspi/accessible/root'
+NULL_PATH = '/org/a11y/atspi/null'
+ACCESSIBLE = 'org.a11y.atspi.Accessible'
+ACTION = 'org.a11y.atspi.Action'
+SELECTION = 'org.a11y.atspi.Selection'
+TEXT = 'org.a11y.atspi.Text'
+STATE_ACTIVE = 1  # AtspiStateType ATSPI_STATE_ACTIVE
+CALL_TIMEOUT_MS = 2000
+
+_bus = None
+
+
+def bus():
+    """The accessibility bus connection: AT_SPI_BUS_ADDRESS when set, else the address
+    org.a11y.Bus gives on the session bus. Reused until close()."""
+    global _bus
+    if _bus is None or _bus.is_closed():
+        address = os.environ.get('AT_SPI_BUS_ADDRESS')
+        if not address:
+            session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            address = session.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.a11y.Bus', 'GetAddress', None,
+                                        GLib.VariantType('(s)'), Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS,
+                                        None).unpack()[0]
+        _bus = Gio.DBusConnection.new_for_address_sync(
+            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    return _bus
+
+
+def close():
+    """Close the accessibility bus connection; the next call opens a new one."""
+    global _bus
+    connection, _bus = _bus, None
+    if connection is not None and not connection.is_closed():
+        connection.close_sync(None)
+
+
+def call(bus_name, path, interface, method, args=None, reply='()'):
+    return bus().call_sync(bus_name, path, interface, method, args,
+                           GLib.VariantType(reply) if reply else None,
+                           Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None)
+
+
+def owner_pid(bus_name):
+    """The process that owns a connection on the accessibility bus; asks the bus daemon."""
+    return call('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                'GetConnectionUnixProcessID', GLib.Variant('(s)', (bus_name,)), '(u)').unpack()[0]
+
+
+def process_exe(pid):
+    """The executable name of a process, or None when it cannot be read."""
+    try:
+        return os.path.basename(os.readlink(f'/proc/{pid}/exe')).removesuffix(' (deleted)')
+    except OSError:
+        return None
+
+
+def applications():
+    """[(bus name, process id)] of the applications the registry lists, in its order.
+    An application that leaves the bus while the list is read is left out."""
+    found = []
+    for bus_name, _path in call(REGISTRY, ROOT_PATH, ACCESSIBLE, 'GetChildren', reply='(a(so))').unpack()[0]:
+        try:
+            found.append((bus_name, owner_pid(bus_name)))
+        except GLib.Error:
+            continue
+    return found
+
+
+def application_of(pid):
+    """The root Node of the application that process pid registered, or None."""
+    for bus_name, owner in applications():
+        if owner == pid:
+            return Node(bus_name, ROOT_PATH)
+    return None
+
+
+def register_event(event_type):
+    """Ask the registry to have applications send event_type, such as 'window:activate'.
+    The registration lasts as long as this connection."""
+    call(REGISTRY, REGISTRY_PATH, REGISTRY, 'RegisterEvent', GLib.Variant('(s)', (event_type,)), None)
+
+
+def subscribe(interface, member, callback):
+    """Call callback(sender, object path) for each AT-SPI event signal, such as
+    ('org.a11y.atspi.Event.Window', 'Activate'), in the thread-default main context."""
+    return bus().signal_subscribe(None, interface, member, None, None, Gio.DBusSignalFlags.NONE,
+                                  lambda _c, sender, path, _i, _m, _p: callback(sender, path))
+
+
+class Node:
+    """One accessible object, read with plain D-Bus calls to its own application. Each
+    node reads its child list once; make a new Node to read it again."""
+
+    def __init__(self, bus_name, path):
+        self.bus_name, self.path = bus_name, path
+        self._children = None
+
+    def _call(self, interface, method, args=None, reply='()'):
+        return call(self.bus_name, self.path, interface, method, args, reply)
+
+    def _property(self, interface, name):
+        return self._call('org.freedesktop.DBus.Properties', 'Get',
+                          GLib.Variant('(ss)', (interface, name)), '(v)').unpack()[0]
+
+    def _node(self, reference):
+        bus_name, path = reference
+        return None if path == NULL_PATH else Node(bus_name, path)
+
+    def get_process_id(self):
+        return owner_pid(self.bus_name)
+
+    def get_name(self):
+        return self._property(ACCESSIBLE, 'Name')
+
+    def get_role_name(self):
+        return self._call(ACCESSIBLE, 'GetRoleName', reply='(s)').unpack()[0]
+
+    def _child_refs(self):
+        if self._children is None:
+            self._children = self._call(ACCESSIBLE, 'GetChildren', reply='(a(so))').unpack()[0]
+        return self._children
+
+    def get_child_count(self):
+        return len(self._child_refs())
+
+    def get_child_at_index(self, index):
+        return self._node(self._child_refs()[index])
+
+    def get_index_in_parent(self):
+        return self._call(ACCESSIBLE, 'GetIndexInParent', reply='(i)').unpack()[0]
+
+    def get_relation_set(self):
+        return self._call(ACCESSIBLE, 'GetRelationSet', reply=None).unpack()
+
+    def has_state(self, state):
+        """Whether the object is in state, an AtspiStateType number such as STATE_ACTIVE."""
+        words = self._call(ACCESSIBLE, 'GetState', reply='(au)').unpack()[0]
+        word = state // 32
+        return word < len(words) and bool(words[word] & (1 << (state % 32)))
+
+    def get_selected_child(self, index):
+        return self._node(self._call(SELECTION, 'GetSelectedChild', GLib.Variant('(i)', (index,)),
+                                     '((so))').unpack()[0])
+
+    def get_text(self):
+        return self._call(TEXT, 'GetText', GLib.Variant('(ii)', (0, -1)), '(s)').unpack()[0]
+
+    def get_action_iface(self):
+        return self
+
+    def get_n_actions(self):
+        return self._property(ACTION, 'NActions')
+
+    def get_action_name(self, index):
+        return self._call(ACTION, 'GetName', GLib.Variant('(i)', (index,)), '(s)').unpack()[0]
+
+    def do_action(self, index):
+        return self._call(ACTION, 'DoAction', GLib.Variant('(i)', (index,)), '(b)').unpack()[0]

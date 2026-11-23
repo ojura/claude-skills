@@ -99,7 +99,7 @@ a connection, rather than as preparation for every call.
 After changing the daemon or its supporting Python module, stop the running
 instance with `POST /shutdown` and relaunch it. The process keeps executing its
 loaded code until restarted. Shutdown also works during connection acquisition.
-Keep `clear_modals.py` beside the daemon, as its presser imports that file.
+Keep `clear_modals.py` and `atspi_bus.py` beside the daemon, as its presser imports them.
 
 Coordinate browser clients before a planned reset, then check `pending=0` and
 `prepared_pages=[]` immediately before shutdown. These fields describe current
@@ -340,6 +340,8 @@ injecting into a worker or relying on data crossing a JavaScript hook.
 - `browser-state-extension/` is the passive browser-side state reader.
 - `page-preparation.md` defines the supported page method.
 - `research/` retains the proof record and the unsupported selection prototype.
+- `atspi_bus.py` reads accessibility trees with plain D-Bus calls and contacts only
+  the applications its caller picks by process. crash-resume's receipt daemon uses it too.
 - `clear_modals.py` implements AT-SPI consent/restore pressing. It also runs as
   a manual tool: one scan by default, or `--wait` for a bounded wait. Its early
   accessibility health observation is diagnostic; it continues waiting for a

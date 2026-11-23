@@ -108,6 +108,9 @@ closes it.
 - `page_preparation.py`: managed control sessions, shared initialization and
   per-caller readiness checks.
 - `browser-state-extension/`: passive browser-side state reader.
+- `atspi_bus.py`: reads accessibility trees with plain D-Bus calls and contacts only the
+  applications its caller picks by process, unlike libatspi, which asks every application
+  for its accessibility cache and can crash GNOME Shell that way.
 - `clear_modals.py`: AT-SPI consent and restore-prompt support, also usable as a
   standalone manual tool.
 - `research/`: proof record and the unsupported selection prototype.

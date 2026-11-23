@@ -1,5 +1,5 @@
-"""Check that clear_modals reads Chrome's tree over the accessibility bus and
-contacts no other application. An owned fake bus answers the D-Bus calls."""
+"""Check that clear_modals reads Chrome's tree through atspi_bus and contacts no
+other application. An owned fake bus answers the D-Bus calls."""
 import importlib.util
 from pathlib import Path
 import unittest
@@ -26,10 +26,10 @@ class FakeBus:
     dialog, and a second application standing in for GNOME Shell."""
 
     def __init__(self, modals):
-        self.m = modals
+        self.m = modals.atspi_bus
         self.calls = []
         self.pressed = 0
-        root = modals.ROOT_PATH
+        root = self.m.ROOT_PATH
         self.nodes = {
             (CHROME, root): ('Google Chrome', 'application', ['/c/frame'], None),
             (CHROME, '/c/frame'): ('Chrome', 'frame', ['/c/dialog', '/c/page'], None),
@@ -74,15 +74,17 @@ class AccessibilityBusTests(unittest.TestCase):
         self.modals = load_modals()
         self.bus = FakeBus(self.modals)
         exe = {100: 'gnome-shell', 200: 'chrome'}
-        for patch in (mock.patch.object(self.modals, '_a11y_bus', return_value=self.bus),
-                      mock.patch.object(self.modals, '_process_exe', side_effect=exe.get)):
+        bus = self.modals.atspi_bus
+        for patch in (mock.patch.object(bus, 'bus', return_value=self.bus),
+                      mock.patch.object(bus, 'process_exe', side_effect=exe.get)):
             patch.start()
             self.addCleanup(patch.stop)
 
     def test_desktop_lists_only_chrome_and_asks_only_the_registry_and_bus_daemon(self):
         desktop = self.modals.desktop()
-        self.assertEqual([(a.bus_name, a.path) for a in desktop.applications], [(CHROME, self.modals.ROOT_PATH)])
-        self.assertEqual({c[0] for c in self.bus.calls}, {self.modals.REGISTRY, 'org.freedesktop.DBus'})
+        root = self.modals.atspi_bus.ROOT_PATH
+        self.assertEqual([(a.bus_name, a.path) for a in desktop.applications], [(CHROME, root)])
+        self.assertEqual({c[0] for c in self.bus.calls}, {self.modals.atspi_bus.REGISTRY, 'org.freedesktop.DBus'})
 
     def test_scan_presses_allow_and_never_contacts_another_application(self):
         events = []
@@ -96,12 +98,23 @@ class AccessibilityBusTests(unittest.TestCase):
         self.assertEqual(self.modals.chrome_accessibility_health(), (True, True))
         self.assertNotIn(SHELL, {c[0] for c in self.bus.calls})
 
+    def test_state_selection_and_index_read_the_node_itself(self):
+        node = self.modals.Node(CHROME, '/c/dialog')
+        replies = {'GetState': GLib.Variant('(au)', ([1 << 1, 0],)),
+                   'GetSelectedChild': GLib.Variant('((so))', ((CHROME, '/c/allow'),)),
+                   'GetIndexInParent': GLib.Variant('(i)', (0,))}
+        with mock.patch.object(self.bus, 'call_sync', side_effect=lambda b, p, i, m, *rest: replies[m]):
+            self.assertTrue(node.has_state(self.modals.atspi_bus.STATE_ACTIVE))
+            self.assertFalse(node.has_state(2))
+            self.assertEqual(node.get_selected_child(0).path, '/c/allow')
+            self.assertEqual(node.get_index_in_parent(), 0)
+
     def test_an_application_that_left_the_bus_is_skipped(self):
         def gone(bus_name):
             if bus_name == SHELL:
                 raise GLib.Error('the name has no owner')
             return 200
-        with mock.patch.object(self.modals, '_owner_pid', side_effect=gone):
+        with mock.patch.object(self.modals.atspi_bus, 'owner_pid', side_effect=gone):
             self.assertEqual(len(self.modals.desktop().applications), 1)
 
 
