@@ -7440,10 +7440,13 @@ class Resolver:
                 return {"program": str(program), "generation": self._path_generation(program), "error": message}
 
             try:
+                # The launcher ends a resolution that does not finish itself, after
+                # PREFIX_SECONDS of cc-env's lib/cc_launcher.py (20 s); this limit is for a
+                # launcher process that never answers at all, so it is longer.
                 answer = subprocess.run(
                     [str(program), "prefix"],
                     input=json.dumps({"environment": dict(environment), "command": list(command), "cwd": str(cwd)}),
-                    capture_output=True, text=True, timeout=4)
+                    capture_output=True, text=True, timeout=30)
                 selected = json.loads(answer.stdout)
             except (OSError, ValueError, subprocess.SubprocessError):
                 return failed("cc-env could not read the process-wrapper configuration")
@@ -12791,12 +12794,25 @@ def already_running(ctx, args, here=(), pane=None):
 
 
 def noop_outcome(ctx, args, prefix, why, socket=None, pane=None, report=False):
-    """Report a no-op, record membership, note identity, and return its outcome."""
+    """Report a no-op, record membership, note identity, and return its outcome.
+
+    report says that a member sits in pane, so it is registered there. Otherwise
+    it runs somewhere else than the pane chosen for a launch, which can hold
+    another agent, and it is registered where its processes run on the team's
+    server, as running_placement finds it.
+    """
     # An agent already sitting where it was asked to sit is the run working,
     # not a hazard, so that one says so in the report's own grammar.
     is_lead = ctx["identity"]["role"] == "lead"
     print(fill(f"{prefix}noop     {why}")) if report else warn(why)
     if not is_lead:
+        if not report:
+            # The no-op's own message already says where the member runs.
+            destination = ctx.get("destination")
+            _, pane, _note = running_placement(
+                (ctx["process"].get("runtime") or {}).get("records", ()),
+                ctx["settings"].get("tmuxPaneId"),
+                socket or (destination.socket if destination else None))
         record_membership(ctx, args, pane, before_start=False)
     note_identity(ctx, prefix)
     return Outcome("noop", socket, is_lead, None)
@@ -13027,19 +13043,24 @@ def holder_where(process, socket=None):
     return f" outside {socket}" if socket else ""
 
 
-def arrived_placement(records, recorded_pane):
-    """The socket, pane and note a member that already runs where its lead reads is
-    registered with.
+def running_placement(records, recorded_pane, socket=None):
+    """The socket, pane and note a member that already runs is registered with.
 
-    The pane of its first seated process. Without a seated one, when a process
-    has an unknown placement, the pane the roster records stays, since the
-    runtime does not show that the member is outside a pane, and the note says
-    why; when the processes are outside, the member is registered without a pane.
+    The pane of its first seated process. With socket, only a process seated on
+    that server counts: the roster records a pane id without its server, and pane
+    ids are numbered per server, so a member seated only on another server is
+    registered without a pane. Without a seated one, when a process has an unknown
+    placement, the pane the roster records stays, since the runtime does not show
+    that the member is outside a pane, and the note says why; when the processes
+    are outside, the member is registered without a pane.
     """
-    seat = next((record["placement"].seat for record in records
-                 if record["placement"].state == "seated"), None)
+    seated = [record for record in records if record["placement"].state == "seated"]
+    seat = next((record["placement"].seat for record in seated
+                 if socket is None or record["placement"].seat.socket == socket), None)
     if seat is not None:
         return seat.socket, seat.pane, ""
+    if seated:
+        return None, None, ""
     unplaced = unplaced_note(records)
     if unplaced:
         return None, recorded_pane or None, f"the roster keeps the pane it records: {unplaced}"
@@ -14542,7 +14563,7 @@ def run_one(args, passthrough, table, prefix="", pending=(), terminal=None):
         # runs as: the run does not start it, and it is registered where it
         # runs.
         records = (ctx["process"]["runtime"] or {}).get("records", ())
-        socket, pane, note = arrived_placement(records, ctx["settings"].get("tmuxPaneId"))
+        socket, pane, note = running_placement(records, ctx["settings"].get("tmuxPaneId"))
         pids = ", ".join(str(row["pid"]) for row in records)
         why = (f"{ctx['identity']['agentName']} already runs as {ctx['identity']['agentId']}"
                + (f" (pid {pids})" if pids else "") + ", where its lead reads"
@@ -45199,6 +45220,9 @@ def _check_process_generations(s):
       ('arrived-noop-keeps-the-recorded-pane',
        'a member that already runs where its lead reads keeps the pane the roster records when '
        'its placement is unknown, and says why'),
+      ('noop-registers-the-pane-it-runs-in',
+       'a no-op registers a running member in the pane it sits in on the team\'s server, not in '
+       'the pane chosen for a launch, and without a pane when it sits only on another server'),
       ('runtime-fingerprint-carries-the-placement',
        'the runtime generation and the process signature tell an unknown placement from an '
        'outside one and one pane from another'))
@@ -45367,11 +45391,11 @@ def _check_placement_readers(s):
           "choose a destination from them",
           not wrong, "; ".join(wrong))
 
-    kept = arrived_placement((first,), "%7")
+    kept = running_placement((first,), "%7")
     arrivals = {
         "a seated member is registered in its pane":
-            arrived_placement((third,), "%7") == ("sock-p", "%4", ""),
-        "an outside one without a pane": arrived_placement((second,), "%7") == (None, None, ""),
+            running_placement((third,), "%7") == ("sock-p", "%4", ""),
+        "an outside one without a pane": running_placement((second,), "%7") == (None, None, ""),
         "an unknown one keeps the pane the roster records": kept[:2] == (None, "%7"),
         "and says why":
             kept[2] == (f"the roster keeps the pane it records: pid {PID_CEILING + 830011} "
@@ -45382,6 +45406,44 @@ def _check_placement_readers(s):
           "a member that already runs where its lead reads keeps the pane the roster records when "
           "its placement is unknown, and says why",
           not wrong, "; ".join(wrong + ([f"kept {kept}"] if wrong else [])))
+
+    # The pane a no-op hands to the roster write, for a member that runs in pane %4 of sock-p
+    # while the launch chose %7, which another agent holds. report says that it sits in the
+    # pane the caller gives.
+    elsewhere = record(PID_CEILING + 830014, ProcessPlacement("seated", Seat("sock-q", "%2")))
+
+    def registered(records, pane="%7", socket="sock-p", role="member", report=False):
+        written = []
+        noop_ctx = {"identity": {"role": role, "agentId": "choice@placing"},
+                    "process": {"runtime": {"records": tuple(records)}},
+                    "settings": {"tmuxPaneId": "%7"}, "objections": (),
+                    "destination": LaunchDestination("sock-p", "%7")}
+        saved = globals()["record_membership"]
+        globals()["record_membership"] = lambda ctx_, args_, pane_, **kw: written.append(pane_)
+        try:
+            with capturing("out"), capturing("err"):
+                noop_outcome(noop_ctx, None, "", "it runs", socket=socket, pane=pane, report=report)
+        finally:
+            globals()["record_membership"] = saved
+        return written
+
+    noops = {
+        "one running elsewhere is registered where it runs": registered((third,)) == ["%4"],
+        "one in the chosen pane is registered there": registered((third,), pane="%3", report=True) == ["%3"],
+        "one seated only on another server without a pane": registered((elsewhere,)) == [None],
+        "even beside a process of unknown placement": registered((elsewhere, first)) == [None],
+        "and so is one outside tmux": registered((second,)) == [None],
+        "an unknown placement keeps the roster's pane": registered((first,)) == ["%7"],
+        "the destination gives the server when the caller does not":
+            registered((elsewhere, third), socket=None) == ["%4"],
+        "a lead is not registered as a member": registered((third,), role="lead") == [],
+        "the team's server only": running_placement((elsewhere, third), None, "sock-p")[:2] == ("sock-p", "%4"),
+    }
+    wrong = sorted(name for name, ok in noops.items() if not ok)
+    check("noop-registers-the-pane-it-runs-in",
+          "a no-op registers a running member in the pane it sits in on the team's server, not in "
+          "the pane chosen for a launch, and without a pane when it sits only on another server",
+          not wrong, "; ".join(wrong))
 
     base = {"pid": PID_CEILING + 830031, "ppid": 1, "proc_start": "1", "argv": ("x",),
             "agent_id": "print@t", "session": None, "team": "t"}
