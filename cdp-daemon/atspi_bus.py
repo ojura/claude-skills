@@ -28,7 +28,10 @@ ACCESSIBLE = 'org.a11y.atspi.Accessible'
 ACTION = 'org.a11y.atspi.Action'
 SELECTION = 'org.a11y.atspi.Selection'
 TEXT = 'org.a11y.atspi.Text'
-STATE_ACTIVE = 1  # AtspiStateType ATSPI_STATE_ACTIVE
+# AtspiStateType numbers
+STATE_ACTIVE = 1
+STATE_EDITABLE = 7
+STATE_SHOWING = 25
 CALL_TIMEOUT_MS = 2000
 
 _bus = None
@@ -112,13 +115,25 @@ def subscribe(interface, member, callback):
                                   lambda _c, sender, path, _i, _m, _p: callback(sender, path))
 
 
+class StateSet:
+    """The states of one object, as GetState returns them: bit n of the words is state n."""
+
+    def __init__(self, words):
+        self.words = words
+
+    def contains(self, state):
+        word = state // 32
+        return word < len(self.words) and bool(self.words[word] & (1 << (state % 32)))
+
+
 class Node:
     """One accessible object, read with plain D-Bus calls to its own application. Each
-    node reads its child list once; make a new Node to read it again."""
+    node reads its child list and interface list once; make a new Node to read them again."""
 
     def __init__(self, bus_name, path):
         self.bus_name, self.path = bus_name, path
         self._children = None
+        self._interfaces = None
 
     def _call(self, interface, method, args=None, reply='()'):
         return call(self.bus_name, self.path, interface, method, args, reply)
@@ -136,6 +151,17 @@ class Node:
 
     def get_name(self):
         return self._property(ACCESSIBLE, 'Name')
+
+    def get_description(self):
+        return self._property(ACCESSIBLE, 'Description')
+
+    def get_attributes(self):
+        return self._call(ACCESSIBLE, 'GetAttributes', reply='(a{ss})').unpack()[0]
+
+    def get_interfaces(self):
+        if self._interfaces is None:
+            self._interfaces = set(self._call(ACCESSIBLE, 'GetInterfaces', reply='(as)').unpack()[0])
+        return self._interfaces
 
     def get_role_name(self):
         return self._call(ACCESSIBLE, 'GetRoleName', reply='(s)').unpack()[0]
@@ -157,21 +183,27 @@ class Node:
     def get_relation_set(self):
         return self._call(ACCESSIBLE, 'GetRelationSet', reply=None).unpack()
 
+    def get_state_set(self):
+        return StateSet(self._call(ACCESSIBLE, 'GetState', reply='(au)').unpack()[0])
+
     def has_state(self, state):
         """Whether the object is in state, an AtspiStateType number such as STATE_ACTIVE."""
-        words = self._call(ACCESSIBLE, 'GetState', reply='(au)').unpack()[0]
-        word = state // 32
-        return word < len(words) and bool(words[word] & (1 << (state % 32)))
+        return self.get_state_set().contains(state)
 
     def get_selected_child(self, index):
         return self._node(self._call(SELECTION, 'GetSelectedChild', GLib.Variant('(i)', (index,)),
                                      '((so))').unpack()[0])
 
+    def get_text_iface(self):
+        """This node when it implements Text, else None, as libatspi's get_text_iface."""
+        return self if TEXT in self.get_interfaces() else None
+
     def get_text(self):
         return self._call(TEXT, 'GetText', GLib.Variant('(ii)', (0, -1)), '(s)').unpack()[0]
 
     def get_action_iface(self):
-        return self
+        """This node when it implements Action, else None, as libatspi's get_action_iface."""
+        return self if ACTION in self.get_interfaces() else None
 
     def get_n_actions(self):
         return self._property(ACTION, 'NActions')

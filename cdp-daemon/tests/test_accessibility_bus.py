@@ -54,6 +54,9 @@ class FakeBus:
             prop = args.unpack()[1]
             value = GLib.Variant('s', name) if prop == 'Name' else GLib.Variant('i', 1 if action else 0)
             return GLib.Variant('(v)', (value,))
+        if method == 'GetInterfaces':
+            interfaces = [m.ACCESSIBLE] + ([m.ACTION] if action else [])
+            return GLib.Variant('(as)', (interfaces,))
         if method == 'GetRoleName':
             return GLib.Variant('(s)', (role,))
         if method == 'GetChildren':
@@ -108,6 +111,12 @@ class AccessibilityBusTests(unittest.TestCase):
             self.assertFalse(node.has_state(2))
             self.assertEqual(node.get_selected_child(0).path, '/c/allow')
             self.assertEqual(node.get_index_in_parent(), 0)
+
+    def test_interfaces_decide_the_action_and_text_objects(self):
+        allow, frame = self.modals.Node(CHROME, '/c/allow'), self.modals.Node(CHROME, '/c/frame')
+        self.assertIs(allow.get_action_iface(), allow)
+        self.assertIsNone(frame.get_action_iface())
+        self.assertIsNone(frame.get_text_iface())
 
     def test_an_application_that_left_the_bus_is_skipped(self):
         def gone(bus_name):
