@@ -36,8 +36,11 @@ export AUTH="$CHISEL_TOKEN"
 chisel_stdio="exec $(printf '%q' "$CHISEL_BIN") client --max-retry-count 1 $(printf '%q' "$CHISEL_SERVER") stdio:127.0.0.1:$SSH_REMOTE_PORT 2>>$(printf '%q' "$MASTER_LOG")"
 
 # The master logs in as REMOTE_USER and records the remote's host key under
-# SSH_ALIAS, the same as `ssh SSH_ALIAS`, whichever way it is reached.
-ssh_opts=(-o User="$REMOTE_USER" -o HostKeyAlias="$SSH_ALIAS" -o ProxyCommand="$chisel_stdio")
+# SSH_ALIAS, the same as `ssh SSH_ALIAS`, whichever way it is reached. The
+# config's SSH_OPTIONS come after these three; ssh uses the first value it
+# gets for an option, so they cannot change them.
+ssh_opts=(-o User="$REMOTE_USER" -o HostKeyAlias="$SSH_ALIAS" -o ProxyCommand="$chisel_stdio"
+  ${SSH_OPTIONS[@]+"${SSH_OPTIONS[@]}"})
 # The socket is named after the user, as the ControlPath in the ssh-config.sh
 # lines is, so `ssh root@ALIAS` does not land in REMOTE_USER's master.
 sock="$SOCKET_DIR/master-$REMOTE_USER.sock"

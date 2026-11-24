@@ -63,3 +63,9 @@ SSH_ALIAS="bigbox"
 # The remote's address for `ssh $SSH_ALIAS` while ssh-through-remote.sh is not
 # on. Leave it empty if the alias is only used through the tunnel.
 SSH_HOSTNAME=""
+
+# More ssh options for the shared connection to the remote, as a bash array.
+# It otherwise logs in as ~/.ssh/config says. IdentityAgent=SSH_AUTH_SOCK
+# takes the keys from the agent in SSH_AUTH_SOCK even when ~/.ssh/config
+# names another agent.
+# SSH_OPTIONS=(-o IdentityAgent=SSH_AUTH_SOCK)

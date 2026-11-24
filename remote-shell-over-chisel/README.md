@@ -153,7 +153,10 @@ Re-run the two commands after changing `SSH_ALIAS`, `REMOTE_USER`,
 `STATE_DIR` or the skill's location, replacing the old lines.
 
 Workstation mode logs in with your usual SSH key or agent, so that key must
-be in `authorized_keys` on the machine. For a short command, link the
+be in `authorized_keys` on the machine. `SSH_OPTIONS` in the config, a bash
+array, adds ssh options to the shared connection, such as
+`(-o IdentityAgent=SSH_AUTH_SOCK)` for the agent in `SSH_AUTH_SOCK` when
+`~/.ssh/config` names another one. For a short command, link the
 sourced script onto your PATH under any name:
 
 ```bash
