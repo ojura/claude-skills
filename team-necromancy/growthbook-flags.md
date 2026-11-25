@@ -1473,6 +1473,12 @@ showed it without the check's reason and without a countdown. The relay to the
 leader (`gMe()` in 2.1.310) is skipped for an ask that has an auto-deny
 window.
 
+In 2.1.331, bypass mode also enters the timer code when the settings key
+`permissions.denyInsteadOfPrompting` is true. For a session that cannot show
+the dialog, such as a background subagent, the call is then denied at once with
+the check's text. That setting denies every other prompt as well, in every
+session.
+
 In auto mode (live on 2.1.310), a background subagent's flagged command got the
 denial text above at once, without a prompt in the parent. In a main session
 the prompt showed the countdown, and a tmux teammate kept the prompt in its own
