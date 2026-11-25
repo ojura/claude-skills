@@ -74,9 +74,12 @@ whole. `--meta drop` leaves such text out, and `--meta keep` keeps it whole. A p
 caveat is left out in every mode.
 
 Usage:
-    python3 extract.py <SESSION.jsonl | session id> <OUT> [--scope main|sidechain]
+    python3 extract.py <SESSION.jsonl | session id | agent-ID.jsonl> <OUT> [--scope main|sidechain]
         [--topics LIST] [--intervals LIST] [--last N] [--budget TOKENS] [--format jsonl|md]
         [--cap 300] [--meta stub|drop|keep]
+
+The transcript is a path, or a transcript's file name under ~/.claude/projects, with or without
+.jsonl: a session id, or a worker's agent-ID, which is found in its session's subagents folder.
 
 `--intervals` takes a comma-separated list of `missing`, `live`, `all`, and interval numbers or
 ranges (`3`, `2-4`; 1 is the oldest). The default is `missing` for --scope main and
@@ -173,17 +176,49 @@ def parse_intervals(text):
     return words, ranges
 
 
+def files_named(name):
+    """The files called `name` at any depth under ~/.claude/projects. Linked folders are
+    followed, and each folder is read once, however many links lead to it."""
+    found, visited = [], set()
+    for folder, subfolders, files in os.walk(PROJECTS_DIR, followlinks=True):
+        real = os.path.realpath(folder)
+        if real in visited:
+            subfolders[:] = []
+            continue
+        visited.add(real)
+        if name in files:
+            found.append(os.path.join(folder, name))
+    return found
+
+
 def resolve_transcript(arg):
-    """A transcript path, or the one file under ~/.claude/projects named by a session id."""
+    """The transcript that `arg` identifies. A path to an existing file is returned as given.
+    Any other argument is read as a transcript's file name, with or without .jsonl, and looked
+    for under ~/.claude/projects: first in the project folders, where a session's <id>.jsonl
+    is, and when it is not there, at any depth, where a subagent's agent-<id>.jsonl is. A
+    symbolic link and the file it points to are one transcript, returned as the file's own
+    path."""
     if os.path.isfile(arg):
         return arg
-    hits = sorted(glob.glob(os.path.join(PROJECTS_DIR, "*", glob.escape(arg) + ".jsonl")))
+    if not arg:
+        raise ValueError("the transcript's name is empty")
+    name = os.path.basename(arg)
+    if not name.endswith(".jsonl"):
+        name += ".jsonl"
+
+    def transcripts(paths):
+        return sorted({os.path.realpath(p) for p in paths if os.path.isfile(p)})
+
+    hits = (transcripts(glob.glob(os.path.join(PROJECTS_DIR, "*", glob.escape(name))))
+            or transcripts(files_named(name)))
     if len(hits) == 1:
         return hits[0]
     if not hits:
-        raise ValueError("%s is not a file, and the folders under %s do not contain %s.jsonl"
-                         % (arg, PROJECTS_DIR, arg))
-    raise ValueError("session id %s matches several transcripts: %s" % (arg, ", ".join(hits)))
+        raise ValueError("%s was not found: it is not a path to a file, and %s does not contain "
+                         "%s at any depth"
+                         % (arg, PROJECTS_DIR, "a file of that name" if arg == name else name))
+    raise ValueError("%s is the name of %d transcripts; pass one of them as a path: %s"
+                     % (name, len(hits), ", ".join(hits)))
 
 
 DECODER = json.JSONDecoder()
@@ -1537,7 +1572,9 @@ def interval_table(intervals, renderer, rendered, contained_in, live_in_context,
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("jsonl", help="the session or worker transcript, or a session id")
+    ap.add_argument("jsonl", help="the session's or worker's transcript: a path, or its file name "
+                                  "under ~/.claude/projects (a session id or agent-ID, with or "
+                                  "without .jsonl)")
     ap.add_argument("out", help="output path")
     ap.add_argument("--scope", choices=("main", "sidechain"), default="main",
                     help="main: a main session's transcript; sidechain: a worker's transcript")

@@ -9,7 +9,7 @@ when_to_use: Use it after a compaction, when you need exact earlier content such
 `extract.py` renders the conversation in a transcript, cut into compaction intervals, and reports what each interval is and where it is in the output. The `pseudocompact` plugin in this folder adds `/pseudocompact`, which replaces the live context with such a rendering through Claude Code's own compaction, or with `--no-cut` adds the rendering to the context. Its `pseudocompact.py` does the same to the transcript of a session or subagent that is not running.
 
 ## Rendering a transcript
-The compaction note "read the full transcript at: `<path>.jsonl`" names the main session's transcript. A worker's transcript is `<session-id>/subagents/agent-<id>.jsonl` beside it, or `<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` for a workflow's agent.
+The compaction note "read the full transcript at: `<path>.jsonl`" names the main session's transcript. A worker's transcript is `<session-id>/subagents/agent-<id>.jsonl` beside it, or `<session-id>/subagents/workflows/<workflow>/agent-<id>.jsonl` for a workflow's agent. `extract.py` and `pseudocompact.py` take a transcript as a path, or as its file name under `~/.claude/projects` with or without `.jsonl`: a session id, or `agent-<id>`, which they find in those folders. A file name that two transcripts have is refused with both paths; pass one of them.
 
 ```
 # What the live context lacks, read back by the conversation itself

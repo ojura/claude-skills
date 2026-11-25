@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "extract.py"
@@ -1138,6 +1139,97 @@ class ForkPointTests(unittest.TestCase):
         self.assertEqual(head["fork"]["after"], "main answer that the fork saw last")
         self.assertIn("were not in the worker's context", head["note"])
         self.assertIn("fork point: message m2 of the parent session sess-1, at ", completed.stdout)
+
+
+class ResolveTranscriptTests(unittest.TestCase):
+    """resolve_transcript() under a projects folder with one session, one worker in its
+    subagents folder and one worker in a workflow's folder."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.projects = Path(os.path.realpath(directory.name))
+        patched = mock.patch.object(extract, "PROJECTS_DIR", str(self.projects))
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.session = self.file("-tmp/sess-1.jsonl")
+        self.worker = self.file("-tmp/sess-1/subagents/agent-a1.jsonl")
+        self.workflow_worker = self.file("-tmp/sess-1/subagents/workflows/wf_1/agent-a2.jsonl")
+
+    def file(self, relative, text="{}\n"):
+        path = self.projects / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_a_path_to_a_file_is_returned_as_given(self):
+        self.assertEqual(extract.resolve_transcript(str(self.worker)), str(self.worker))
+
+    def test_a_session_id_resolves_with_and_without_the_suffix(self):
+        self.assertEqual(extract.resolve_transcript("sess-1"), str(self.session))
+        self.assertEqual(extract.resolve_transcript("sess-1.jsonl"), str(self.session))
+
+    def test_a_workers_file_name_resolves_in_the_subagents_folder_and_in_a_workflows_folder(self):
+        self.assertEqual(extract.resolve_transcript("agent-a1.jsonl"), str(self.worker))
+        self.assertEqual(extract.resolve_transcript("agent-a1"), str(self.worker))
+        self.assertEqual(extract.resolve_transcript("agent-a2.jsonl"), str(self.workflow_worker))
+
+    def test_a_link_and_the_file_it_points_to_are_one_transcript(self):
+        link = self.projects / "-tmp" / "subagents" / "agent-a1.jsonl"
+        link.parent.mkdir()
+        link.symlink_to(self.worker)
+        self.assertEqual(extract.resolve_transcript("agent-a1.jsonl"), str(self.worker))
+
+    def test_a_file_reached_through_a_linked_folder_is_found_once_at_its_own_path(self):
+        other = self.projects / "-tmp" / "sess-2"
+        other.mkdir()
+        (other / "subagents").symlink_to(self.worker.parent, target_is_directory=True)
+        self.assertEqual(extract.resolve_transcript("agent-a1.jsonl"), str(self.worker))
+
+    def test_a_folder_linked_to_one_that_contains_it_ends_the_walk(self):
+        (self.worker.parent / "loop").symlink_to(self.projects, target_is_directory=True)
+        self.assertEqual(extract.resolve_transcript("agent-a1.jsonl"), str(self.worker))
+
+    def test_a_link_whose_file_is_gone_is_not_a_transcript(self):
+        (self.projects / "-tmp" / "gone.jsonl").symlink_to(self.projects / "missing.jsonl")
+        deeper = self.file("-tmp/sess-1/subagents/gone.jsonl")
+        self.assertEqual(extract.resolve_transcript("gone"), str(deeper))
+
+    def test_a_name_that_two_files_have_is_refused_with_both_paths(self):
+        second = self.file("-tmp/sess-1/subagents/workflows/wf_1/agent-a1.jsonl", "{\"other\": 1}\n")
+        with self.assertRaises(ValueError) as raised:
+            extract.resolve_transcript("agent-a1")
+        self.assertEqual(str(raised.exception),
+                         "agent-a1.jsonl is the name of 2 transcripts; pass one of them as a "
+                         "path: %s, %s" % (self.worker, second))
+
+    def test_a_session_in_two_project_folders_is_refused(self):
+        self.file("-home/sess-1.jsonl")
+        with self.assertRaisesRegex(ValueError, r"sess-1\.jsonl is the name of 2 transcripts"):
+            extract.resolve_transcript("sess-1")
+
+    def test_a_session_transcript_is_found_before_a_deeper_file_of_the_same_name(self):
+        self.file("-tmp/sess-1/subagents/sess-1.jsonl")
+        self.assertEqual(extract.resolve_transcript("sess-1"), str(self.session))
+
+    def test_the_message_for_a_name_that_is_not_found_states_it_once(self):
+        cases = {
+            "agent-a9.jsonl": "a file of that name",
+            "agent-a9": "agent-a9.jsonl",
+            "some/folder/agent-a9.jsonl": "agent-a9.jsonl",
+        }
+        for argument, searched_for in cases.items():
+            with self.subTest(argument=argument):
+                with self.assertRaises(ValueError) as raised:
+                    extract.resolve_transcript(argument)
+                self.assertEqual(str(raised.exception),
+                                 "%s was not found: it is not a path to a file, and %s does not "
+                                 "contain %s at any depth"
+                                 % (argument, self.projects, searched_for))
+
+    def test_an_empty_name_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "the transcript's name is empty"):
+            extract.resolve_transcript("")
 
 
 if __name__ == "__main__":
