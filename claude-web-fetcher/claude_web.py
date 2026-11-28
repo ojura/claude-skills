@@ -27,12 +27,25 @@ BASE = "https://claude.ai"
 
 @dataclass
 class FileRef:
+    """One file a conversation refers to. `kind` says where it came from:
+
+    upload           a file the user attached (blob or document); `path` is its file uuid
+    image            an image the user pasted or attached; `path` is its file uuid
+    assistant_file   a file claude.ai attached to an assistant message; `path` is its file uuid
+    delivered        a file the model sent with SendUserFile; `path` is the sandbox path it was
+                     sent from. The same path is often sent several times, once per revision,
+                     and each send has its own file uuid, so `created_at` orders the versions.
+    wiggle           a present_files output; `path` is its /mnt/user-data/outputs/... path
+
+    `file_uuid` is set for every kind except wiggle."""
     name: str
     path: str
-    kind: str  # "wiggle" or "upload"
+    kind: str
     conversation_uuid: str
     message_uuid: str = ""
     size: int = 0
+    file_uuid: str = ""
+    created_at: str = ""
 
 
 def _to_iso(d, end=False):
@@ -360,34 +373,59 @@ class ClaudeWeb:
 
     # --- Files ---
 
-    def find_files(self, conversation_uuid: str) -> list[FileRef]:
-        convo = self.get_conversation(conversation_uuid)
+    def find_files(self, conversation_uuid: str, convo: dict | None = None) -> list[FileRef]:
+        """List the files in a conversation, on every branch of its tree. Pass `convo` (the
+        result of get_conversation) to skip fetching it again."""
+        convo = convo or self.get_conversation(conversation_uuid)
         files: list[FileRef] = []
         seen = set()
 
         for msg in convo.get("chat_messages", []):
             msg_uuid = msg.get("uuid", "")
+            created = msg.get("created_at", "")
 
             for f in msg.get("files", []):
-                # live convos tag uploads file_kind in {blob,document}; export-shaped files[] omit
-                # file_kind entirely (just {file_uuid,file_name}) -> treat a kind-less entry as an upload
-                if f.get("file_kind") in ("blob", "document") or ("file_kind" not in f and f.get("file_uuid")):
-                    fid = f.get("file_uuid") or f.get("uuid", "")
-                    if ("upload", fid) in seen:
-                        continue
-                    seen.add(("upload", fid))
-                    files.append(FileRef(
-                        name=f.get("file_name", ""),
-                        path=fid,
-                        kind="upload",
-                        conversation_uuid=conversation_uuid,
-                        message_uuid=msg_uuid,
-                        size=f.get("size_bytes", 0),
-                    ))
+                # Live conversations tag each entry with file_kind blob, document or image. The
+                # export's files[] holds only {file_uuid, file_name}, so a kind-less entry counts
+                # as an upload.
+                fk = f.get("file_kind")
+                if not (fk in ("blob", "document", "image") or (fk is None and f.get("file_uuid"))):
+                    continue
+                fid = f.get("file_uuid") or f.get("uuid", "")
+                if fid in seen:
+                    continue
+                seen.add(fid)
+                kind = ("assistant_file" if msg.get("sender") == "assistant"
+                        else "image" if fk == "image" else "upload")
+                files.append(FileRef(
+                    name=f.get("file_name", ""),
+                    path=fid,
+                    kind=kind,
+                    conversation_uuid=conversation_uuid,
+                    message_uuid=msg_uuid,
+                    size=f.get("size_bytes") or 0,
+                    file_uuid=fid,
+                    created_at=f.get("created_at") or created,
+                ))
 
             for block in msg.get("content", []):
                 if not isinstance(block, dict):
                     continue
+                # SendUserFile results list what they sent in file_deliveries: [{file_uuid, path}]
+                for d in block.get("file_deliveries") or []:
+                    fid = d.get("file_uuid", "")
+                    if not fid or fid in seen:
+                        continue
+                    seen.add(fid)
+                    files.append(FileRef(
+                        name=d.get("path", "").rsplit("/", 1)[-1],
+                        path=d.get("path", ""),
+                        kind="delivered",
+                        conversation_uuid=conversation_uuid,
+                        message_uuid=msg_uuid,
+                        file_uuid=fid,
+                        created_at=created,
+                    ))
                 if block.get("type") == "tool_result" and block.get("name") == "present_files":
                     for resource in block.get("content", []):
                         if resource.get("type") != "local_resource":
@@ -406,6 +444,14 @@ class ClaudeWeb:
 
         return files
 
+    def file_contents(self, file_uuid: str) -> bytes:
+        """The original bytes of a file claude.ai stores under a file uuid: uploads, pasted
+        images, images inside tool results, SendUserFile deliveries and assistant message
+        files. This is the endpoint claude.ai's own download button uses for Files API files.
+        /api/{org}/files/{uuid}/preview differs: it returns 404 for Files API files and a
+        smaller WebP re-encoding of an image."""
+        return self._get(f"/api/organizations/{self.org_id}/files/{file_uuid}/contents")
+
     def download_file(self, ref: FileRef) -> bytes:
         if ref.kind == "wiggle":
             path_param = urllib.parse.quote(ref.path)
@@ -416,14 +462,19 @@ class ClaudeWeb:
             zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
             names = zf.namelist()
             return zf.read(names[0]) if len(names) == 1 else zip_bytes
-        # upload: prefer the files asset endpoint; fall back to the live VM mount if it purged.
-        # The /files/{uuid}/preview asset store drops user uploads after a while (404); the
-        # /mnt/user-data mount persists, so download-file still reads them (claude.ai sanitizes
-        # the on-mount filename, spaces -> underscores).
         try:
-            return self._get(f"/api/{self.org_id}/files/{ref.path}/preview")
+            return self.file_contents(ref.file_uuid or ref.path)
         except Exception as e:
-            if "404" not in str(e):
+            if "404" not in str(e) or ref.kind not in ("upload", "image"):
+                raise
+        # An upload or image that /contents does not have: try the asset store's preview (for an
+        # image that is a smaller WebP), then, for an upload, the live VM mount, which keeps
+        # uploads after the asset store has deleted them (claude.ai sanitizes the on-mount
+        # filename, spaces -> underscores).
+        try:
+            return self._get(f"/api/{self.org_id}/files/{ref.file_uuid or ref.path}/preview")
+        except Exception as e:
+            if "404" not in str(e) or ref.kind != "upload":
                 raise
         last = None
         for nm in dict.fromkeys(n for n in (ref.name, (ref.name or "").replace(" ", "_")) if n):
@@ -472,7 +523,7 @@ class ClaudeWeb:
         yet (non-200). A 200 is the SINGLE-USE success that consumes the link, so it is
         terminal: a 200 carrying no URL raises (never re-poll a consumed link).
         Endpoint: POST /api/organizations/{org}/export_signed_url/{nonce}."""
-        r = self._post(f"/api/organizations/{self.org_id}/export_signed_url/{nonce}")
+        r = self._post(f"/api/organizations/{self.org_id}/export_signed_url/{nonce}?include_files=true")
         st = r["status"]
         if st != 200:
             body = r.get("body") or ""
@@ -503,24 +554,53 @@ class ClaudeWeb:
             time.sleep(interval)
         raise TimeoutError(f"export {nonce} not ready within {timeout}s")
 
-    def download_export(self, signed_url: str, dest) -> Path:
-        """Download the signed GCS url (public, no auth/Cloudflare) with plain urllib,
-        streamed to disk (full-content exports can be large)."""
+    @staticmethod
+    def _download_url(signed_url: str, dest: Path) -> Path:
+        """Stream a signed GCS url (public, no auth/Cloudflare) to disk with plain urllib."""
         import shutil
         if not signed_url.startswith("https://"):
             raise ValueError(f"refusing non-https download url: {signed_url[:80]}")
-        dest = Path(dest)
         with urllib.request.urlopen(signed_url, timeout=300) as r, open(dest, "wb") as f:
             shutil.copyfileobj(r, f)
         return dest
 
-    def export_account(self, dest, start_date=None, end_date=None, skip_files=True,
-                       timeout=900) -> Path:
-        """Scriptable end-to-end: trigger -> poll signed url -> download the zip to `dest`
-        (trigger/poll run in the real tab under CDP; only the download is browserless).
-        The zip's conversations.json carries thinking-block signatures (export-only)."""
+    def download_export(self, signed_url: str, dest_dir) -> list[Path]:
+        """Download an export into `dest_dir` and return the paths written.
+
+        The url export_signed_url returns for an export's nonce leads to a JSON part list,
+        saved as export-manifest.json: {"data_files": [{"category", "filename",
+        "export_url": "https://claude.ai/export/{org}/download/{part_nonce}"}, ...]}. Each
+        export_url is a claude.ai page; the page posts its part nonce to the same
+        export_signed_url endpoint and downloads the GCS zip it gets back, and this does the
+        same. The conversations part holds conversations.json. A url that leads straight to
+        a zip is saved as export.zip."""
+        dest_dir = Path(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        first = self._download_url(signed_url, dest_dir / "export-download.tmp")
+        with open(first, "rb") as fh:
+            is_zip = fh.read(2) == b"PK"         # a zip can be large; parse only the part list
+        man = None
+        if not is_zip:
+            try:
+                man = json.loads(first.read_bytes())
+            except (UnicodeDecodeError, ValueError):
+                pass
+        if not (isinstance(man, dict) and isinstance(man.get("data_files"), list)):
+            return [first.rename(dest_dir / "export.zip")]
+        paths = [first.rename(dest_dir / "export-manifest.json")]
+        for part in man["data_files"]:
+            part_nonce = part["export_url"].rstrip("/").rsplit("/", 1)[-1]
+            name = Path(part.get("filename") or f"{part_nonce}.zip").name
+            paths.append(self._download_url(self.poll_export(part_nonce, timeout=300), dest_dir / name))
+        return paths
+
+    def export_account(self, dest_dir, start_date=None, end_date=None, skip_files=True,
+                       timeout=900) -> list[Path]:
+        """Scriptable end-to-end: trigger -> poll signed url -> download every part into
+        `dest_dir` (trigger/poll run in the real tab under CDP; only the downloads are
+        browserless). conversations.json carries thinking-block signatures (export-only)."""
         nonce = self.trigger_export(start_date, end_date, skip_file_content=skip_files)
-        return self.download_export(self.poll_export(nonce, timeout=timeout), dest)
+        return self.download_export(self.poll_export(nonce, timeout=timeout), dest_dir)
 
 
 # --- Session key acquisition ---

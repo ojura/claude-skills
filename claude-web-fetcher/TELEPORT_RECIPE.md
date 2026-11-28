@@ -6,7 +6,7 @@ Four independent pieces, each through its own channel.
 
 ## 1. Messages + thinking (the conversation)
 
-- **Source:** the account data export. `POST /api/organizations/{org}/export_data` returns a `{nonce}`, `POST export_signed_url/{nonce}` turns that into a GCS zip, and the zip holds `conversations.json`. `claude_web.py` (`export_account`) does this. Only the export carries thinking-block `signature`s; every live read strips them.
+- **Source:** the account data export. `POST /api/organizations/{org}/export_data` returns a `{nonce}`, `POST export_signed_url/{nonce}` turns that into a signed GCS link to a JSON part list, and the same call on the `conversations` part's nonce gives the zip that holds `conversations.json`. `claude_web.py` (`export_account`) does this. Only the export carries thinking-block `signature`s; every live read strips them.
 - **Transform:** `bijection.py` `to_cc(convo)` -> a loadable CC session JSONL (verified to load + resume via `claude -p --resume`, across a feature matrix). It:
   - synthesizes the metadata CC needs (per-round `message.id`, `model`, `stop_reason`, `usage`, `requestId`, and the active-leaf `last-prompt`/`leafUuid`);
   - threads a single linear `parentUuid` spine in execution order through the role:user tool_result lines;
@@ -25,7 +25,7 @@ Four independent pieces, each through its own channel.
 ## 3. `/mnt/user-data`, inputs and presented outputs
 
 - **Bytes:** `download-file?path=/mnt/user-data/…` reads the whole mount off the live VM, uploads as well as presented outputs, by the same mechanism as any other absolute path. `find_files(conv)` supplies the index of what is there, and each entry is then fetched by its path. For wiggle outputs `FileRef.path` is already the `/mnt/user-data/outputs/…` path. For uploads `FileRef.path` is a uuid instead, and the file itself sits at `/mnt/user-data/uploads/<FileRef.name>`.
-- **Do not use `/files/{uuid}/preview` for uploads.** That asset store deletes them, so it starts returning 404 after a few weeks, and an export taken with `skip_files=True` has no bytes in it either. The VM mount keeps the file, so `download-file` still returns it. Tool-result images are the exception: they are not files on the mount, so `/files/{uuid}/preview` is the only way to get them.
+- **Do not use `/files/{uuid}/preview` for uploads.** That asset store deletes them, so it starts returning 404 after a few weeks, and an export taken with `skip_files=True` has no bytes in it either. The VM mount keeps the file, so `download-file` still returns it. Tool-result images are not files on the mount. `teleport.fetch_images` reads them from `/files/{uuid}/preview`, which returns a smaller WebP re-encoding; `ClaudeWeb.file_contents` (`/api/organizations/{org}/files/{uuid}/contents`) returns the original PNG.
 - The text of an uploaded document is also available as the `convert_document` output, or as `extracted_content` on the export's attachment.
 
 ## 4. Base environment

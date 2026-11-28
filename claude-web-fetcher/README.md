@@ -9,8 +9,10 @@ endpoints the claude.ai app itself uses.
 ## What it does
 
 - Lists your claude.ai conversations and reads full message trees.
-- Finds files in a conversation: both user uploads and sandbox-generated
-  artifacts (the "wiggle" files from `present_files` tool results).
+- Finds files in a conversation: user uploads and pasted images, files the
+  model sent with `SendUserFile`, files attached to assistant messages, and
+  sandbox-generated artifacts (the "wiggle" files from `present_files` tool
+  results).
 - Downloads those files to disk, unwrapping single-file zip responses
   automatically.
 - Lists Claude Code-web sessions and reads their event streams (user messages,

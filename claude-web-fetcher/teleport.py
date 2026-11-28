@@ -238,10 +238,12 @@ def hydrate_mnt(client, conv_uuid, cdir, org, skip_names=("claude_home.tar.gz",)
     for r in client.find_files(conv_uuid):
         if r.kind == "wiggle":
             cands = [r.path]                                 # already the /mnt/user-data/outputs/… path
-        else:
+        elif r.kind == "upload":
             nm = getattr(r, "name", None) or r.path          # upload: FileRef.path is a uuid
             names = list(dict.fromkeys([nm, nm.replace(" ", "_")]))   # mount name is sanitized
             cands = ["/mnt/user-data/uploads/" + n for n in names]
+        else:
+            continue                                         # copy uploads and present_files outputs only; other kinds are read by file uuid
         if os.path.basename(cands[0]) in skip_names:
             skipped += 1; continue
         got = False
