@@ -45,7 +45,7 @@ The helper uses `CLAUDE_CODE_SESSION_ID` to locate the session that owns the new
 
 For repeated work in a project, prepare one fresh GPT worker and give it a light grounding assignment: read the project instructions, locate the relevant files and learn the interfaces it will use. Resume that worker with `SendMessage` for later assignments on the same model. The initial grounding is paid for once; subsequent requests read the unchanged prefix from the prompt cache. GPT's long cache retention makes this useful across gaps between assignments.
 
-Keep the reusable grounding prefix light. The whole parent conversation or a worker's accumulated implementation history is not project grounding. If preparing children from it, use a dedicated worker that stopped after grounding: `--from-agent-id` copies the selected worker's entire recorded history.
+Keep the reusable grounding prefix light. The whole parent conversation or a worker's accumulated implementation history is not project grounding. If preparing children from it, use a dedicated worker that stopped after grounding: `--from-agent-id` copies the selected worker's entire recorded history, through its last message ("Caller selection" describes the output that reports this).
 
 For Claude workers, another pattern to test is one-hour caching for the grounding step, followed by five-minute caching for later work. Configure the TTL through the client's cache controls and check its usage counters after switching to establish that the grounding prefix is still being read from cache. Scope the TTL change to the intended worker; an environment setting shared by a process also affects its other in-process workers.
 
@@ -125,7 +125,15 @@ Use an explicit source when automatic detection is unavailable or ambiguous:
 
 Automatic selection stops with an error when the invocation ID is absent or malformed rather than guessing from unresolved calls. A manually entered helper command that omits the environment assignment must use one of the explicit source options. `--from-agent-name` must match exactly one metadata file. `--from-agent-id` is unambiguous.
 
-With an explicit worker source and `SUPER_SUBAGENT_INVOCATION_ID` set, `prepare` waits for the call record in the source's transcript as automatic selection does, up to `--caller-discovery-timeout`, and copies through the call once it appears. Without the variable, or when the record does not appear in that time, it copies through the end of the source's file. The output's `invocation_matched` says whether the copy ends with the call that created the child.
+With an explicit worker source and `SUPER_SUBAGENT_INVOCATION_ID` set, `prepare` looks for the call record in the source's transcript and in the main transcript, and waits for it as automatic selection does, up to `--caller-discovery-timeout`. It does not read other agents' transcripts. When the call is in the source's transcript, the copy ends with that call. When it is in the main transcript, the main conversation is preparing a child of the source, typically of a stopped grounding worker; the copy then ends with the source's last message, and `prepare` returns as soon as it has found the call. Without the variable, or when the call is not found in that time (as when another agent prepares the child), the copy also ends with the source's last message.
+
+The output says where the copy ends and where the call was found:
+
+- `copy_ends_with`: "the prepare call that created the child", "the source's last message", or, for a child of the main conversation with an explicit boundary, the main record it ends with;
+- `copy_end_uuid`: the uuid of the copied record that the child's own records chain from;
+- `prepare_call_in`: `source`, `main`, "not found in the source's or the main transcript within the discovery wait", or "not looked for" when the variable is not set.
+
+For a child of a stopped worker, "the source's last message" is the expected end: check that `copy_end_uuid` is the worker's last message, for example its final report.
 
 ## Fork another worker
 

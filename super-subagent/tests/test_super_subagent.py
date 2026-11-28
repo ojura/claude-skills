@@ -1874,7 +1874,8 @@ class SuperSubagentTest(unittest.TestCase):
         elapsed = time.monotonic() - started
 
         self.assertGreaterEqual(elapsed, 0.55)
-        self.assertTrue(result["invocation_matched"])
+        self.assertEqual(result["copy_ends_with"], "the prepare call that created the child")
+        self.assertEqual(result["prepare_call_in"], "source")
         self.assertEqual(result["answered_tool_use_ids"], ["call_active"])
 
     def test_explicit_source_without_its_call_record_is_copied_through_eof_after_the_wait(self):
@@ -1891,9 +1892,77 @@ class SuperSubagentTest(unittest.TestCase):
         copied = [json.loads(line) for line in Path(result["jsonl"]).read_text(encoding="utf-8").splitlines()]
 
         self.assertGreaterEqual(elapsed, 0.25)
-        self.assertFalse(result["invocation_matched"])
+        self.assertEqual(result["copy_ends_with"], "the source's last message")
+        self.assertEqual(result["prepare_call_in"], "not found in the source's or the main transcript within the discovery wait")
         self.assertEqual(result["answered_tool_use_ids"], [])
         self.assertIn(records[-2]["uuid"], [record.get("uuid") for record in copied])
+
+    def main_prepare_call(self, command):
+        """The main conversation's record of a Bash call that runs prepare."""
+        return {
+            "type": "assistant",
+            "uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "parentUuid": "parent-root-uuid",
+            "timestamp": time.time(),
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "call_prepare_main", "name": "Bash",
+                 "input": {"command": invocation_command(command)}}]},
+        }
+
+    def test_child_of_a_stopped_worker_prepared_by_main_ends_with_the_workers_last_message(self):
+        source_id = "asource-fork-0123456789abcdef"
+        records = self.source_fork_records(source_id)[:-1]   # the worker stopped before any prepare call
+        self.write_source_agent(source_id, records)
+        self.write_parent([
+            {"type": "user", "uuid": "parent-root-uuid", "parentUuid": None},
+            self.main_prepare_call(
+                "python3 super_subagent.py prepare 'Continue the source fork' --from-agent-id " + source_id),
+        ])
+        last_message = [r for r in records if r.get("type") in {"user", "assistant"} and r.get("agentId") == source_id][-1]
+        started = time.monotonic()
+        with self.caller_environment():
+            result = super_subagent.prepare_agent(
+                self.worker_prepare_args(from_agent_id=source_id, caller_discovery_timeout=3.0)
+            )
+        elapsed = time.monotonic() - started
+
+        # Found in the main transcript, so the helper does not wait out the timeout for a record in the
+        # worker's transcript that would never appear.
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(result["copy_ends_with"], "the source's last message")
+        self.assertEqual(result["copy_end_uuid"], last_message["uuid"])
+        self.assertEqual(result["prepare_call_in"], "main")
+        self.assertEqual(result["answered_tool_use_ids"], [])
+
+    def test_call_in_another_agents_transcript_is_not_read(self):
+        source_id = "asource-fork-0123456789abcdef"
+        records = self.source_fork_records(source_id)[:-1]
+        self.write_source_agent(source_id, records)
+        other_id = "aother-worker-0123456789abcdef"
+        other_call = dict(self.main_prepare_call(
+            "python3 super_subagent.py prepare 'Continue the source fork' --from-agent-id " + source_id))
+        other_call.update({"isSidechain": True, "agentId": other_id})
+        self.write_source_agent(other_id, [other_call], name="other-worker")
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        with self.caller_environment():
+            result = super_subagent.prepare_agent(
+                self.worker_prepare_args(from_agent_id=source_id, caller_discovery_timeout=0.3)
+            )
+
+        self.assertEqual(result["copy_ends_with"], "the source's last message")
+        self.assertTrue(result["prepare_call_in"].startswith("not found"))
+
+    def test_explicit_source_without_invocation_id_reports_that_no_call_was_looked_for(self):
+        source_id = "asource-fork-0123456789abcdef"
+        records = self.source_fork_records(source_id)[:-1]
+        self.write_source_agent(source_id, records)
+        self.write_parent([{"type": "user", "uuid": "parent-root-uuid", "parentUuid": None}])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(super_subagent.CALLER_INVOCATION_ENV, None)
+            result = super_subagent.prepare_agent(self.worker_prepare_args(from_agent_id=source_id))
+
+        self.assertEqual(result["copy_ends_with"], "the source's last message")
+        self.assertTrue(result["prepare_call_in"].startswith("not looked for"))
 
     def test_command_detection_requires_an_executed_prepare_command(self):
         description = "Review the caller"

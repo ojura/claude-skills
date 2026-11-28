@@ -119,6 +119,9 @@ class CallerSelection(NamedTuple):
     invocation: PrepareInvocation | None
     copy: CopiedHistory | None = None
     main_reference: tuple[str, dict[str, Any]] | None = None
+    # For an explicit worker source whose transcript lacks the prepare call: "main" when the call
+    # is in the main transcript.
+    caller: str | None = None
 
 
 def description_slug(description: str) -> str:
@@ -1437,6 +1440,47 @@ def settled_invocations(
         time.sleep(min(CALLER_DISCOVERY_POLL_INTERVAL_SECONDS, remaining))
 
 
+def main_prepare_invocations(
+    parent_jsonl: Path,
+    description: str,
+    invocation_id: str | None,
+    started_after: float,
+) -> list[PrepareInvocation]:
+    """The prepare call with this invocation id in the main transcript. A transcript that cannot be
+    read gives none: it only tells who the caller is."""
+    try:
+        return active_prepare_invocations(parent_jsonl, None, description, invocation_id, started_after)
+    except (OSError, UsageError):
+        return []
+
+
+def copy_end_report(args: argparse.Namespace, selection: CallerSelection) -> dict[str, Any]:
+    """Where the child's copy of its source ends, and where the prepare call was found, for the output.
+
+    A child of a stopped worker that the main conversation or another agent prepares ends with the
+    worker's last message, since its prepare call is not in the worker's transcript."""
+    call = "the prepare call that created the child"
+    if selection.source_id is None:
+        if selection.main_reference is not None:
+            boundary = ("the main record that --parent-last-uuid gives" if args.parent_last_uuid
+                        else "the main conversation's last complete record")
+            return {"copy_ends_with": boundary, "copy_end_uuid": selection.main_reference[0]}
+        return {"copy_ends_with": call, "copy_end_uuid": selection.invocation.assistant_uuid,
+                "prepare_call_in": "main"}
+    if selection.invocation is not None:
+        return {"copy_ends_with": call, "copy_end_uuid": selection.invocation.assistant_uuid,
+                "prepare_call_in": "source"}
+    if caller_invocation_id() is None:
+        where = f"not looked for: {CALLER_INVOCATION_ENV} is not set"
+    elif selection.caller is not None:
+        where = selection.caller
+    else:
+        where = "not found in the source's or the main transcript within the discovery wait"
+    return {"copy_ends_with": "the source's last message",
+            "copy_end_uuid": selection.copy.boundary_uuid if selection.copy else None,
+            "prepare_call_in": where}
+
+
 def discover_prepare_caller(
     args: argparse.Namespace,
     parent_jsonl: Path,
@@ -1454,14 +1498,29 @@ def discover_prepare_caller(
         # An explicit source: --from-agent-id or --from-agent-name.
         source_id, source_path = selected
         invocation_id = caller_invocation_id()
+        started_wall = time.time()
+        caller = None
 
         def scan_source() -> list[PrepareInvocation]:
             return active_prepare_invocations(source_path, source_id, args.description, invocation_id, None)
 
-        # With the invocation id, wait for the call record as automatic detection does, so that the copy
-        # ends with the call that created the child; without it there is no call to wait for.
-        invocations = (settled_invocations(scan_source, caller_discovery_timeout(args))
-                       if invocation_id is not None else scan_source())
+        def scan_callers() -> list[PrepareInvocation]:
+            # The call record is in the caller's transcript: the source's own, or the main
+            # transcript when the main conversation prepares a child of a stopped worker. Other
+            # agents' transcripts are not read; a call made by another agent counts as not found.
+            return scan_source() or main_prepare_invocations(
+                parent_jsonl, args.description, invocation_id,
+                started_wall - CALLER_INVOCATION_MAX_AGE_SECONDS,
+            )
+
+        # With the invocation id, wait for the call record as automatic detection does. The copy ends
+        # with the call only when the source made it; without the id there is no call to look for.
+        found = (settled_invocations(scan_callers, caller_discovery_timeout(args))
+                 if invocation_id is not None else scan_source())
+        invocations = [invocation for invocation in found if invocation.source_id == source_id]
+        elsewhere = [invocation for invocation in found if invocation.source_id != source_id]
+        if not invocations and elsewhere:
+            caller = elsewhere[0].source_id or "main"
         if len(invocations) > 1:
             raise UsageError(f"multiple active prepare invocations in {source_path}")
         invocation = invocations[0] if invocations else None
@@ -1480,7 +1539,7 @@ def discover_prepare_caller(
             if last_message is None:
                 raise UsageError(f"source agent {source_id} has no sidechain messages")
             history = CopiedHistory(records, last_message["uuid"], last_message, 0, [])
-        return CallerSelection(source_id, source_path, invocation, history)
+        return CallerSelection(source_id, source_path, invocation, history, caller=caller)
 
     invocation_id = caller_invocation_id(required=True)
     timeout = caller_discovery_timeout(args)
@@ -1671,11 +1730,9 @@ def prepare_agent(args: argparse.Namespace) -> dict[str, Any]:
     directive = read_directive(args)
     subagents_directory = parent_jsonl.parent / session_id / "subagents"
     selection = discover_prepare_caller(args, parent_jsonl, subagents_directory)
-    # Whether the copy ends with the call that created the child; without it, it ends at the explicit
-    # boundary or at the end of the source's file.
-    matched = {"invocation_matched": selection.invocation is not None}
+    copy_end = copy_end_report(args, selection)
     if selection.source_id is None:
-        return {**prepare_main_agent(args, selection, directive), **matched}
+        return {**prepare_main_agent(args, selection, directive), **copy_end}
     if args.parent_last_uuid:
         raise UsageError("--parent-last-uuid is valid only when preparing from main")
     if selection.copy is None:
@@ -1686,7 +1743,7 @@ def prepare_agent(args: argparse.Namespace) -> dict[str, Any]:
         selection.transcript,
         selection.copy,
         directive,
-    ), **matched}
+    ), **copy_end}
 
 
 def read_directive(args: argparse.Namespace) -> str:
