@@ -51,8 +51,8 @@ subagents):
   (7,543 recorded rows that are events, every adjacent pair in order).
 - A worker line's timestamp is its event's payload timestamp. A claude.ai message written as a
   user line has a timestamp within 21 ms of the event's received_at (6 recorded); one written
-  as a queued attachment has a timestamp between the event's payload timestamp and its
-  created_at (4 recorded, 36 to 43 ms before created_at). Recorded timestamps have the form
+  as a queued attachment has a timestamp from the event's payload timestamp to 50 ms after its
+  created_at (4 recorded, 36 to 43 ms after created_at). Recorded timestamps have the form
   2026-11-27T11:17:27.100Z.
 - Lines other than attachments appear in the order they were written: across the recorded rows
   no such line is more than 0.183 s earlier than a line before it, and the checker allows 0.5 s
@@ -119,7 +119,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import layout, stream
 
 TIME_SLACK = 0.5          # seconds; see the docstring
-CLIENT_LINE_SLACK = 0.05  # seconds between a claude.ai user line's timestamp and received_at
+CLIENT_LINE_SLACK = 0.05  # seconds a claude.ai line's timestamp may differ from received_at, or follow a queued attachment's created_at
 TS_FORM = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
 LINE_SUBTYPES = ("compact_boundary", "informational", "model_refusal_no_fallback")
 # Event payload field -> the transcript field that holds the same value. The recorded rows hold
@@ -645,7 +645,7 @@ def check_line(R, rep, required, agent, o, u, k, label, n):
         if k == "queued":
             lo, hi = when(p.get("timestamp")) or when(e["created"]), when(e["created"]) + CLIENT_LINE_SLACK
             if not (lo - 0.001 <= t <= hi):
-                rep("WRONG TIMESTAMP", label, n, o["uuid"], f"{ts}, expected between the payload timestamp and created_at {e['created']}")
+                rep("WRONG TIMESTAMP", label, n, o["uuid"], f"{ts}, expected from the payload timestamp to 50 ms after created_at {e['created']}")
         elif abs(t - when(e["received"])) > CLIENT_LINE_SLACK:
             rep("WRONG TIMESTAMP", label, n, o["uuid"], f"{ts}, received_at {e['received']}")
     elif p.get("timestamp"):
