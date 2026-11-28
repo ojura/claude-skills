@@ -9,6 +9,10 @@ character other than a letter or digit replaced by "-".
 
 Session and agent ids come from the server, so they are checked before they become part of
 a path: an id may hold only letters, digits, "-" and "_".
+
+The transcript lines GET /v1/code/sessions/{id}/teleport-events returns are kept in the dump
+directory at recorded_lines(<dir>); session_events.py writes the file, and
+session_transcripts.py and verify_transcripts.py read it.
 """
 import os
 import re
@@ -23,6 +27,10 @@ def checked_id(value, what="id"):
     if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ValueError(f"{what} {value!r} cannot be used in a path")
     return value
+
+
+def recorded_lines(d):
+    return os.path.join(d, "teleport-events.jsonl")
 
 
 def slug(cwd):

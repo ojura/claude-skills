@@ -484,7 +484,7 @@ for agent, items in threads.items():
 # --- recorded lines ---------------------------------------------------------------------------
 
 recorded = collections.defaultdict(list)
-tp = os.path.join(d, "teleport-events.jsonl")
+tp = layout.recorded_lines(d)
 if os.path.exists(tp):
     with open(tp) as f:
         for raw in f:

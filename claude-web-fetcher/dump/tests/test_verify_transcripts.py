@@ -46,8 +46,10 @@ def identity(b):
 
 def prepare(src, d, recorded=True):
     os.makedirs(d)
-    for f in INPUTS + (("teleport-events.jsonl",) if recorded else ()):
+    for f in INPUTS:
         os.symlink(os.path.realpath(os.path.join(src, f)), os.path.join(d, f))
+    if recorded:
+        os.symlink(os.path.realpath(layout.recorded_lines(src)), layout.recorded_lines(d))
     shutil.copytree(os.path.join(src, "container"), os.path.join(d, "container"), symlinks=False)
 
 
@@ -225,7 +227,7 @@ def test_recorded(src, scratch):
     for f in INPUTS:
         os.symlink(os.path.realpath(os.path.join(src, f)), os.path.join(d, f))
     rows = collections.defaultdict(list)
-    for r in stream.read_events(os.path.join(src, "teleport-events.jsonl")):
+    for r in stream.read_events(layout.recorded_lines(src)):
         rows[r.get("session_agent_id") or ""].append(r["payload"])
     sys.path.insert(0, os.path.dirname(CHECKER))
     import verify_transcripts as V

@@ -118,7 +118,7 @@ with ClaudeWeb() as c:
             cursor = r.get("next_cursor")
             if not cursor or not r.get("data"):
                 break
-    write_atomic(os.path.join(d, "teleport-events.jsonl"), rows)
+    write_atomic(layout.recorded_lines(d), rows)
     print("teleport-events rows", len(rows), "of which subagents'",
           sum(1 for x in rows if x.get("session_agent_id")), flush=True)
 

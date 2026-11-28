@@ -118,7 +118,6 @@ import sys, os, re, json, bisect, argparse, collections, datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import layout, stream
 
-RECORDED_FILE = "teleport-events.jsonl"
 TIME_SLACK = 0.5          # seconds; see the docstring
 CLIENT_LINE_SLACK = 0.05  # seconds between a claude.ai user line's timestamp and received_at
 TS_FORM = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
@@ -242,7 +241,7 @@ class Records:
             self.cm = {m["uuid"]: m for m in c["chat_messages"]}
             self.leaf = c.get("current_leaf_message_uuid")
         self.recorded = None
-        rp = os.path.join(d, RECORDED_FILE)
+        rp = layout.recorded_lines(d)
         if os.path.exists(rp):
             self.recorded = collections.defaultdict(list)
             for row in stream.read_events(rp):
@@ -816,7 +815,7 @@ def check_fork_ref(R, rep, agent, sub_lines, main, label):
 def check(d, rep):
     R = Records(d)
     if R.recorded is None:
-        rep.unchecked[f"recorded-line checks: {RECORDED_FILE} is missing (session_events.py writes it)"] += 1
+        rep.unchecked[f"recorded-line checks: {os.path.basename(layout.recorded_lines(d))} is missing (session_events.py writes it)"] += 1
     required = learn_required(R)
     if R.session_id is None or R.first_cwd is None:
         rep("STREAM WITHOUT A SESSION ID OR INIT", d, None, "session")
