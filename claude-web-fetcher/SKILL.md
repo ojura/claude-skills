@@ -146,7 +146,11 @@ Put the output in its own new directory, and run the scripts from `dump/` with `
    including the subagents' work, which the claude.ai conversation does not contain), then
    `session_thinking.py <dir>` matches each claude.ai thinking block to its event and
    writes `thinking.json` (signature, event text, and whether that text only repeats the
-   summary titles).
+   summary titles). `session_transcripts.py <dir>` splits the events into the transcript
+   files Claude Code keeps in the container, under `<dir>/container/root/.claude/projects/
+   <slug>/`: `<session_id>.jsonl` and `<session_id>/subagents/agent-<id>.jsonl` with
+   `agent-<id>.meta.json`. Its docstring lists which fields come from the events unchanged
+   and which are derived or left out.
 5. `render.py <dir>` writes `transcript.md` (root to the active leaf) and `branches.md`
    (every other message), with links both ways at each branch point, and the signatures
    from `thinking.json` in collapsed sections.
