@@ -146,6 +146,7 @@ class CommandTests(unittest.TestCase):
             "--everything": "--everything is not an option of /pseudocompact.",
             "--truncate --topics user": "--truncate writes only a notice",
             "--keep-fork-point": "--keep-fork-point goes with --agent.",
+            "--force": "--force goes with --agent.",
             "--agent a1 --move-fork-point --keep-fork-point":
                 "--move-fork-point and --keep-fork-point do not go together.",
             "--last two": "--last takes a whole number, not two.",
@@ -752,6 +753,29 @@ class WriteTests(unittest.TestCase):
         self.write_file(path, records)
         code, out = self.run_cli(self.SESSION, "--agent", "aw5")
         self.assertEqual(code, 0, out)
+
+    def test_force_writes_despite_the_findings_and_lists_each_one(self):
+        # A worker that wrote just now and whose background work has not reported back.
+        self.main_session()
+        started = "Command running in background with ID: bx7. Output is being written to: x"
+        path = self.agent_file("agent-aw7.jsonl", self.worker_records(
+            "aw7", self.call("w2", "w1", "aw7", "c1", command="ctest", run_in_background=True),
+            self.result("w3", "w2", "aw7", "c1", started)), written=self.now_stamp())
+        size = path.stat().st_size
+        code, out = self.run_cli(self.SESSION, "--agent", "aw7")
+        self.assertEqual(code, 1)
+        self.assertIn("stop that work first, or give --force to write anyway.", out)
+        self.assertEqual(path.stat().st_size, size)
+        code, out = self.run_cli(self.SESSION, "--agent", "aw7", "--force", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.startswith("Dry run, nothing written"), out)
+        self.assertEqual(path.stat().st_size, size)
+        code, out = self.run_cli(self.SESSION, "--agent", "aw7", "--force")
+        self.assertEqual(code, 0, out)
+        self.assertGreater(path.stat().st_size, size)
+        self.assertIn("warning (--force): agent aw7 started background work that has not "
+                      "reported back (tool call c1, task bx7)", out)
+        self.assertIn("warning (--force): agent aw7 last wrote to its transcript", out)
 
     def test_the_undo_line_holds_only_while_nothing_was_appended(self):
         self.main_session()

@@ -64,7 +64,8 @@ Usage:
         [--intervals LIST] [--last N] [--cap 300] [--meta stub|drop|keep] [--budget TOKENS]
         [--dry-run]
     python3 pseudocompact.py <session id | SESSION.jsonl | agent-ID.jsonl> --write [--agent ID]
-        [--auto-fork-point | --move-fork-point | --keep-fork-point] [--json] [the options above]
+        [--auto-fork-point | --move-fork-point | --keep-fork-point] [--force] [--json]
+        [the options above]
     python3 pseudocompact.py <session id> --command=WORDS --answerer=yes|no
         [--budget TOKENS --free TOKENS --limit TOKENS]
 """
@@ -145,6 +146,9 @@ COMMAND_OPTIONS = (
                               "conversation to the parent's newest message", None),
     ("--keep-fork-point", None, "with --agent, for a fork: leave the end of its inherited "
                                 "conversation where it is", None),
+    ("--force", None, "with --agent: write although the agent may still be running, or may be "
+                      "resumed by background work it started; the answer lists each finding it "
+                      "overrode", None),
     ("--topics", "LIST", "what to render, comma-separated: user, assistant, thinking, tool-calls, "
                          "tool-call-descr, tool-results, or all (default: user,assistant,"
                          "tool-call-descr)", ("list", extract.TOPICS + ("all",))),
@@ -794,44 +798,61 @@ def write(a, topics, words, ranges, target):
     leaf = path[-1]
     session_id = leaf.get("sessionId") or ""
 
-    # The records go only into a transcript that is not running: a running session keeps its
-    # context in memory, so it would not read them, and it goes on appending to the file.
+    # The records go into a transcript that is not running: a running session keeps its context
+    # in memory, so it would not read them, and it goes on appending to the file. A worker runs
+    # on its context in memory and appends to its file, so it must have stopped. Work it started
+    # in the background resumes it when it reports back, even after its run finished; and a
+    # worker that wrote within TOOL_CALL_LIMIT_S may be waiting on a tool call or on the model's
+    # next response, whether or not its newest call has a result. Each of these findings stops
+    # the write; --force writes anyway, and the report lists each finding it overrode.
+    overridden = []
+
+    def refused(finding, advice):
+        if getattr(a, "force", False):
+            overridden.append(finding)
+            return None
+        return {"ok": False, "message": "Not written: %s %s, or give --force to write anyway."
+                                        % (finding, advice)}
+
     if not sidechain:
         pids = running_sessions(session_id)
         if pids:
-            return {"ok": False, "message": (
-                "Not written: session %s runs in process %s, which keeps its context in memory. "
-                "Run /pseudocompact in it instead, or end it first."
-                % (session_id, ", ".join(map(str, pids))))}
-    # A worker runs on its context in memory and appends to its file, so it must have stopped.
-    # Work it started in the background resumes it when it reports back, even after its run
-    # finished; and a worker that wrote within TOOL_CALL_LIMIT_S may be waiting on a tool call
-    # or on the model's next response, whether or not its newest call has a result.
+            refusal = refused("session %s runs in process %s, which keeps its context in memory."
+                              % (session_id, ", ".join(map(str, pids))),
+                              "Run /pseudocompact in it instead, or end it first")
+            if refusal:
+                return refusal
     if sidechain:
         background = background_work(objs, extract.in_sidechain)
         if background:
-            return {"ok": False, "message": (
-                "Not written: agent %s started background work that has not reported back (%s). "
-                "Its notification resumes the agent, which then runs on its context in memory "
-                "and appends after anything written here, even when its metadata says it "
-                "finished. Wait for the notification, or stop that work first."
+            refusal = refused(
+                "agent %s started background work that has not reported back (%s). Its "
+                "notification resumes the agent, which then runs on its context in memory and "
+                "appends after anything written here, even when its metadata says it finished."
                 % (agent, ", ".join("tool call %s" % call + (", task %s" % task if task else "")
-                                    for call, task in background)))}
+                                    for call, task in background)),
+                "Wait for the notification, or stop that work first")
+            if refusal:
+                return refusal
         finished = agent_metadata(target).get("finished") is True
         last = last_activity(objs, extract.in_sidechain, target)
         age = time.time() - last
         pending = unanswered_calls(path)
         if not finished and age < TOOL_CALL_LIMIT_S:
-            return {"ok": False, "message": (
-                "Not written: agent %s last wrote to its transcript %d seconds ago (%s), within "
-                "the %d seconds a tool call or a response can take, and its metadata does not say "
-                "it finished, so it may be mid-turn%s. A message on its way to it (SendMessage, a "
-                "teammate) also resumes it, and nothing on disk shows one. Wait until it has "
-                "stopped, or stop it first."
+            refusal = refused(
+                "agent %s last wrote to its transcript %d seconds ago (%s), within the %d seconds "
+                "a tool call or a response can take, and its metadata does not say it finished, "
+                "so it may be mid-turn%s. A message on its way to it (SendMessage, a teammate) "
+                "also resumes it, and nothing on disk shows one."
                 % (agent, age, extract.localtime(datetime.datetime.fromtimestamp(
                     last, datetime.timezone.utc).isoformat()), TOOL_CALL_LIMIT_S,
                    ", waiting on tool call %s" % pending[0] if pending
-                   else ", waiting on the model's next response"))}
+                   else ", waiting on the model's next response"),
+                "Wait until it has stopped, or stop it first")
+            if refusal:
+                return refusal
+    warning_lines = ([""] + ["warning (--force): " + finding for finding in overridden]
+                     if overridden else [])
 
     # A fork resumes on its parent's conversation, up to the end its last fork-context-ref names.
     # --move-fork-point moves that end to the parent's newest message, --keep-fork-point leaves
@@ -900,9 +921,11 @@ def write(a, topics, words, ranges, target):
     if report.get("nothing"):
         return {**report, "message": "Nothing written: " + report["message"]}
     fork_point_rows = [("fork point", fork_point_note)] if fork_point_note else []
+    if overridden:
+        report["warnings"] = overridden
     if a.dry_run:
         return {**report, "message": "\n".join(["Dry run, nothing written: " + report["message"]]
-                                                + field_lines(fork_point_rows))}
+                                                + field_lines(fork_point_rows) + warning_lines)}
 
     fields = {k: leaf[k] for k in CONTEXT_FIELDS if k in leaf}
     if sidechain:
@@ -970,7 +993,7 @@ def write(a, topics, words, ranges, target):
                                 "whatever was appended after this write"
                         % (old_size, tilde(target), new_size, summary_uuid)),
                        *fork_point_rows,
-                       ("resume", resume)]))
+                       ("resume", resume)]) + warning_lines)
     report["undo"] = {"truncateTo": old_size, "whileSize": new_size, "whileLastUuid": summary_uuid}
     return report
 
@@ -1040,6 +1063,8 @@ def command_options(words):
         raise Refusal("--no-cut adds a rendering to the context, and --truncate replaces the "
                       "context with a notice, so they do not go together")
     c.fork_point = fork_point_mode(c, Refusal)
+    if c.force and c.agent is None:
+        raise Refusal("--force goes with --agent")
     if c.meta is not None and c.meta not in META_MODES:
         raise Refusal("--meta takes %s or %s, not %s" % (", ".join(META_MODES[:-1]),
                                                          META_MODES[-1], c.meta))
@@ -1106,7 +1131,7 @@ def run_command(session, words, budget, answerer, free=None, limit=None):
     try:
         c = command_options(words)
         a = argparse.Namespace(
-            agent=c.agent, fork_point=c.fork_point, truncate=c.truncate,
+            agent=c.agent, fork_point=c.fork_point, force=c.force, truncate=c.truncate,
             no_cut=c.no_cut, dry_run=c.dry_run, intervals=c.intervals, last=c.last,
             cap=300 if c.cap is None else c.cap, meta=c.meta or "stub", budget=budget,
             limit=limit, write=c.agent is not None, json=True)
@@ -1207,6 +1232,7 @@ def main():
     ap.add_argument("--agent")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--force", action="store_true")
     for _, flag, _ in FORK_POINT_FLAGS:
         ap.add_argument(flag, action="store_true")
     ap.add_argument("--truncate", action="store_true")
@@ -1242,8 +1268,8 @@ def main():
         if a.last is not None and a.last < 1:
             raise ValueError("--last takes a number of intervals from 1 up")
         fork_flags = [flag for attr, flag, _ in FORK_POINT_FLAGS if getattr(a, attr)]
-        if (a.agent or fork_flags or a.json or a.no_cut) and not a.write:
-            raise ValueError("--agent, %s, --no-cut and --json go with --write"
+        if (a.agent or fork_flags or a.json or a.no_cut or a.force) and not a.write:
+            raise ValueError("--agent, %s, --no-cut, --force and --json go with --write"
                              % ", ".join(flag for _, flag, _ in FORK_POINT_FLAGS))
         if a.no_cut and a.truncate:
             raise ValueError("--no-cut does not go with --truncate")
