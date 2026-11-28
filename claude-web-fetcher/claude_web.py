@@ -2,10 +2,10 @@
 Claude.ai web session client.
 
 Fetches conversations, the files they refer to, Claude Code-web (epitaxy) sessions and
-their event streams, and triggers and downloads account data exports. Thinking-block
-signatures are in the account export for ordinary conversations, and in the Code session's
-events for a conversation whose tools ran as Claude Code; the live conversation read
-returns thinking blocks without them.
+their event streams, and triggers and downloads account data exports. The live conversation
+read returns thinking blocks without their signatures. The account export includes them,
+except for a conversation whose tools ran as Claude Code: there the export's thinking blocks
+are empty and unsigned, and the Code session's events hold the signatures.
 
 By default it drives the user's real logged-in Chrome via the cdp-daemon (127.0.0.1:7799,
 see the cdp-daemon skill), so Cloudflare does not interfere and a session_key is not needed.
@@ -847,9 +847,9 @@ class ClaudeWeb:
         """Trigger an export, wait for its signed url and download every part into `dest_dir`
         (download_export). The trigger and the polling run in the claude.ai tab; the downloads
         use plain urllib. The conversations part holds conversations.json, whose thinking
-        blocks include their signatures for ordinary conversations; for a conversation whose
-        tools ran as Claude Code they are empty and unsigned, and the signatures are in the
-        Code session's events."""
+        blocks include their signatures, except in a conversation whose tools ran as Claude
+        Code: there they are empty and unsigned, and the Code session's events hold the
+        signatures."""
         nonce = self.trigger_export(start_date, end_date, skip_file_content=skip_files)
         return self.download_export(self.poll_export(nonce, timeout=timeout), dest_dir)
 

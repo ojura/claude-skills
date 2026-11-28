@@ -1,6 +1,6 @@
 ---
 name: claude-web-fetcher
-description: Fetch conversations, files, artifacts, Claude Code-web sessions, and account data exports (the only surface carrying thinking-block signatures) from claude.ai. Lists/reads conversations and Code-web (epitaxy) sessions, finds uploaded files and sandbox artifacts (wiggle files), triggers + downloads data exports. By default drives the user's real logged-in Chrome via the cdp-daemon (no Cloudflare, no sessionKey); headless patchright fallback available. Use when the user wants to retrieve a file, conversation, Code-web session, or signed-thinking export from their claude.ai history.
+description: Fetch conversations, files, artifacts, Claude Code-web sessions, and account data exports from claude.ai, including thinking-block signatures (in the export, or in the Code session's events for a conversation whose tools ran as Claude Code). Lists/reads conversations and Code-web (epitaxy) sessions, finds and downloads every file a conversation refers to (uploads, pasted images, tool-result images, files Claude sent, sandbox artifacts), triggers + downloads data exports. By default drives the user's real logged-in Chrome via the cdp-daemon (no Cloudflare, no sessionKey); headless patchright fallback available. Use when the user wants to retrieve a file, conversation, Code-web session, or signed-thinking export from their claude.ai history.
 ---
 
 # Claude.ai Web Fetcher
@@ -40,19 +40,24 @@ with ClaudeWeb(acquire_session_key(), backend="patchright") as c:
 ## Usage
 
 ```python
+from pathlib import Path
+
 with ClaudeWeb() as c:
     convos = c.list_conversations(limit=10)
 
-    # Full conversation tree (forest; thinking present but signature-STRIPPED on reads)
+    # Full conversation tree (a forest; its thinking blocks come without signatures)
     full = c.get_conversation(convos[0]["uuid"])
 
-    # Files in a conversation (deduped)
-    for f in c.find_files(convos[0]["uuid"]):
-        c.download_file_to(f, "/tmp/" + f.name)
+    # Files in a conversation, each listed once. Names repeat (a file sent in several
+    # versions, outputs of the same name), so give each its own file name;
+    # dump/files.py does this for a whole conversation.
+    out = Path("/tmp/convo-files"); out.mkdir(exist_ok=True)
+    for i, f in enumerate(c.find_files(convos[0]["uuid"], convo=full)):
+        c.download_file_to(f, out / f"{i:04d}_{Path(f.name).name or f.kind}")
 
-    # Account data export, the only surface that preserves thinking signatures.
-    # Scriptable: trigger -> poll signed url -> download every part (downloads are browserless).
-    # Date-scope to cut size. Returns the paths written; the conversations part holds conversations.json.
+    # Account data export: trigger -> poll signed url -> download every part (the downloads
+    # use plain urllib). Date-scope to cut size. Returns the paths written; the conversations
+    # part holds conversations.json, the source of the thinking signatures.
     c.export_account("/tmp/export", start_date="2026-06-14",
                      end_date="2026-06-22", skip_files=True)
 ```
@@ -67,41 +72,68 @@ with ClaudeWeb() as c:
 ### Conversations
 - `list_conversations(limit=60)`
 - `get_conversation(uuid, full=True)` returns the full message tree
-- `find_files(conversation_uuid, convo=None)` → `[FileRef]`, from every branch of the tree.
-  Pass the `get_conversation` result as `convo` to avoid fetching it twice.
-- `download_file(ref)` / `download_file_to(ref, dest)`
+- `find_files(conversation_uuid, convo=None)` → `[FileRef]`, every file the conversation refers
+  to, on every branch of the tree, each once. Pass the `get_conversation` result as `convo`
+  to avoid fetching it twice. `list_files(convo)` does the same for a tree you already have,
+  such as one conversation of the export.
+- `fetch_file(ref)` → `Download(data, endpoint, media_type)`: the bytes, the endpoint they came
+  from (`files/contents`, `files/preview`, `wiggle/download-file` or `wiggle/download-files`)
+  and the media type. `download_file(ref)` returns only the bytes, and
+  `download_file_to(ref, dest)` writes them to `dest` through a temporary file.
 - `file_contents(file_uuid)` returns the original bytes of any file claude.ai keeps under a
   file uuid, including the images inside tool results, from
   `/api/organizations/{org}/files/{uuid}/contents` (the endpoint claude.ai's own download
-  button uses). `/api/{org}/files/{uuid}/preview` returns 404 for Files API files and a
-  smaller WebP re-encoding of an image.
+  button uses). It sends an empty Content-Type, so `fetch_file` takes an image's type from
+  its first bytes. `file_preview(file_uuid)` reads `/api/{org}/files/{uuid}/preview`, which
+  returns 404 for Files API files and a smaller WebP re-encoding of an image.
+  `vm_file(conversation_uuid, path)` reads a path on the conversation's sandbox VM.
+- A request answered with a status outside 200-299 raises `HTTPError`, whose `status` holds
+  the status.
 
-### Account data export (the only claude.ai surface that can carry thinking-block signatures)
+### Account data export
 - `trigger_export(start_date=None, end_date=None, skip_file_content=True)` → `nonce`
   (dates `YYYY-MM-DD` or ISO; omit both to export everything; a date-only `end_date` is end-day-inclusive)
-- `export_signed_url(nonce)` returns a signed GCS url, or `None` while the export is still building. The url works once: a 200 that carries no url, and a link that has already been used, both raise.
+- `export_signed_url(nonce)` returns a signed GCS url, or `None` while the export is still building. A 200 uses up the nonce, so a 200 without a url raises, and so does a nonce that was already used (`export_link_used`).
 - `poll_export(nonce, timeout=900, interval=5)` → url (blocks until ready; raises TimeoutError after `timeout`s, or RuntimeError if the link is spent)
-- `download_export(signed_url, dest_dir)` → `[Path]`, every file it wrote (plain `urllib`;
-  the signed GCS URLs need no browser/cookies). The export's signed URL leads to a JSON part
-  list, saved as `export-manifest.json`, with one `export_url` per part
-  (`light_metadata`, `projects`, `memories`, `feedback`, `frames`, `claude_code_cloud`,
-  `conversations`). Each `export_url` is a claude.ai page,
-  `https://claude.ai/export/{org}/download/{part_nonce}`, which returns HTML to a plain
-  fetch; the page posts `part_nonce` to the same `export_signed_url` endpoint and downloads
-  the GCS zip it gets back, and `download_export` does the same for each part. A signed URL
-  that leads straight to a zip is saved as `export.zip`.
+- `download_export(signed_url, dest_dir)` → `[Path]`, every file it wrote. It downloads with
+  plain `urllib`, since the signed GCS URLs work without the browser's cookies. The export's
+  signed URL leads to a JSON part list, saved as `export-manifest.json`, with one
+  `export_url` per part (`light_metadata`, `projects`, `memories`, `feedback`, `frames`,
+  `claude_code_cloud`, `conversations`). Each `export_url` is a claude.ai page,
+  `https://claude.ai/export/{org}/download/{part_nonce}`. A plain fetch of it returns HTML;
+  in the browser, the page posts `part_nonce` to the same `export_signed_url` endpoint and
+  downloads the GCS zip it gets back, and `download_export` does the same for each part.
+  - The part list's `instructions` say each link expires 24 hours after it is created and may
+    stop working before then once it has been used. So each part nonce is posted once, and a
+    download that breaks off is retried with the signed URL from that post, asking for the
+    rest with a `Range` header. Whether a signed URL accepts a second GET could not be
+    checked without starting an export.
+  - A part is written as `<name>.part` and renamed when it is complete and a readable zip. A
+    part already in `dest_dir` as a readable zip is skipped, so running `download_export`
+    again with the same signed URL fetches only the missing parts.
+  - Every part is attempted. When any fails, `ExportIncomplete` is raised afterwards; its
+    `failed` maps each failed part to its `export_url`, the signed URL if one was obtained,
+    and the error, and its `paths` lists the files written.
+  - A signed URL that leads straight to a zip is saved as `export.zip`. Any other response is
+    saved as `export-response.bin` and raises `ValueError`.
 - `export_account(dest_dir, start_date=None, end_date=None, skip_files=True, timeout=900)` does the whole export in one call
   trigger→poll→download every part; `conversations-000.zip` holds `conversations.json`.
 
   Flow: `POST /api/organizations/{org}/export_data` → `POST .../export_signed_url/{nonce}?include_files=true`
   → GET the signed `storage.googleapis.com` part list → per part, `POST .../export_signed_url/{part_nonce}?include_files=true`
   → GET its signed zip. See `claude_ai_vs_cc_format.md`.
-- A conversation whose tools run as Claude Code on claude.ai (`integration_name: "Claude Code"`
-  on its tool blocks, messages sent through `SendUserMessage`) returned every thinking block
-  with empty text and no signature, from the live read and from the export alike, whether or
-  not the block was marked `thinking_hidden`. Its Code session's events (below) hold the
-  signatures, and as thinking text only the `summaries` titles, one per line, followed by
-  "…". The reasoning itself exists only encrypted in the signature.
+- Where the thinking signatures are. The live read (`get_conversation`) returns thinking
+  blocks without a `signature` key. The export includes the signatures (in an earlier
+  145-conversation export, 84% of the thinking blocks had a non-empty one), except for a
+  conversation whose tools run as Claude Code on claude.ai (`integration_name: "Claude
+  Code"` on its tool blocks, messages sent through `SendUserMessage`). In the export, such
+  conversations had every thinking block empty and unsigned (3,028 blocks in 3
+  conversations), whether or not the block was marked `thinking_hidden`, and so did the live
+  read of the one checked (2,747 blocks). The Code session's events of such a conversation
+  (below) hold the signatures: in the session checked, 2,729 of the main thread's 2,745
+  thinking blocks and all 6,195 of the subagents'; the other 16 belong to replies that were
+  interrupted. As thinking text the events hold only the `summaries` titles, one per line,
+  followed by "…", so of these sources only the signature holds the reasoning, encrypted.
 
 ### Claude Code-web sessions (epitaxy / cowork)
 - `list_sessions()` / `get_session(id)` / `get_session_events(id, limit=1000, after_id=None)`
@@ -134,10 +166,14 @@ transcript that writes out every block in full (text, thinking summaries, each t
 complete input, each tool result, images, pasted text, injected prompts) and every branch.
 Put the output in its own new directory, and run the scripts from `dump/` with `python3 -I`:
 
-1. `fetch.py <conversation_uuid> <dir>` writes `<dir>/conversation.json`, the live tree.
-2. `files.py <dir>/conversation.json <dir>` downloads every file into `<dir>/files/<kind>/`
-   (delivered files go under their send time, so each version is kept) and the tool-result
-   images, and writes `files/manifest.json`. Run again to fetch only what is missing.
+1. `fetch.py <conversation_uuid> <dir>` writes `<dir>/conversation.json`, the live tree, and
+   lists its files.
+2. `files.py <dir>/conversation.json <dir>` downloads every file `find_files` lists, including
+   the tool-result images, into `<dir>/files/<kind>/` (delivered files go under their send
+   time, so each version is kept), and writes `files/manifest.json` after every file with
+   the endpoint the bytes came from. A file never replaces another one: a name that is taken
+   gets a prefix, and names are cut to fit the file-name limit. Run it again to fetch only
+   what is missing, also after an interruption; it exits with status 1 when a file failed.
 3. Optional, for the content only the export has: `export_account(<export_dir>, start_date,
    end_date)` covering the conversation's dates, unzip the conversations part, then
    `extract_export.py <conversations.json> <dir>/conversation.json <dir>/conversation.export.json`.
@@ -170,12 +206,14 @@ messages, and the `SendUserMessage` call behind each message a Claude Code conve
 sent; the live read shows those messages as plain text.
 
 ## FileRef kinds
-Every kind except `wiggle` has `file_uuid` set and is read with `file_contents`.
-- `kind="upload"`: files the user attached (blob or document). If `/contents` returns 404, `download_file` tries `/api/{org}/files/{uuid}/preview`, then the VM mount (`wiggle/download-file?path=/mnt/user-data/uploads/<name>`), which keeps uploads after the asset store has deleted them.
-- `kind="image"`: images the user pasted or attached. If `/contents` returns 404, `download_file` falls back to `preview`, which is a smaller WebP.
+Every kind except `wiggle` has `file_uuid` set and is read from `files/contents`. `FileRef.key`
+is `file_uuid`, or the sandbox path for a `wiggle` file.
+- `kind="upload"`: files the user attached (blob or document). If `files/contents` returns 404, `fetch_file` tries `files/preview`, then the copy on the sandbox VM (`wiggle/download-file?path=/mnt/user-data/uploads/<name>`). The VM keeps uploads after the asset store has deleted them.
+- `kind="image"`: images the user pasted or attached. If `files/contents` returns 404, `fetch_file` falls back to `files/preview`, which is a smaller WebP.
+- `kind="tool_image"`: images inside tool results, such as screenshots the model read. `name` is empty. The same fallback to `files/preview` applies.
 - `kind="delivered"`: files the model sent with `SendUserFile`, listed in the tool result's `file_deliveries`. `path` is the sandbox path they were sent from. A path sent several times has one entry per send, each with its own `file_uuid`; `created_at` orders the versions.
 - `kind="assistant_file"`: files claude.ai attached to an assistant message (its `files` array).
-- `kind="wiggle"`: sandbox `present_files` outputs (zip-wrapped; single-file zips auto-unwrapped).
+- `kind="wiggle"`: sandbox `present_files` outputs, read from `wiggle/download-files` as a zip; a zip that holds one file is unpacked.
 
 ## Session key acquisition (patchright backend only)
 
@@ -205,7 +243,9 @@ the value out of conversation context).
 ## Notes
 - The export is async; `poll_export` waits for the signed URL. `export_signed_url` is
   **single-use**: a successful call consumes the link, and posting again returns 404 `export_link_used`.
-- Signatures live ONLY in the export (and in local Claude Code JSONL); every live read
-  surface strips them. Full format/signature map: `claude_ai_vs_cc_format.md`.
+- Thinking signatures are in the export, except for a conversation whose tools ran as Claude
+  Code, whose signatures are in its Code session's events and `teleport-events` instead; and
+  they are in local Claude Code JSONL. The conversation reads (`get_conversation` and the
+  completion stream) leave them out. Full format/signature map: `claude_ai_vs_cc_format.md`.
 - Reads have the same scope as the logged-in user on claude.ai.
 - patchright caveat: do NOT use `add_init_script` on claude.ai (breaks DNS resolution).
