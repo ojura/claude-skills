@@ -20,8 +20,8 @@ finished in one pass instead of after a reviewer's second.
 - `Makefile`: the build. `make` renders `REPORT` (default `test/REPORT.md`)
   to a PDF. Override the source: `make REPORT=path/to/doc.md`. `make check`
   builds the report with the LaTeX log kept and runs the checker (below).
-  `make test` runs the checker's own tests. `make venv` creates the Python
-  environment the charts and the checker use.
+  `make test` runs the checker and quotation-rendering tests. `make venv`
+  creates the Python environment used by the charts and checker.
 - `header.tex`: the LaTeX preamble: fonts (TeX Gyre Pagella body, configurable),
   table styling (booktabs + faint row rules), link colors, code-listing setup,
   running head (the first section that starts on the page), figure placement
@@ -111,6 +111,12 @@ make sample-check         # compare the fixture build with the sample PDF and pr
 
 A document without charts does not need a plot script: when `PLOT` does not exist,
 the chart step is skipped.
+
+Normal and checked builds use the `latex-smart` writer, as do the filter's
+table-cell, section-label and caption renderers. This preserves Unicode quotation
+marks while TeX font ligatures are disabled. Straight quotes and literal code
+punctuation remain as written; the regression renders both build paths and checks
+their extracted PDF text.
 
 ## Charts
 

@@ -42,6 +42,10 @@
 --
 -- Loaded via: pandoc --lua-filter=filter.lua
 
+-- Match the Makefile writer: TeX ligatures are disabled, so preserve the
+-- Unicode quotation marks instead of emitting backtick/apostrophe sequences.
+local LATEX_WRITER = "latex-smart"
+
 local TOTAL_WIDTH = 0.95   -- fraction of \textwidth available for columns
 local MIN_CHARS = 3        -- floor on per-column character weight
 local SOFT_SCALE = "sqrt"  -- "max", "sqrt": dampen long-text columns
@@ -541,7 +545,7 @@ local function blocks_to_latex(blocks)
   -- Use pandoc.write to get LaTeX for the cell body. We then unwrap any
   -- leading/trailing whitespace and surrounding paragraph wrappers.
   local doc = pandoc.Pandoc({pandoc.Plain(pandoc.utils.blocks_to_inlines(blocks))})
-  local s = pandoc.write(doc, "latex")
+  local s = pandoc.write(doc, LATEX_WRITER)
   -- Strip trailing newline(s)
   s = s:gsub("%s+$", "")
   -- Insert break opportunities inside \texttt{} content
@@ -576,7 +580,7 @@ local function row_section_label(cells)
   local only = inls[first]
   if (only.t or only.tag) ~= "Strong" then return nil end
   -- Extract the bold content as LaTeX
-  local s = pandoc.write(pandoc.Pandoc({pandoc.Plain(only.content)}), "latex")
+  local s = pandoc.write(pandoc.Pandoc({pandoc.Plain(only.content)}), LATEX_WRITER)
   s = s:gsub("\n+$", "")
   -- pandoc.write wraps Strong in \textbf{...}; strip the outer \textbf
   local inner = s:match("^\\textbf{(.+)}$")
@@ -793,7 +797,7 @@ function Table(t)
       end
     end
     local doc = pandoc.Pandoc(long)
-    caption_tex = pandoc.write(doc, "latex"):gsub("\n+$", "")
+    caption_tex = pandoc.write(doc, LATEX_WRITER):gsub("\n+$", "")
   end
   local label_tex = label and ("\\label{" .. label .. "}") or ""
 

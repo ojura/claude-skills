@@ -47,8 +47,13 @@ PANDOC_MATHFONT ?= TeX Gyre Pagella Math
 # find caption lines that pandoc did not attach to a table.
 PANDOC_READER := markdown+raw_tex+raw_attribute-smart
 
+# Keep Unicode punctuation intact when the fonts disable TeX ligatures.
+# filter.lua uses the same writer for nested table content.
+PANDOC_WRITER := latex-smart
+
 # The pandoc options of the build; `check` uses the same ones to make the .tex.
 PANDOC_FLAGS := --from $(PANDOC_READER) \
+	--to $(PANDOC_WRITER) \
 	--resource-path=.:$(dir $(REPORT)):$(CHARTS_DIR) \
 	--lua-filter=filter.lua \
 	--include-in-header=header.tex \
@@ -107,7 +112,7 @@ $(OUT): Makefile $(REPORT) header.tex filter.lua bblopts.cfg hyph-en-gb.tex hyph
 check: $(CHARTS_STAMP) $(FIGS)
 	@rm -rf "$(CHECK_DIR)" && mkdir -p "$(CHECK_DIR)"
 	@echo "==> building $(REPORT) with the log kept in $(CHECK_DIR)"
-	@TEXINPUTS=.:$$TEXINPUTS pandoc $(REPORT) $(PANDOC_FLAGS) -s -t latex -o "$(CHECK_DIR)/$(BASE).tex"
+	@TEXINPUTS=.:$$TEXINPUTS pandoc $(REPORT) $(PANDOC_FLAGS) -s -o "$(CHECK_DIR)/$(BASE).tex"
 	@cd "$(CHECK_DIR)" && for i in 1 2 3; do \
 	  TEXINPUTS="$(abspath .):" lualatex -interaction=nonstopmode "$(BASE).tex" > "lualatex-$$i.out" 2>&1 || true; \
 	  grep -q -E 'Rerun to get|Label\(s\) may have changed' "$(BASE).log" || break; \
@@ -119,7 +124,8 @@ check: $(CHARTS_STAMP) $(FIGS)
 	@if [ "$(REPORT)" = "$(FIXTURE)" ]; then $(PYTHON) tools/sample.py compare --pdf "$(CHECK_DIR)/$(BASE).pdf" --docs "$(SAMPLE_DIR)"; fi
 
 # ---- test ----
-# The checker's own tests, test/test_*.py: caption lines in each position,
+# Tests in test/test_*.py: the checker and PDF quotation rendering through
+# both build paths. The checker cases cover caption lines in each position,
 # which the fixture cannot hold because `make check` fails on a caption line
 # that pandoc leaves as a paragraph, and the caption lines of the starter
 # template, which `make check` does not build.
