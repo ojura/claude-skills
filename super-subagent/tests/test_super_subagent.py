@@ -365,7 +365,8 @@ class SuperSubagentTest(unittest.TestCase):
         self.write_parent(self.padding_history())
         error = PermissionError(13, "Permission denied", str(self.parent))
         with self.caller_environment():
-            with mock.patch.object(Path, "read_bytes", side_effect=error):
+            # Discovery reads transcripts through TranscriptTail; a failure there must be reported.
+            with mock.patch.object(super_subagent.TranscriptTail, "read", side_effect=error):
                 with self.assertRaises(super_subagent.UsageError) as raised:
                     super_subagent.prepare_agent(self.prepare_args(
                         from_main=False, caller_discovery_timeout=0.02,

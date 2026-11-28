@@ -1059,14 +1059,98 @@ def caller_owns(record: dict[str, Any], source_id: str | None) -> bool:
     return record.get("agentId") == source_id and record.get("isSidechain") is True
 
 
+def lines_backwards(handle: Any, size: int, chunk: int) -> Iterable[tuple[int, bytes]]:
+    """(offset, line) for each line of a file from the last to the first, without the newline."""
+    end = size
+    carry = b""
+    while end > 0:
+        begin = max(0, end - chunk)
+        handle.seek(begin)
+        block = handle.read(end - begin) + carry   # the file's bytes from begin to end + len(carry)
+        parts = block.split(b"\n")
+        carry = parts[0]                            # complete only once begin is 0
+        position = begin + len(block)
+        for part in reversed(parts[1:]):
+            position -= len(part)
+            yield position, part
+            position -= 1
+        end = begin
+    yield 0, carry
+
+
+class TranscriptTail:
+    """The end of a transcript that can hold a caller's record, read once and then by appended bytes.
+
+    A caller's record is no older than not_before (CALLER_INVOCATION_MAX_AGE_SECONDS before the helper
+    started), and transcripts are appended in time order. So the first read starts after the newest
+    line whose timestamp is older than not_before, found by reading backwards from the end, and each
+    later read adds only the bytes appended since. A file last modified before not_before is not
+    opened until it changes. Re-reading every file in full at each poll took 4.85 s per scan on a
+    2.1 GB session (a 525 MB main transcript and 330 agent transcripts)."""
+
+    CHUNK = 1 << 20
+
+    def __init__(self, path: Path, not_before: float):
+        self.path = path
+        self.not_before = not_before
+        self.start: int | None = None
+        self.data = b""
+
+    def read(self) -> bytes:
+        """The tail's bytes so far. A read error propagates, as a full read's does."""
+        if self.start is None and os.stat(self.path).st_mtime < self.not_before:
+            return b""
+        with open(self.path, "rb") as handle:
+            if self.start is None:
+                self.start = self.window_start(handle, os.fstat(handle.fileno()).st_size)
+                handle.seek(self.start)
+                self.data = handle.read()
+            else:
+                handle.seek(self.start + len(self.data))
+                self.data += handle.read()
+        return self.data
+
+    def window_start(self, handle: Any, size: int) -> int:
+        """Offset after the newest line all of whose timestamps are older than not_before, or 0.
+
+        Lines are not decoded: the timestamps are read from the raw bytes. A record's own timestamp
+        is one of those in its line, so a line is taken as old only when every timestamp in it is."""
+        for offset, line in lines_backwards(handle, size, self.CHUNK):
+            stamps = [line_timestamp(match) for match in TIMESTAMP_RE.finditer(line)]
+            stamps = [stamp for stamp in stamps if stamp is not None]
+            if stamps and max(stamps) < self.not_before:
+                return min(offset + len(line) + 1, size)
+        return 0
+
+
+TIMESTAMP_RE = re.compile(rb'"timestamp"\s*:\s*(?:"([^"]{10,40})"|(-?[0-9]+(?:\.[0-9]+)?))')
+
+
+def line_timestamp(match: re.Match[bytes]) -> float | None:
+    """The time of one "timestamp" value matched in a raw transcript line: ISO 8601 text or epoch
+    seconds, as record_timestamp() reads them."""
+    text, number = match.group(1), match.group(2)
+    if number is not None:
+        return float(number)
+    try:
+        return datetime.fromisoformat(text.decode().replace("Z", "+00:00")).timestamp()
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
 def active_prepare_invocations(
     path: Path,
     source_id: str | None,
     description: str,
     invocation_id: str | None = None,
     not_before: float | None = None,
+    data: bytes | None = None,
 ) -> list[PrepareInvocation]:
-    data = path.read_bytes()
+    """Prepare calls in a transcript. With data (a TranscriptTail's bytes), only those bytes are
+    searched, and the offsets in the result are relative to them; resolving an invocation found
+    that way needs full_invocation()."""
+    if data is None:
+        data = path.read_bytes()
 
     def belongs(record: dict[str, Any]) -> bool:
         return caller_owns(record, source_id)
@@ -1445,13 +1529,30 @@ def main_prepare_invocations(
     description: str,
     invocation_id: str | None,
     started_after: float,
+    data: bytes,
 ) -> list[PrepareInvocation]:
-    """The prepare call with this invocation id in the main transcript. A transcript that cannot be
-    read gives none: it only tells who the caller is."""
+    """The prepare call with this invocation id in the main transcript's tail. A transcript that
+    cannot be read gives none: it only tells who the caller is."""
     try:
-        return active_prepare_invocations(parent_jsonl, None, description, invocation_id, started_after)
+        return active_prepare_invocations(parent_jsonl, None, description, invocation_id, started_after, data)
     except (OSError, UsageError):
         return []
+
+
+def full_invocation(
+    invocation: PrepareInvocation,
+    description: str,
+    invocation_id: str | None,
+    not_before: float | None,
+) -> PrepareInvocation:
+    """An invocation found in a TranscriptTail, scanned again in its whole transcript: resolving it
+    copies the history before the call and looks back for the latest prompt snapshot."""
+    for candidate in active_prepare_invocations(
+        invocation.transcript, invocation.source_id, description, invocation_id, not_before,
+    ):
+        if candidate.tool_use_id == invocation.tool_use_id:
+            return candidate
+    raise UsageError(f"prepare call {invocation.tool_use_id} is no longer active in {invocation.transcript}")
 
 
 def copy_end_report(args: argparse.Namespace, selection: CallerSelection) -> dict[str, Any]:
@@ -1499,18 +1600,24 @@ def discover_prepare_caller(
         source_id, source_path = selected
         invocation_id = caller_invocation_id()
         started_wall = time.time()
+        not_before = started_wall - CALLER_INVOCATION_MAX_AGE_SECONDS
         caller = None
+        tails: dict[Path, TranscriptTail] = {}
+
+        def tail(transcript: Path) -> bytes:
+            return tails.setdefault(transcript, TranscriptTail(transcript, not_before)).read()
 
         def scan_source() -> list[PrepareInvocation]:
-            return active_prepare_invocations(source_path, source_id, args.description, invocation_id, None)
+            return active_prepare_invocations(
+                source_path, source_id, args.description, invocation_id, None, tail(source_path),
+            )
 
         def scan_callers() -> list[PrepareInvocation]:
             # The call record is in the caller's transcript: the source's own, or the main
             # transcript when the main conversation prepares a child of a stopped worker. Other
             # agents' transcripts are not read; a call made by another agent counts as not found.
             return scan_source() or main_prepare_invocations(
-                parent_jsonl, args.description, invocation_id,
-                started_wall - CALLER_INVOCATION_MAX_AGE_SECONDS,
+                parent_jsonl, args.description, invocation_id, not_before, tail(parent_jsonl),
             )
 
         # With the invocation id, wait for the call record as automatic detection does. The copy ends
@@ -1525,7 +1632,7 @@ def discover_prepare_caller(
             raise UsageError(f"multiple active prepare invocations in {source_path}")
         invocation = invocations[0] if invocations else None
         if invocation is not None:
-            return resolved_invocation(invocation)
+            return resolved_invocation(full_invocation(invocation, args.description, invocation_id, None))
         else:
             records = read_transcript_records(source_path)
             last_message = next(
@@ -1544,13 +1651,15 @@ def discover_prepare_caller(
     invocation_id = caller_invocation_id(required=True)
     timeout = caller_discovery_timeout(args)
     started_wall = time.time()
+    not_before = started_wall - CALLER_INVOCATION_MAX_AGE_SECONDS
     read_errors: dict[Path, str] = {}
+    tails: dict[Path, TranscriptTail] = {}
 
     def scan_transcript(path: Path, source_id: str | None) -> list[PrepareInvocation]:
         try:
+            data = tails.setdefault(path, TranscriptTail(path, not_before)).read()
             found = active_prepare_invocations(
-                path, source_id, args.description, invocation_id,
-                started_wall - CALLER_INVOCATION_MAX_AGE_SECONDS,
+                path, source_id, args.description, invocation_id, not_before, data,
             )
         except (OSError, UsageError) as error:
             read_errors[path] = (
@@ -1581,7 +1690,7 @@ def discover_prepare_caller(
             "could not identify one caller from its active prepare invocation "
             f"(candidates: {rendered}); pass --from-main or --from-agent-id"
         )
-    invocation = invocations[0]
+    invocation = full_invocation(invocations[0], args.description, invocation_id, not_before)
     if invocation.source_id is None and args.parent_last_uuid is not None:
         return CallerSelection(
             None, parent_jsonl, invocation,
