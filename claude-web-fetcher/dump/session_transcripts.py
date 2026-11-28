@@ -1,248 +1,561 @@
-"""Split a Code session's event stream into the transcript files Claude Code keeps in its
-container: <projects>/<slug>/<session_id>.jsonl for the main thread and
-<projects>/<slug>/<session_id>/subagents/agent-<agent_id>.jsonl (+ .meta.json) per subagent.
+"""Rebuild the transcript files Claude Code keeps in a Code session's container from the
+session's records: the main thread's <session_id>.jsonl, and for each subagent
+<session_id>/subagents/agent-<agent_id>.jsonl with agent-<agent_id>.meta.json, all under the
+container's projects directory (layout.py holds the paths).
 
 usage: python3 -I session_transcripts.py <dir>
 
-Reads <dir>/session-events.jsonl (session_events.py) and writes under <dir>/container/, which
-mirrors the container's absolute paths (<dir>/container/root/.claude/projects/...).
+<dir> holds session-events.jsonl and, when session_events.py could fetch it,
+teleport-events.jsonl. The files are written under <dir>/container/, which mirrors the
+container's absolute paths. The script prints how many lines came from where.
 
-Taken from the events as they are: the order of lines, each line's type, message, uuid and
-timestamp, the subagent's id, and these fields under their transcript names: requestId,
-toolUseResult, thinkingDisplay, thinkingDurationMs, wireToolInputs, isApiErrorMessage,
-refusedMessageId, error, isMeta. The events do not hold the rest, so it is derived:
-parentUuid (below), sourceToolAssistantUUID, cwd and version (from the latest init event),
-and the compaction boundary's compactMetadata (the event's compact_metadata with its keys
-converted to camelCase). Fields the events do not hold and that cannot be derived
-(gitBranch, userType, entrypoint, promptId, attachment lines, a fork's contextLength) are
-left out. Payload fields with no transcript counterpart stay in session-events.jsonl only.
+Recorded lines
+--------------
+GET /v1/code/sessions/{id}/teleport-events returns lines as Claude Code wrote them in the
+container, with their own parentUuid. For the main thread these are the lines from the last
+compaction on: the lines that compaction preserved, its boundary and every later line. For a
+subagent that never compacted they are the whole transcript, from its prompt line; for one
+that compacted, the lines from its last compaction on. The recorded lines are written exactly
+as returned. They replace the lines made from the events from the first line the two share,
+or, when the recorded lines start the transcript, the whole file. The server returns them
+without cwd, version, gitBranch, userType and entrypoint. A line made from an event that the
+recorded lines lack is written after them. Recorded lines that share no line with the events
+are written after the lines made from the events: the stream lacks the user and assistant
+events of an agent that was resumed after the session's container was replaced, so such an
+agent's file has a gap between the two parts.
 
-parentUuid. A tool result's parent is the line holding its tool call, a compaction
-boundary's is null (its logicalParentUuid is copied from the event; it can name a line the
-stream does not contain), and any other line's is the line before it. A user message that
-arrives between a tool call and its result therefore stays a side branch off the call line,
-which is what Claude Code does in local transcripts.
+Every line before the recorded ones is made from session-events.jsonl as described below.
 
-When <dir>/conversation.json is present, each main-thread line is assigned to the claude.ai
-message it belongs to (by tool_use id, by text, a repeated text going to the current message
-or the next one that has it, and by thinking.json), and each user line that is a claude.ai
-message is checked against the claude.ai tree. If the nearest earlier line that belongs to a
-claude.ai message belongs to a message outside this one's claude.ai ancestry, the lines in
-between are an abandoned attempt, and the user line is linked to the last line of the
-message it follows instead (or, when that message has no lines in the events, of its
-nearest ancestor that has). claude.ai links a message re-sent after a refused, cancelled or
-edited attempt to the point before the attempt, and local Claude Code transcripts do the
-same after usage-limit replies, API errors and replaced messages, keeping the attempt as a
-dead-end branch. A message that arrived during a running turn
-(session_turns.py) is never relinked and is passed over in both walks: Claude Code folds it
-into the running turn, while claude.ai gives it an empty reply of its own.
+Order and placement (main thread)
+---------------------------------
+The server numbers events as they arrive, and the worker uploads its lines in batches, so a
+message sent from claude.ai can be numbered before lines the worker wrote earlier. The worker's
+own lines therefore keep their sequence order, and each message sent from a client (an event
+with received_at) is placed just before the first init or status event that lists its uuid in
+user_message_uuids, which is where the worker took it:
+  - a message that an init lists opened a turn, and is a user line;
+  - a message that only status events list arrived while a turn was running, and is the
+    queued_command attachment the container writes for it;
+  - a message that no init or status lists is placed by its sequence number.
+A message the worker queued itself (a task notification or an agent's message: a user event
+with isReplay and an origin) is a user line when it opens a turn, which is when it follows an
+init that lists no client message and that init follows a result; otherwise it is a
+queued_command attachment. A user event with isReplay and no origin (the output of a local
+command such as /model) is a user line. A message recalled with cancel_async_message, answered
+cancelled: true, is not a line: the worker never took it.
 
-Measured on a local transcript, which has every line type, the rule without the claude.ai
-step gives the recorded parent for 26,168 of 26,189 lines. Of the other 21, 9 are such
-re-sent messages, and 12 are the three lines at each of 4 places where Claude Code wrote a
-user message (once a scheduled-task fire) before the previous turn's turn_duration line and
-linked it after that line. The events hold no turn_duration line or any other transcript
-system line except compaction boundaries, so wherever the container's file has such lines,
-the parents here differ from it. verify_transcripts.py checks the result.
+Links
+-----
+A tool result's parent is the line holding its tool call. A compaction boundary's parent is
+null and its logicalParentUuid comes from the event. Every other line's parent is the line
+written before it. At each rewind_conversation response, the next line's parent becomes the
+parent of the rewound message, which is how Claude Code links a message that is re-sent or
+edited after an abandoned attempt.
+
+Against one session's records (63,513 events, 30 rewinds, 342 recorded main lines), these
+rules agree with the precedingAssistantUuid of all 30 rewind responses, both for the rewound
+message and for the next message sent. Over the recorded main lines they give the same 292
+lines from events, in the same order, the same kind (user line or queued attachment) for each,
+and the same nearest common ancestor for every one of them.
+
+Fields of lines made from events
+--------------------------------
+Taken from the event: type, message, uuid, and these payload fields under the name local
+transcripts use: requestId, toolUseResult, thinkingDisplay, thinkingDurationMs, wireToolInputs,
+wireIngestContext, isApiErrorMessage, error, apiError, apiErrorStatus, apiErrorParams,
+apiErrorType, refusedMessageId, isVirtual, origin and isMeta. isSynthetic becomes isMeta,
+except on a compaction summary, which gets isCompactSummary and isVisibleInTranscriptOnly as
+the recorded summary has. A summary is the first synthetic user message after a main-thread
+boundary, or a subagent's synthetic user message whose text starts as a summary does.
+
+Derived: parentUuid and sourceToolAssistantUUID (above); sessionId (the session_id of the init
+and transcript events); cwd and version (from the latest init event before the line, the first
+init's for lines before it); and on a client message's user line, origin {"kind": "human"} when
+it has a claude.ai message id, clientPlatform from client_platform, and sentAtMs from the
+payload timestamp, as the recorded lines have them.
+
+Timestamps: a worker line's comes from its payload. A client message's user line uses
+received_at, the worker's receipt (the recorded timestamp was within 21 ms of it for 6 of 6
+such lines), and its queued attachment uses created_at (the recorded one was 36 to 43 ms later
+for 4 of 4). Boundary, informational and refusal lines have no payload timestamp and use
+created_at (the one recorded boundary is 0.11 s earlier).
+
+Left in session-events.jsonl only, because transcript lines have no field for them: aborted,
+client_composed, disallowed_tools, emitted_at_ms, file_attachments, files_in_person, isReplay,
+live_index, live_turn_id, local_command_outcome, local_command_source,
+narration_block_indexes, parent_tool_use_id, priority, refusal_retry,
+requeue_if_interrupted_within_ms, resume_reason, server_received_wall_ms, shouldQuery,
+subagent_type, task_description, text_not_typed, tool_result_meta, tool_use_meta,
+trace_context, user_message_uuid, user_message_uuids and the bard_* fields.
+
+Not in the events, so left out of lines made from them: gitBranch, userType, entrypoint, slug,
+promptId, turnPromptId, turnOrigin, promptSource, permissionMode, and the fields recorded
+lines add such as perTurnEffort, madeBy, effort, advisorModel, requestedModel,
+serverClassifierRequest, serverClassifierContext, permissionDecision, sandboxed, denyLists and
+toolInputStreamMs.
+
+Known differences from the container in lines made from events:
+  - An assistant event holds the message as first streamed: stop_reason null and the usage of
+    the first chunk, without the final usage fields and resumable. In the recorded range this
+    is so for 175 of 177 main-thread and 4,467 of 4,470 subagent assistant messages.
+  - The container stores some synthetic text-only user messages as a string where the event
+    has a list of text blocks (27 of the 29 single-block ones in the recorded range).
+  - Subagent lines: every assistant event has request_id, while 481 of 4,470 recorded subagent
+    assistant lines have requestId; the recorded lines have wireToolInputs (2,762) and
+    thinkingDurationMs (1,602) where those events lack them, and lack toolUseResult where
+    708 subagent user events have it.
+  - A boundary's compactMetadata is the event's compact_metadata with its keys in camelCase;
+    the recorded one also has denyLists, preCompactOrganizations, preCompactTaskList and
+    runningTurnPrompt.
+
+Lines made without an event
+---------------------------
+Their uuid is made with uuid5 from the event they stand for.
+  - queued_command attachments (above): type, prompt (the event's message content),
+    source_uuid (the event's uuid), commandMode ("task-notification" for a task notification,
+    otherwise "prompt"), origin, timestamp, humanTurn for a claude.ai message and isMeta for a
+    synthetic one. delivery_id, rowSource, runId, usage, reminderId and rendered are not in
+    the events.
+  - A non-fork subagent's prompt line, the first line of its file: a user line holding the
+    Agent call's input.prompt (or the task_started event's prompt). Its timestamp is the
+    task_started event's created_at; the recorded prompt lines are 0.15 to 0.56 s earlier
+    (5 of 5) and have the same text.
+  - A subagent's compaction boundary, placed before each subagent compaction summary: the
+    stream has no boundary event for a subagent, so its compactMetadata is unknown and its
+    timestamp is the summary's.
+  - A fork's fork-context-ref line, whose parentLastUuid is the parent of the first line of
+    the API message holding the Agent call. Of 170 local forks checked, 160 follow that rule;
+    in the other 10 the reference skips one attachment line, a kind of line the events do not
+    hold. contextLength is not in the events.
+  - The meta file: agentType, isFork (only for a fork, as local files write it), description,
+    toolUseId, spawnDepth, and model and name from the Agent call's input.
+
+Lines the container has that the events lack, so only recorded lines contain them: attachment
+lines other than queued messages (session_context, date, deferred_tools_delta,
+total_tokens_reminder and others), stop_hook_summary system lines (the events have Stop
+hook_started and hook_response events with other fields), the user line holding a skill's
+text after a slash command, the user line of a task notification that opens a turn (a
+task_notification system event records it, without the line's text), a subagent's queued
+messages, a fork's first two lines (a copy of the Agent call and the fork instructions), and
+the events of an agent resumed after the container was replaced.
+
+Not determinable from the records: whether a message listed second by an init is a user line
+or an attachment (it is written as a user line); whether the container wrote lines for
+queued_notification events (scheduled task fires; none is written); whether the container's
+informational and refusal lines have the events' uuids, and whether a user event with
+isReplay and no origin is a user line, since none falls in a recorded range.
 """
-import sys, os, re, json, collections
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from session_turns import TurnTracker
+import sys
+import os
+import json
+import uuid
+import datetime
+import collections
 
-d = sys.argv[1]
-RENAME = {"request_id": "requestId", "tool_use_result": "toolUseResult", "thinking_display": "thinkingDisplay",
-          "thinking_duration_ms": "thinkingDurationMs", "wire_tool_inputs": "wireToolInputs",
-          "is_api_error_message": "isApiErrorMessage", "refused_message_id": "refusedMessageId",
-          "error": "error", "isMeta": "isMeta"}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import layout
+import stream
+
+# Payload fields written under the name local transcripts use for them.
+RENAME = {"request_id": "requestId", "tool_use_result": "toolUseResult",
+          "thinking_display": "thinkingDisplay", "thinking_duration_ms": "thinkingDurationMs",
+          "wire_tool_inputs": "wireToolInputs", "wire_ingest_context": "wireIngestContext",
+          "is_api_error_message": "isApiErrorMessage", "error": "error", "api_error": "apiError",
+          "api_error_status": "apiErrorStatus", "api_error_params": "apiErrorParams",
+          "api_error_type": "apiErrorType", "refused_message_id": "refusedMessageId",
+          "is_virtual": "isVirtual", "origin": "origin", "isMeta": "isMeta"}
+# model_refusal_no_fallback payload fields, under the names local refusal lines use.
+REFUSAL_FIELDS = {"content": "content", "original_model": "originalModel", "request_id": "requestId",
+                  "api_refusal_category": "apiRefusalCategory",
+                  "api_refusal_explanation": "apiRefusalExplanation",
+                  "refused_user_message_uuid": "refusedUserMessageUuid"}
+SUMMARY_PREFIXES = ("This session is being continued from a previous conversation",
+                    "<artifact-content-authored-by-others/>\nThe summarized conversation")
+NS = uuid.uuid5(uuid.NAMESPACE_URL, "claude-web-fetcher/dump/session_transcripts.py")
+made = set()
+
+
+def made_uuid(kind, source):
+    """The uuid of a line that no event identifies, made from the event it stands for."""
+    u = str(uuid.uuid5(NS, f"{kind}|{source}"))
+    made.add(u)
+    return u
 
 
 def camel(o):
     if isinstance(o, dict):
-        return {re.sub(r"_([a-z0-9])", lambda m: m.group(1).upper(), k): camel(v) for k, v in o.items()}
+        return {k.split("_")[0] + "".join(w[:1].upper() + w[1:] for w in k.split("_")[1:]): camel(v)
+                for k, v in o.items()}
     if isinstance(o, list):
         return [camel(v) for v in o]
     return o
 
 
-files = collections.defaultdict(list)       # agent id ("" for the main thread) -> transcript lines
-tool_line = collections.defaultdict(dict)   # agent id -> tool_use id -> uuid of the line holding it
-agent_calls = {}                            # tool_use id of a main-thread Agent call -> (line uuid, input)
-started = {}                                # tool_use id -> task_started payload
-first = {}                                  # agent id -> its first event's payload
-env = {"cwd": None, "first_cwd": None, "version": None}
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def epoch_ms(ts):
+    return round(datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def source_of(line):
+    """The event a line stands for: an attachment's source_uuid, otherwise its own uuid."""
+    return (line.get("attachment") or {}).get("source_uuid") or line.get("uuid")
+
+
+d = sys.argv[1]
+threads = collections.defaultdict(list)   # agent id ("" for the main thread) -> items in stream order
+clients = []                              # messages a client sent into the main thread
+rewind_req, cancel_req, recalled = {}, {}, set()
+agent_calls = {}                          # tool_use id of a main-thread Agent call -> its input
+started = {}                              # tool_use id -> (task_started payload with a prompt, created_at)
+first_payload = {}                        # agent id -> its first user or assistant event's payload
+env = {"cwd": None, "version": None}
+first_env = None
 session_id = None
-
-# The claude.ai conversation, when present, says which message a re-sent user message follows
-# (see the docstring). Each main-thread line is assigned to the claude.ai message it belongs
-# to through tool_use ids (the export adds the SendUserMessage calls), texts and the thinking
-# matches in thinking.json.
-cm = {}
-if os.path.exists(os.path.join(d, "conversation.json")):
-    cm = {m["uuid"]: m for m in json.load(open(os.path.join(d, "conversation.json")))["chat_messages"]}
-tool_owner, text_owner, think_owner = {}, {}, {}
-for m in sorted(cm.values(), key=lambda m: m["index"]):
-    for b in m.get("content") or [] if m["sender"] == "assistant" else []:
-        if b.get("type") == "tool_use":
-            tool_owner[b.get("id")] = m["uuid"]
-        elif b.get("type") == "text" and b.get("text"):
-            text_owner.setdefault(b["text"], []).append(m["uuid"])   # the same text can recur
-if cm and os.path.exists(os.path.join(d, "conversation.export.json")):
-    for m in json.load(open(os.path.join(d, "conversation.export.json")))["chat_messages"]:
-        for b in m.get("content") or []:
-            if b.get("type") == "tool_use":
-                tool_owner.setdefault(b.get("id"), m["uuid"])
-if cm and os.path.exists(os.path.join(d, "thinking.json")):
-    for key, v in json.load(open(os.path.join(d, "thinking.json"))).items():
-        think_owner[v["sequence_num"]] = key.split(":")[0]
-owner_of, parent_of, last_owned = {}, {}, {}   # line uuid -> message; line -> parent; message -> its last line
-relinked = 0
-current_owner = None   # the message the most recent assigned main-thread line belongs to
-turns, mid_turn_msgs = TurnTracker(), set()   # claude.ai messages that arrived during a running turn
+after_boundary = False                    # a main-thread boundary came after the last assistant line
+counts = collections.Counter()
 
 
-def pick_text(text):
-    """A text that several claude.ai messages contain goes to the message whose lines it
-    continues; otherwise to the earliest of them that comes after that message, since lines
-    arrive in conversation order; otherwise to the last of them."""
-    cands = text_owner.get(text) or []
-    if not cands or current_owner in cands:
-        return current_owner if cands else None
-    here = cm[current_owner]["index"] if current_owner in cm else -1
-    later = [u for u in cands if cm[u]["index"] > here]
-    return later[0] if later else cands[-1]
+def add(agent, kind, seq, **fields):
+    threads[agent].append({"kind": kind, "seq": seq, "env": env, **fields})
 
 
-for raw in open(os.path.join(d, "session-events.jsonl")):
-    e = json.loads(raw)
+def add_line(agent, line, seq, *, tool_uses=(), tool_results=(), boundary=False, replay=False):
+    add(agent, "line", seq, line=line, tool_uses=list(tool_uses), tool_results=list(tool_results),
+        boundary=boundary, replay=replay, event_uuid=line["uuid"])
+
+
+for e in stream.read_events(os.path.join(d, "session-events.jsonl")):
     p = e.get("payload") or {}
     t, sub = e.get("event_type"), p.get("subtype")
-    mid = turns.feed(e)
-    if t == "system" and sub == "init":
-        env["cwd"] = p.get("cwd") or env["cwd"]
-        env["first_cwd"] = env["first_cwd"] or p.get("cwd")
-        env["version"] = p.get("claude_code_version") or env["version"]
-        continue
-    if t == "system" and sub == "task_started" and p.get("tool_use_id"):
-        started[p["tool_use_id"]] = p
-        continue
-    if not (t in ("assistant", "user") or (t == "system" and sub == "compact_boundary")):
-        continue
+    seq = int(e["sequence_num"])
     agent = p.get("agent_id") or ""
-    session_id = session_id or p.get("session_id")
-    first.setdefault(agent, p)
-    lines = files[agent]
-    prev = lines[-1]["uuid"] if lines else None
-    if t == "system":
-        line = {"parentUuid": None, "logicalParentUuid": p.get("logical_parent_uuid"), "isSidechain": bool(agent)}
+    if t in ("user", "assistant") or (t == "system" and sub in ("init", "compact_boundary")):
+        session_id = session_id or p.get("session_id")
+    if t == "control_request":
+        req = p.get("request") or {}
+        if req.get("subtype") == "rewind_conversation":
+            rewind_req[p.get("request_id")] = req
+        elif req.get("subtype") == "cancel_async_message":
+            cancel_req[p.get("request_id")] = req.get("message_uuid")
+        continue
+    if t == "control_response":
+        r = p.get("response") or {}
+        answer = r.get("response") or {}
+        if r.get("request_id") in rewind_req and answer.get("rewound"):
+            add("", "rewind", seq, target=rewind_req[r["request_id"]].get("target_message_uuid"))
+        elif r.get("request_id") in cancel_req and answer.get("cancelled"):
+            recalled.add(cancel_req[r["request_id"]])
+        continue
+    if t == "result" and not agent:
+        add("", "result", seq)
+        continue
+    if t == "system" and sub == "init" and not agent:
+        env = {"cwd": p.get("cwd") or env["cwd"], "version": p.get("claude_code_version") or env["version"]}
+        first_env = first_env or env
+        add("", "init", seq, uuids=p.get("user_message_uuids") or [])
+        continue
+    if t == "system" and sub == "status" and not agent and p.get("user_message_uuids"):
+        add("", "status", seq, uuids=p["user_message_uuids"])
+        continue
+    if t == "system" and sub == "task_started" and p.get("tool_use_id") and p.get("prompt"):
+        started.setdefault(p["tool_use_id"], (p, e["created_at"]))
+        continue
+    if t == "system" and sub in ("compact_boundary", "informational", "model_refusal_no_fallback"):
+        line = {"parentUuid": None, "isSidechain": bool(agent)}
         if agent:
             line["agentId"] = agent
-        line.update({"type": "system", "subtype": "compact_boundary",
-                     "compactMetadata": camel(p.get("compact_metadata") or {}),
-                     "uuid": p.get("uuid") or e["event_id"], "timestamp": p.get("timestamp") or e["created_at"]})
+        line.update({"type": "system", "subtype": sub})
+        if sub == "compact_boundary":
+            line.update({"logicalParentUuid": p.get("logical_parent_uuid"), "content": "Conversation compacted",
+                         "level": "info", "compactMetadata": camel(p.get("compact_metadata") or {})})
+        elif sub == "informational":
+            line.update({"content": p.get("content"), "isMeta": False, "level": p.get("level")})
+        else:
+            line.update({REFUSAL_FIELDS[k]: p[k] for k in REFUSAL_FIELDS if k in p})
+            line.update({"isMeta": False, "level": "warning"})
+        line.update({"uuid": stream.event_uuid(e), "timestamp": e["created_at"]})
+        counts[f"{sub} lines (timestamp from created_at)"] += 1
+        if sub == "compact_boundary" and not agent:
+            after_boundary = True
+        add_line(agent, line, seq, boundary=sub == "compact_boundary")
+        continue
+    if t not in ("user", "assistant"):
+        continue
+    if not agent and e.get("received_at"):
+        clients.append({"seq": seq, "payload": p, "event": e})
+        continue
+    first_payload.setdefault(agent, p)
+    msg = p.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    line = {"parentUuid": None, "isSidechain": bool(agent)}
+    if agent:
+        line["agentId"] = agent
+    line.update({"type": t, "message": msg, "uuid": stream.event_uuid(e)})
+    line["timestamp"] = p.get("timestamp") or e["created_at"]
+    if not p.get("timestamp"):
+        counts["user and assistant lines without a payload timestamp (created_at used)"] += 1
+    if agent:
+        summary = (t == "user" and p.get("isSynthetic") and not p.get("isReplay")
+                   and text_of(content).startswith(SUMMARY_PREFIXES))
     else:
-        line = {"parentUuid": prev, "isSidechain": bool(agent)}
-        if agent:
-            line["agentId"] = agent
-        msg = p.get("message")
-        line.update({"type": t, "message": msg, "uuid": p.get("uuid") or e["event_id"],
-                     "timestamp": p.get("timestamp") or e["created_at"]})
-        for k, v in p.items():
-            if k in RENAME and v is not None:
-                line[RENAME[k]] = v
-        content = msg.get("content") if isinstance(msg, dict) else None
-        for b in content if isinstance(content, list) else []:
-            if not isinstance(b, dict):
+        summary = t == "user" and bool(p.get("isSynthetic")) and after_boundary
+        after_boundary = after_boundary and not summary and t != "assistant"
+    for k, v in p.items():
+        if k in RENAME and v is not None:
+            line[RENAME[k]] = v
+    if summary:
+        line.update({"isCompactSummary": True, "isVisibleInTranscriptOnly": True})
+        counts["compaction summaries"] += 1
+    elif p.get("isSynthetic"):
+        line["isMeta"] = True
+    if t == "assistant" and not agent:
+        for b in blocks:
+            if b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task"):
+                agent_calls[b.get("id")] = b.get("input") or {}
+    if summary and agent:
+        boundary = {"parentUuid": None, "isSidechain": True, "agentId": agent, "type": "system",
+                    "subtype": "compact_boundary", "logicalParentUuid": None, "content": "Conversation compacted",
+                    "level": "info", "uuid": made_uuid("compact_boundary", line["uuid"]),
+                    "timestamp": line["timestamp"]}
+        add_line(agent, boundary, seq, boundary=True)
+        counts["subagent compaction boundaries made before a summary"] += 1
+    add_line(agent, line, seq,
+             tool_uses=[b.get("id") for b in blocks if t == "assistant" and b.get("type") == "tool_use"],
+             tool_results=[b.get("tool_use_id") for b in blocks if t == "user" and b.get("type") == "tool_result"],
+             replay=t == "user" and not agent and bool(p.get("isReplay")) and isinstance(p.get("origin"), dict))
+
+if not session_id:
+    sys.exit("the events hold no session_id, so the transcript files cannot be named")
+session_id = layout.checked_id(session_id, "session id")
+first_env = first_env or {"cwd": "/", "version": None}
+
+
+# --- main thread: place each client message where the worker took it -------------------------
+
+def client_line(c, queued, item_env):
+    p, e = c["payload"], c["event"]
+    human = bool(p.get("bard_message_id"))
+    synthetic = bool(p.get("isMeta") or p.get("isSynthetic"))
+    if queued:
+        att = {"type": "queued_command", "prompt": (p.get("message") or {}).get("content"),
+               "source_uuid": p["uuid"], "commandMode": "prompt"}
+        if human:
+            att["origin"] = {"kind": "human"}
+        att["timestamp"] = e["created_at"]
+        if human:
+            att["humanTurn"] = True
+        if synthetic:
+            att["isMeta"] = True
+        line = {"parentUuid": None, "isSidechain": False, "attachment": att, "type": "attachment",
+                "uuid": made_uuid("queued_command", p["uuid"]), "timestamp": e["created_at"]}
+        counts["client messages written as queued_command attachments"] += 1
+    else:
+        line = {"parentUuid": None, "isSidechain": False, "type": "user", "message": p.get("message"),
+                "uuid": p["uuid"], "timestamp": e.get("received_at") or e["created_at"]}
+        if synthetic:
+            line["isMeta"] = True
+        if human:
+            line["origin"] = {"kind": "human"}
+        if p.get("timestamp"):
+            line["sentAtMs"] = epoch_ms(p["timestamp"])
+        if p.get("client_platform"):
+            line["clientPlatform"] = p["client_platform"]
+        counts["client messages written as user lines"] += 1
+    return {"kind": "line", "seq": c["seq"], "env": item_env, "line": line, "tool_uses": [],
+            "tool_results": [], "boundary": False, "replay": False, "event_uuid": p["uuid"]}
+
+
+main = threads[""]
+listed = collections.defaultdict(list)    # message uuid -> [(index in main, marker kind, seq)]
+for i, it in enumerate(main):
+    if it["kind"] in ("init", "status"):
+        for u in it["uuids"]:
+            listed[u].append((i, it["kind"], it["seq"]))
+insert = collections.defaultdict(list)    # index in main -> client lines to place before it
+for c in clients:
+    u = c["payload"].get("uuid")
+    if u in recalled:
+        counts["recalled messages left out"] += 1
+        continue
+    later = [(i, kind) for i, kind, s in listed.get(u, []) if s > c["seq"]]
+    if later:
+        at, queued = later[0][0], not any(kind == "init" for _, kind in later)
+    else:
+        at = next((i for i, it in enumerate(main) if it["seq"] > c["seq"]), len(main))
+        queued = False
+        counts["client messages placed by sequence number (no init or status lists them)"] += 1
+    item_env = main[at]["env"] if at < len(main) else env
+    insert[at].append(client_line(c, queued, item_env))
+placed = []
+for i in range(len(main) + 1):
+    placed += insert.get(i, [])
+    if i < len(main):
+        placed.append(main[i])
+main = threads[""] = placed
+
+# A message the worker queued itself opens a turn when it follows an init that lists no client
+# message, and that init follows a result. Otherwise the container has it as an attachment.
+for i, it in enumerate(main):
+    if not it.get("replay"):
+        continue
+    steps = [x for x in reversed(main[:i]) if x["kind"] in ("line", "init", "result", "status")]
+    opens = (len(steps) >= 2 and steps[0]["kind"] == "init" and not steps[0]["uuids"]
+             and steps[1]["kind"] == "result")
+    if opens:
+        counts["worker-queued messages written as user lines (they open a turn)"] += 1
+        continue
+    line = it["line"]
+    att = {"type": "queued_command", "prompt": (line.get("message") or {}).get("content"),
+           "source_uuid": line["uuid"],
+           "commandMode": "task-notification" if line["origin"].get("kind") == "task-notification" else "prompt",
+           "origin": line["origin"], "timestamp": line["timestamp"]}
+    if line.get("isMeta"):
+        att["isMeta"] = True
+    it["line"] = {"parentUuid": None, "isSidechain": False, "attachment": att, "type": "attachment",
+                  "uuid": made_uuid("queued_command", line["uuid"]), "timestamp": line["timestamp"]}
+    counts["worker-queued messages written as queued_command attachments"] += 1
+
+
+# --- links ------------------------------------------------------------------------------------
+
+def link(items):
+    """Give each line its parentUuid, cwd, sessionId and version; return the lines in order."""
+    out, tail, tool_line, parent_of, line_of = [], None, {}, {}, {}
+    for it in items:
+        if it["kind"] == "rewind":
+            target = line_of.get(it["target"])
+            if target is None:
+                counts["rewinds whose message is not a line"] += 1
                 continue
-            if t == "assistant" and b.get("type") == "tool_use":
-                tool_line[agent][b.get("id")] = line["uuid"]
-                if not agent and b.get("name") in ("Agent", "Task"):
-                    agent_calls[b.get("id")] = (line["uuid"], b.get("input") or {})
-            if t == "user" and b.get("type") == "tool_result":
-                src = tool_line[agent].get(b.get("tool_use_id"))
-                if src:
-                    line["parentUuid"] = src
-                    line["sourceToolAssistantUUID"] = src
-    if not agent and cm:
-        msg_content = (line.get("message") or {}).get("content") if isinstance(line.get("message"), dict) else None
-        owner = None
-        for b in msg_content if isinstance(msg_content, list) else []:
-            if isinstance(b, dict):
-                bt = b.get("type")
-                owner = (tool_owner.get(b.get("id")) if bt == "tool_use" else
-                         pick_text(b.get("text")) if bt == "text" else
-                         think_owner.get(int(e["sequence_num"])) if bt == "thinking" else
-                         tool_owner.get(b.get("tool_use_id")) if bt == "tool_result" else None) or owner
-        hm = p.get("bard_message_id") if t == "user" else None
-        if hm in cm and mid:
-            owner = hm                 # folded into the running turn: keep the line where it is
-            mid_turn_msgs.add(hm)
-        elif hm in cm:
-            owner = hm
-            # The message it follows, passing over messages that have no lines here and
-            # messages that arrived mid-turn (with the empty replies claude.ai gave them).
-            follows = cm[hm].get("parent_message_uuid")
-            while follows in cm and (follows not in last_owned or follows in mid_turn_msgs):
-                follows = cm[follows].get("parent_message_uuid")
-            if follows in last_owned:
-                # The nearest earlier line that belongs to a claude.ai message (other than one
-                # that arrived mid-turn): if that is not the message this one follows, the
-                # lines in between are an abandoned attempt.
-                u = line["parentUuid"]
-                while u is not None and (u not in owner_of or owner_of[u] in mid_turn_msgs):
-                    u = parent_of.get(u)
-                # Only a message outside this one's claude.ai ancestry can be an abandoned
-                # attempt; a line of an ancestor is on this message's own branch.
-                ancestors, a = set(), cm[hm].get("parent_message_uuid")
-                while a in cm and a not in ancestors:
-                    ancestors.add(a)
-                    a = cm[a].get("parent_message_uuid")
-                if u is not None and owner_of[u] not in ancestors:
-                    line["parentUuid"] = last_owned[follows]
-                    relinked += 1
-        if owner:
-            owner_of[line["uuid"]] = owner
-            last_owned[owner] = line["uuid"]
-            if not (hm in cm and mid):     # a folded message does not change the running reply
-                current_owner = owner
+            tail = parent_of[target]
+            counts["rewinds applied"] += 1
+            continue
+        if it["kind"] != "line":
+            continue
+        line = it["line"]
+        if it["boundary"]:
+            if line.get("logicalParentUuid") is None:
+                line["logicalParentUuid"] = tail
+        else:
+            line["parentUuid"] = tail
+            for tr in it["tool_results"]:
+                if tr in tool_line:
+                    line["parentUuid"] = line["sourceToolAssistantUUID"] = tool_line[tr]
+        for tu in it["tool_uses"]:
+            tool_line[tu] = line["uuid"]
+        line.update({"cwd": it["env"]["cwd"] or first_env["cwd"], "sessionId": session_id,
+                     "version": it["env"]["version"] or first_env["version"]})
         parent_of[line["uuid"]] = line["parentUuid"]
-    line.update({"cwd": env["cwd"], "sessionId": p.get("session_id") or session_id, "version": env["version"]})
-    lines.append(line)
+        line_of[it["event_uuid"]] = line["uuid"]
+        tail = line["uuid"]
+        out.append(line)
+    return out
 
 
-def write_jsonl(path, lines):
-    with open(path, "w") as f:
+files = {}
+for agent, items in threads.items():
+    if agent:
+        p0 = first_payload.get(agent) or {}
+        call = p0.get("parent_tool_use_id")
+        prompt = (agent_calls.get(call) or {}).get("prompt") or (started.get(call) or ({}, None))[0].get("prompt")
+        if p0.get("subagent_type") != "fork" and prompt:
+            ts = (started.get(call) or (None, None))[1] or items[0]["line"]["timestamp"]
+            line = {"parentUuid": None, "isSidechain": True, "agentId": agent, "type": "user",
+                    "message": {"role": "user", "content": prompt}, "uuid": made_uuid("prompt", agent),
+                    "timestamp": ts}
+            items = [{"kind": "line", "seq": -1, "env": items[0]["env"], "line": line, "tool_uses": [],
+                      "tool_results": [], "boundary": False, "replay": False, "event_uuid": line["uuid"]}] + items
+            counts["subagent prompt lines made from the Agent call"] += 1
+    files[agent] = link(items)
+
+
+# --- recorded lines ---------------------------------------------------------------------------
+
+recorded = collections.defaultdict(list)
+tp = os.path.join(d, "teleport-events.jsonl")
+if os.path.exists(tp):
+    with open(tp) as f:
+        for raw in f:
+            r = json.loads(raw) if raw.strip() else {}
+            if r.get("payload") is not None:
+                recorded[r.get("session_agent_id") or ""].append(r["payload"])
+for agent, rows in recorded.items():
+    lines = files.setdefault(agent, [])
+    rec_ids = {source_of(x) for x in rows} | {x.get("uuid") for x in rows}
+    if rows[0].get("parentUuid") is None and rows[0].get("type") != "system":
+        pos = 0                    # the recorded lines start where the transcript starts
+    else:
+        pos = next((i for i, o in enumerate(lines) if source_of(o) in rec_ids), None)
+    if pos is None:
+        pos = len(lines)
+        counts["recorded transcripts sharing no line with the events, written after them"] += 1
+    # Lines made without an event (prompt lines, subagent boundaries) give way to the recorded
+    # ones; a line from an event that the recorded lines lack is kept after them.
+    kept = [o for o in lines[pos:] if source_of(o) not in rec_ids and source_of(o) not in made]
+    files[agent] = lines[:pos] + rows + kept
+    counts["recorded lines written as teleport-events returned them"] += len(rows)
+    counts["lines made from the events that recorded lines replace"] += len(lines) - pos - len(kept)
+    counts["lines from events that the recorded lines lack, written after them"] += len(kept)
+
+
+# --- write ------------------------------------------------------------------------------------
+
+def write_jsonl(file_path, lines):
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    with open(file_path, "w") as f:
         for o in lines:
             f.write(json.dumps(o, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
-slug = re.sub(r"[^A-Za-z0-9]", "-", env["first_cwd"] or "/")
-base = os.path.join(d, "container", "root", ".claude", "projects", slug)
-subdir = os.path.join(base, session_id, "subagents")
-os.makedirs(subdir, exist_ok=True)
-write_jsonl(os.path.join(base, f"{session_id}.jsonl"), files[""])
-print("main", os.path.join(base, f"{session_id}.jsonl"), len(files[""]), "lines")
+cwd = first_env["cwd"] or "/"
+main_lines = files.pop("", [])
+write_jsonl(layout.main_transcript(d, cwd, session_id), main_lines)
+print("main", layout.main_transcript(d, cwd, session_id), len(main_lines), "lines")
+by_uuid = {o["uuid"]: o for o in main_lines if "uuid" in o}
+call_line = {}
+for o in main_lines:
+    c = (o.get("message") or {}).get("content") if o.get("type") == "assistant" else None
+    for b in c if isinstance(c, list) else []:
+        if isinstance(b, dict) and b.get("type") == "tool_use":
+            call_line.setdefault(b.get("id"), o)
 for agent, lines in sorted(files.items()):
-    if not agent:
-        continue
-    p0 = first[agent]
+    p0 = first_payload.get(agent) or {}
     call = p0.get("parent_tool_use_id")
-    spawn_uuid, call_input = agent_calls.get(call, (None, {}))
     head = []
     if p0.get("subagent_type") == "fork":
         ref = {"type": "fork-context-ref", "agentId": agent, "parentSessionId": session_id}
-        if spawn_uuid:
-            ref["parentLastUuid"] = spawn_uuid   # the main-thread line holding the call that started it
+        o = call_line.get(call)
+        if o is not None:
+            # The fork starts from the context sent with the API message that made the call.
+            mid = (o.get("message") or {}).get("id")
+            while (by_uuid.get(o.get("parentUuid")) or {}).get("type") == "assistant" and \
+                    (by_uuid[o["parentUuid"]].get("message") or {}).get("id") == mid:
+                o = by_uuid[o["parentUuid"]]
+            ref["parentLastUuid"] = o.get("parentUuid")
         head.append(ref)
-    write_jsonl(os.path.join(subdir, f"agent-{agent}.jsonl"), head + lines)
-    meta = {"agentType": p0.get("subagent_type"), "isFork": p0.get("subagent_type") == "fork",
-            "description": p0.get("task_description")}
-    for k in ("name", "model"):
-        if call_input.get(k):
-            meta[k] = call_input[k]
-    st = started.get(call) or {}
+    write_jsonl(layout.subagent_transcript(d, cwd, session_id, agent), head + lines)
+    meta = {"agentType": p0.get("subagent_type")}
+    if p0.get("subagent_type") == "fork":
+        meta["isFork"] = True
+    meta["description"] = p0.get("task_description")
+    if call:
+        meta["toolUseId"] = call
+    st = (started.get(call) or ({}, None))[0]
     if st.get("spawn_depth") is not None:
         meta["spawnDepth"] = st["spawn_depth"]
-    with open(os.path.join(subdir, f"agent-{agent}.meta.json"), "w") as f:
+    for k in ("model", "name"):
+        if (agent_calls.get(call) or {}).get(k):
+            meta[k] = agent_calls[call][k]
+    with open(layout.subagent_meta(d, cwd, session_id, agent), "w") as f:
         json.dump(meta, f, ensure_ascii=False, separators=(",", ":"))
-    print("agent", agent, len(lines), "lines", meta["agentType"], meta["description"])
-print("relinked", relinked, "main-thread user lines to the claude.ai message they follow")
+    print("agent", agent, len(head + lines), "lines", meta["agentType"], meta["description"])
+for k, v in sorted(counts.items()):
+    print(f"{v:7d}  {k}")
