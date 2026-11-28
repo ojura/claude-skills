@@ -6,8 +6,9 @@ container's projects directory (layout.py holds the paths).
 usage: python3 -I session_transcripts.py <dir>
 
 <dir> holds session-events.jsonl and, when session_events.py could fetch it,
-teleport-events.jsonl. The files are written under <dir>/container/; the paths below it are
-the container's absolute paths. The script prints how many lines came from where.
+teleport-events.jsonl (layout.recorded_lines). The files are written under <dir>/container/;
+the paths below it are the container's absolute paths. The script prints how many lines came
+from where.
 
 Recorded lines
 --------------
@@ -36,8 +37,10 @@ user_message_uuids, because the worker took the message there:
   - a message that an init lists opened a turn, and is a user line;
   - a message that only status events list arrived while a turn was running, and is the
     queued_command attachment the container writes for it;
-  - a message that is not listed by an init or status event is placed by its sequence
-    number.
+  - a message that is not listed by an init or status event goes before the first line the
+    worker wrote after it received the message (received_at), passing over queued task
+    notifications and agent messages, whose timestamps are the time they were queued. In the
+    session measured below, one event is placed this way.
 A message the worker queued itself (a task notification or an agent's message: a user event
 with isReplay and an origin) is a user line when it opens a turn: it follows an init whose
 user_message_uuids is empty, and that init follows a result. Otherwise it is a queued_command
@@ -71,15 +74,20 @@ boundary, or a subagent's synthetic user message whose text starts as a summary 
 
 Derived: parentUuid and sourceToolAssistantUUID (above); sessionId (the session_id of the init
 and transcript events); cwd and version (from the latest init event before the line, the first
-init's for lines before it); and on a client message's user line, origin {"kind": "human"} when
-it has a claude.ai message id, clientPlatform from client_platform, and sentAtMs from the
-payload timestamp, as the recorded lines have them.
+init's for lines before it); clientPlatform from client_platform and sentAtMs from the payload
+timestamp on a client message's user line; and on the user line of a message the user wrote (a
+client message without isMeta and isSynthetic; one of them has an empty bard_message_id),
+origin {"kind": "human"}, turnOrigin "human" and, unless its text is a slash command,
+promptSource "sdk". The recorded lines of such messages hold origin, turnOrigin and sentAtMs in
+6 of 6, and promptSource in 5 of 6; the sixth is a slash command.
 
-Timestamps: a worker line's comes from its payload. A client message's user line uses
-received_at, the worker's receipt (the recorded timestamp was within 21 ms of it for 6 of 6
-such lines), and its queued attachment uses created_at (the recorded one was 36 to 43 ms later
-for 4 of 4). Boundary, informational and refusal events lack a payload timestamp, so their
-lines use created_at (the one recorded boundary is 0.11 s earlier).
+Timestamps: a worker line's comes from its payload. A time taken from the server (received_at,
+created_at) is rounded to the millisecond, the form Claude Code writes
+(2026-11-27T11:17:27.100Z). A client message's user line uses received_at, the worker's receipt
+(the recorded timestamp was within 21 ms of it for 6 of 6 such lines), and its queued
+attachment uses created_at (the recorded one was 36 to 43 ms later for 4 of 4). Boundary,
+informational and refusal events lack a payload timestamp, so their lines use created_at (the
+one recorded boundary is 0.11 s earlier).
 
 Left in session-events.jsonl only, because transcript lines do not have a field for them:
 aborted,
@@ -91,7 +99,7 @@ subagent_type, task_description, text_not_typed, tool_result_meta, tool_use_meta
 trace_context, user_message_uuid, user_message_uuids and the bard_* fields.
 
 Not in the events, so left out of lines made from them: gitBranch, userType, entrypoint, slug,
-promptId, turnPromptId, turnOrigin, promptSource, permissionMode, and the fields recorded
+promptId, turnPromptId, permissionMode, and the fields recorded
 lines add such as perTurnEffort, madeBy, effort, advisorModel, requestedModel,
 serverClassifierRequest, serverClassifierContext, permissionDecision, sandboxed, denyLists and
 toolInputStreamMs.
@@ -141,12 +149,14 @@ task_notification system event records it, without the line's text), a subagent'
 messages, a fork's first two lines (a copy of the Agent call and the fork instructions), and
 the events of an agent resumed after the container was replaced.
 
-Not determinable from the records: whether a message listed second by an init is a user line
-or an attachment (it is written as a user line); whether the container wrote lines for
-queued_notification events (scheduled task fires; they are not written); whether the
-container's informational and refusal lines have the events' uuids, and whether a user event
-with isReplay but without an origin is a user line, since all such events come before the
-recorded range.
+Not determinable from the records: whether a message listed second by an init is a user line or
+an attachment (it is written as a user line); which origin and turnOrigin, if any, the line of
+a message composed by the claude.ai client holds (isMeta and isSynthetic, shouldQuery false; no
+such message is in the recorded range, and their lines are written without both); whether the
+container wrote lines for queued_notification events (scheduled task fires; they are not
+written); whether the container's informational and refusal lines have the events' uuids, and
+whether a user event with isReplay but without an origin is a user line, since all such events
+come before the recorded range.
 """
 import sys
 import os
@@ -204,6 +214,17 @@ def text_of(content):
 
 def epoch_ms(ts):
     return round(datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def ms_iso(ts):
+    """A server time such as 2026-11-26T14:57:55.758084Z in the form Claude Code writes,
+    rounded to the millisecond: 2026-11-26T14:57:55.758Z."""
+    t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")) + datetime.timedelta(microseconds=500)
+    return t.strftime("%Y-%m-%dT%H:%M:%S") + f".{t.microsecond // 1000:03d}Z"
+
+
+def seconds(ts):
+    return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
 
 
 def source_of(line):
@@ -283,7 +304,7 @@ for e in stream.read_events(os.path.join(d, "session-events.jsonl")):
         else:
             line.update({REFUSAL_FIELDS[k]: p[k] for k in REFUSAL_FIELDS if k in p})
             line.update({"isMeta": False, "level": "warning"})
-        line.update({"uuid": stream.event_uuid(e), "timestamp": e["created_at"]})
+        line.update({"uuid": stream.event_uuid(e), "timestamp": ms_iso(e["created_at"])})
         counts[f"{sub} lines (timestamp from created_at)"] += 1
         if sub == "compact_boundary" and not agent:
             after_boundary = True
@@ -302,7 +323,7 @@ for e in stream.read_events(os.path.join(d, "session-events.jsonl")):
     if agent:
         line["agentId"] = agent
     line.update({"type": t, "message": msg, "uuid": stream.event_uuid(e)})
-    line["timestamp"] = p.get("timestamp") or e["created_at"]
+    line["timestamp"] = p.get("timestamp") or ms_iso(e["created_at"])
     if not p.get("timestamp"):
         counts["user and assistant lines without a payload timestamp (created_at used)"] += 1
     if agent:
@@ -345,28 +366,34 @@ first_env = first_env or {"cwd": "/", "version": None}
 
 def client_line(c, queued, item_env):
     p, e = c["payload"], c["event"]
-    human = bool(p.get("bard_message_id"))
     synthetic = bool(p.get("isMeta") or p.get("isSynthetic"))
+    human = not synthetic        # the user wrote it; its bard_message_id can be empty
     if queued:
         att = {"type": "queued_command", "prompt": (p.get("message") or {}).get("content"),
                "source_uuid": p["uuid"], "commandMode": "prompt"}
         if human:
             att["origin"] = {"kind": "human"}
-        att["timestamp"] = e["created_at"]
+        att["timestamp"] = ms_iso(e["created_at"])
         if human:
             att["humanTurn"] = True
         if synthetic:
             att["isMeta"] = True
         line = {"parentUuid": None, "isSidechain": False, "attachment": att, "type": "attachment",
-                "uuid": made_uuid("queued_command", p["uuid"]), "timestamp": e["created_at"]}
+                "uuid": made_uuid("queued_command", p["uuid"]), "timestamp": ms_iso(e["created_at"])}
         counts["client messages written as queued_command attachments"] += 1
     else:
         line = {"parentUuid": None, "isSidechain": False, "type": "user", "message": p.get("message"),
-                "uuid": p["uuid"], "timestamp": e.get("received_at") or e["created_at"]}
+                "uuid": p["uuid"], "timestamp": ms_iso(e.get("received_at") or e["created_at"])}
         if synthetic:
             line["isMeta"] = True
         if human:
             line["origin"] = {"kind": "human"}
+            line["turnOrigin"] = "human"
+            content = (p.get("message") or {}).get("content")
+            typed = content if isinstance(content, str) else ([x.get("text") or "" for x in content or []
+                                                                if isinstance(x, dict) and x.get("type") == "text"] or [""])[-1]
+            if not typed.startswith("/"):
+                line["promptSource"] = "sdk"      # the recorded slash command's line lacks it
         if p.get("timestamp"):
             line["sentAtMs"] = epoch_ms(p["timestamp"])
         if p.get("client_platform"):
@@ -392,9 +419,17 @@ for c in clients:
     if later:
         at, queued = later[0][0], not any(kind == "init" for _, kind in later)
     else:
+        # The worker took it at received_at: it goes before the first line the worker wrote
+        # after that time. Queued task notifications and agent messages hold the time they were
+        # queued, not written, and system lines the server's time, so they are passed over.
+        received = seconds(c["event"].get("received_at") or c["event"]["created_at"])
         at = next((i for i, it in enumerate(main) if it["seq"] > c["seq"]), len(main))
+        while at < len(main) and not (main[at]["kind"] == "line" and not main[at]["replay"]
+                                      and main[at]["line"].get("type") in ("user", "assistant")
+                                      and seconds(main[at]["line"]["timestamp"]) > received):
+            at += 1
         queued = False
-        counts["client messages placed by sequence number (not listed by an init or status event)"] += 1
+        counts["client messages placed by the time the worker received them (not listed by an init or status event)"] += 1
     item_env = main[at]["env"] if at < len(main) else env
     insert[at].append(client_line(c, queued, item_env))
 placed = []
@@ -471,7 +506,8 @@ for agent, items in threads.items():
         call = p0.get("parent_tool_use_id")
         prompt = (agent_calls.get(call) or {}).get("prompt") or (started.get(call) or ({}, None))[0].get("prompt")
         if p0.get("subagent_type") != "fork" and prompt:
-            ts = (started.get(call) or (None, None))[1] or items[0]["line"]["timestamp"]
+            created = (started.get(call) or (None, None))[1]
+            ts = ms_iso(created) if created else items[0]["line"]["timestamp"]
             line = {"parentUuid": None, "isSidechain": True, "agentId": agent, "type": "user",
                     "message": {"role": "user", "content": prompt}, "uuid": made_uuid("prompt", agent),
                     "timestamp": ts}
