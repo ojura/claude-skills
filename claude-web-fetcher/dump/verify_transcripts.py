@@ -61,32 +61,49 @@ subagents):
   only come after every line written before that time.
 
 Fields outside the recorded range. Each line must have parentUuid, isSidechain, type, uuid,
-timestamp and sessionId; a subagent line agentId; a user or assistant line message equal to its
-event's, which is the only record there although it is not always the message Claude Code
-wrote: of the 7,542 recorded rows that are user or assistant events, 4,642 assistant rows have
-another stop_reason and usage (the event's stop_reason is null), and 28 user rows hold as a
-string what the event holds as text blocks (27 synthetic messages and one slash command, whose
-row holds the command's text); a tool result sourceToolAssistantUUID; a compaction boundary
-subtype, logicalParentUuid and compactMetadata (the event's compact_metadata with camelCase
-keys, extra keys allowed); an informational or refusal line subtype and content. cwd and
-version may be present and then equal the latest init event's cwd and claude_code_version; the
-recorded rows do not contain them (for the lines before the first init event, the first
-init's). The event fields in FIELD_NAMES must keep their value under their transcript name.
-Whether a line must have one depends on the Claude Code version that wrote it (requestId, for
-example, is on 658 of the 4,647 recorded assistant rows that are events): the checker requires
-a field only for the versions where every recorded row whose event has the field contains it.
-Any other key is reported, because the records do not give its value.
+timestamp and sessionId, and a subagent line agentId. cwd and version may be present and then
+equal the cwd and claude_code_version of the init event of the process that wrote the line: the
+latest init before the event, or for a claude.ai message the latest init up to the first init
+or status event that lists it (for a line before the first init, the first init). The recorded
+rows do not contain cwd and version. A user or assistant line holds its event's message, the
+only record there although it is not always the message Claude Code wrote: of the 7,542
+recorded rows that are user or assistant events, 4,642 assistant rows have another stop_reason
+and usage (the event's stop_reason is null), and 28 user rows hold as a string what the event
+holds as text blocks (27 synthetic messages and one slash command, whose row holds the
+command's text). A tool result holds sourceToolAssistantUUID. The event fields in FIELD_NAMES
+keep their value under their transcript name. A claude.ai message written as a user line holds
+origin {"kind": "human"}, turnOrigin "human" and sentAtMs, the event's timestamp in
+milliseconds (6 of 6 recorded rows), and may hold promptSource "sdk" (5 of 6). A compaction
+summary (an isSynthetic user event whose text says the session is being continued from a
+previous conversation) holds isCompactSummary and isVisibleInTranscriptOnly, both true, and not
+isMeta. Whether a line must have one of these fields depends on the Claude Code version that
+wrote it (requestId, for example, is on 658 of the 4,647 recorded assistant rows that are
+events): the checker requires such a field only for the versions where every recorded row whose
+event gives the field contains it. Local transcripts decide the system lines: every one of
+1,736 compaction boundaries has content "Conversation compacted" and level "info" (1,177 also
+isMeta false); every one of 4,335 informational lines has content, level and isMeta false;
+every one of 590 refusal lines has level "warning", isMeta false, originalModel, requestId,
+apiRefusalCategory, apiRefusalExplanation and refusedUserMessageUuid (null in 61). A compaction
+boundary also holds logicalParentUuid and the event's compact_metadata as compactMetadata with
+camelCase keys (extra keys allowed). Any other key is reported, because the records do not give
+its value.
 
-Subagent files. A file exists for each agent with events or recorded rows, next to a meta file
-with agentType, description and toolUseId from the events, spawnDepth from task_started,
-isFork only for a fork (as true), and name and model when the Agent call's input has them. A
-fork's file starts with a fork-context-ref line (agentId, parentSessionId, parentLastUuid),
-then an assistant line holding the Agent call and a user line with its tool result and the fork
+Subagent files. The stream has no compaction boundary of a subagent, but it has the summary
+that follows each one, and in the recorded rows each of the 10 compaction summaries follows its
+boundary, with only a session_context and a date attachment line between them, which the stream
+lacks. So a subagent file outside the recorded range must hold a boundary line before each
+summary line, with only attachment lines between them, with a null parent, logicalParentUuid
+equal to the line before it and the boundary fields above; its compactMetadata and timestamp
+are not checked. A file exists for each agent with events or recorded rows, next to a meta file
+with agentType, description and toolUseId from the events, spawnDepth from task_started, isFork
+only for a fork (as true), and name and model when the Agent call's input has them. A fork's
+file starts with a fork-context- ref line (agentId, parentSessionId, parentLastUuid), then an
+assistant line holding the Agent call and a user line with its tool result and the fork
 instructions. Any other subagent's file starts with a user line holding the prompt given in
-task_started. parentLastUuid must be the parent of the first assistant line of the API
-response that made the Agent call, as in 622 of the 685 local forks measured in
-~/.claude/projects (main files up to 400 MB); in 15 others it is the line before a run of
-attachment lines, and in the remaining 48 another attachment or system line.
+task_started. parentLastUuid must be the parent of the first assistant line of the API response
+that made the Agent call, as in 622 of the 685 local forks measured in ~/.claude/projects (main
+files up to 400 MB); in 15 others it is the line before a run of attachment lines, and in the
+remaining 48 another attachment or system line.
 
 Not checked, because the records do not give the value: a fork's contextLength, the fork
 instructions text outside the recorded range, the other keys of a queued_command attachment
@@ -116,12 +133,12 @@ FIELD_NAMES = {"request_id": "requestId", "tool_use_result": "toolUseResult",
                "api_error_status": "apiErrorStatus", "api_error_type": "apiErrorType",
                "origin": "origin", "refused_message_id": "refusedMessageId",
                "refusal_retry": "refusalRetry", "client_platform": "clientPlatform",
+               "is_virtual": "isVirtual", "original_model": "originalModel",
+               "api_refusal_category": "apiRefusalCategory",
+               "api_refusal_explanation": "apiRefusalExplanation",
+               "refused_user_message_uuid": "refusedUserMessageUuid",
                "isMeta": "isMeta", "isSynthetic": "isMeta"}
-STRUCTURAL = {"parentUuid", "isSidechain", "type", "uuid", "timestamp", "sessionId", "agentId",
-              "message", "cwd", "version", "sourceToolAssistantUUID", "subtype",
-              "logicalParentUuid", "compactMetadata", "content", "level", "attachment",
-              "isCompactSummary", "isVisibleInTranscriptOnly"}
-
+SUMMARY_TEXT = "This session is being continued from a previous conversation"
 
 def when(s):
     return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() if s else None
@@ -237,6 +254,21 @@ class Records:
             return None, None, None
         return self.inits[max(bisect.bisect_right(self.init_seqs, seq) - 1, 0)]
 
+    def writer_init(self, u):
+        """The init event of the process that wrote the line: for a claude.ai message the latest
+        init up to the first init or status that lists it, otherwise the latest before the event."""
+        e = self.ev[u]
+        return self.init_at(self.first_listed.get(u, e["seq"]) if self.client(u) else e["seq"])
+
+    def summary(self, u):
+        """True for the user event that holds a compaction's summary."""
+        e = self.ev.get(u)
+        if not e or e["type"] != "user" or not e["p"].get("isSynthetic"):
+            return False
+        c = (e["p"].get("message") or {}).get("content")
+        text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c if isinstance(b, dict)) if isinstance(c, list) else ""
+        return SUMMARY_TEXT in text
+
     def client(self, u):
         e = self.ev.get(u)
         return bool(e and e["type"] == "user" and e["received"])
@@ -263,19 +295,62 @@ class Records:
 
 # ---- fields the recorded rows show are always written ----
 
+def expected_fields(R, u):
+    """The fields an event's line holds besides the structural ones: (name, value, rule). rule is
+    "required" when every line of local transcripts of that kind has the field, "learned" when
+    the recorded rows decide it (learn_required), "optional" when a line may leave it out."""
+    e = R.ev[u]
+    p = e["p"]
+    out = []
+    refusal = e["sub"] == "model_refusal_no_fallback"
+    for key, name in FIELD_NAMES.items():
+        # A refusal line keeps a null field: 61 of the 590 local refusal lines hold
+        # refusedUserMessageUuid null.
+        if (p.get(key) is None and not (refusal and key in p)) or (key == "isSynthetic" and R.summary(u)):
+            continue
+        out.append((name, True if key == "isSynthetic" else p[key], "required" if refusal else "learned"))
+    if e["sub"] in ("informational", "model_refusal_no_fallback"):
+        # Local transcripts: every one of 4,335 informational and 590 refusal lines has isMeta
+        # false and a level, and every refusal line has level "warning".
+        out += [("isMeta", False, "required"),
+                ("level", p.get("level") if e["sub"] == "informational" else "warning", "required")]
+    if R.client(u) and e["type"] == "user":
+        ts = when(p.get("timestamp"))
+        out += [("origin", {"kind": "human"}, "learned"), ("turnOrigin", "human", "learned"),
+                ("promptSource", "sdk", "optional")]
+        if ts is not None:
+            out.append(("sentAtMs", int(round(ts * 1000)), "learned"))
+    if R.summary(u):
+        out += [("isCompactSummary", True, "learned"), ("isVisibleInTranscriptOnly", True, "learned")]
+    if e["sub"] == "compact_boundary":
+        out += BOUNDARY_FIELDS
+    return out
+
+
+# Local transcripts: all 1,736 compaction boundaries have this content and level; 1,177 have
+# isMeta false and the others leave it out.
+BOUNDARY_FIELDS = [("content", "Conversation compacted", "required"), ("level", "info", "required"),
+                   ("isMeta", False, "optional")]
+
+
+def base_keys(agent):
+    return {"parentUuid", "isSidechain", "type", "uuid", "timestamp", "sessionId", "cwd", "version"} | (
+        {"agentId"} if agent else set())
+
+
 def learn_required(R):
-    """(payload field, Claude Code version, main or subagent) -> True when every recorded row whose
-    event has the field contains it under its transcript name."""
+    """(field, Claude Code version, main or subagent) -> True when every recorded row whose event
+    gives the field contains it."""
     seen = collections.defaultdict(lambda: [0, 0])
     for agent, rows in (R.recorded or {}).items():
         for row in rows:
-            e = R.ev.get(row.get("uuid"))
-            if not e:
+            u = row.get("uuid")
+            if u not in R.ev:
                 continue
-            version = R.init_at(e["seq"])[2]
-            for k, name in FIELD_NAMES.items():
-                if e["p"].get(k) is not None:
-                    s = seen[(k, version, bool(agent))]
+            version = R.writer_init(u)[2]
+            for name, _, rule in expected_fields(R, u):
+                if rule == "learned":
+                    s = seen[(name, version, bool(agent))]
                     s[0] += name in row
                     s[1] += 1
     return {key: present == total for key, (present, total) in seen.items()}
@@ -326,6 +401,8 @@ def check_file(R, rep, required, agent, path, label):
                 rep("LINE IN THE WRONG FILE", label, n, u, f"its source event belongs to {R.ev[src]['agent'] or 'the main thread'}")
         elif u in rec:
             kind.append(("recorded", u))
+        elif agent and o.get("subtype") == "compact_boundary" and i + 1 < len(body) and R.summary(body[i + 1][1]["uuid"]):
+            kind.append(("boundary", u))      # the stream has no subagent boundaries; see the docstring
         else:
             kind.append(("other", u))
     source = lambda i: kind[i][1] if kind[i][0] in ("event", "queued") else None
@@ -368,7 +445,16 @@ def check_file(R, rep, required, agent, path, label):
             if not (agent and i < (2 if is_fork else 1)):
                 rep("LINE WITHOUT A RECORD", label, n, u, describe(o))
             continue
+        if k == "boundary":
+            check_made_boundary(R, rep, agent, o, body[i - 1][1]["uuid"] if i else None, label, n)
+            continue
         check_line(R, rep, required, agent, o, s, k, label, n)
+        if R.summary(s):
+            j = i - 1
+            while j >= 0 and body[j][1].get("type") == "attachment":
+                j -= 1
+            if j < 0 or body[j][1].get("subtype") != "compact_boundary":
+                rep("COMPACTION SUMMARY WITHOUT A BOUNDARY BEFORE IT", label, n, u)
 
     # parents
     tool_line, prev = {}, None
@@ -510,19 +596,26 @@ def check_line(R, rep, required, agent, o, u, k, label, n):
         rep("WRONG FIELD VALUE" if "agentId" in o else "FIELD MISSING", label, n, f"{o['uuid']} agentId", str(o.get("agentId")))
     if not agent and "agentId" in o:
         rep("WRONG FIELD VALUE", label, n, f"{o['uuid']} agentId", "a main-thread line")
-    _, cwd, version = R.init_at(e["seq"])
+    _, cwd, version = R.writer_init(u)
     for key, want in (("cwd", cwd), ("version", version)):
         if key in o and (o[key] is None or o[key] != want):
-            rep("WRONG FIELD VALUE", label, n, f"{o['uuid']} {key}", f"{o[key]!r}, the latest init has {want!r}")
+            rep("WRONG FIELD VALUE", label, n, f"{o['uuid']} {key}", f"{o[key]!r}, the writer's init has {want!r}")
+    allowed = base_keys(agent)
     if k == "queued":
-        allowed = set(STRUCTURAL)
+        allowed.add("attachment")
     else:
-        if e["type"] in ("user", "assistant") and o.get("message") != p.get("message"):
-            rep("MESSAGE DIFFERS FROM ITS EVENT", label, n, u)
-        if e["type"] == "system":
+        if e["type"] in ("user", "assistant"):
+            allowed.add("message")
+            if o.get("message") != p.get("message"):
+                rep("MESSAGE DIFFERS FROM ITS EVENT", label, n, u)
+            if any(b.get("type") == "tool_result" for b in blocks(p)):
+                allowed.add("sourceToolAssistantUUID")
+        else:
+            allowed |= {"subtype", "content"}
             if o.get("subtype") != e["sub"]:
                 rep("WRONG FIELD VALUE", label, n, f"{u} subtype", str(o.get("subtype")))
             if e["sub"] == "compact_boundary":
+                allowed |= {"logicalParentUuid", "compactMetadata"}
                 if o.get("logicalParentUuid") != p.get("logical_parent_uuid"):
                     rep("WRONG FIELD VALUE", label, n, f"{u} logicalParentUuid", str(o.get("logicalParentUuid")))
                 cm, want = o.get("compactMetadata"), camel(p.get("compact_metadata") or {})
@@ -530,22 +623,15 @@ def check_line(R, rep, required, agent, o, u, k, label, n):
                     rep("WRONG FIELD VALUE" if "compactMetadata" in o else "FIELD MISSING", label, n, f"{u} compactMetadata")
             elif o.get("content") != p.get("content"):
                 rep("WRONG FIELD VALUE" if "content" in o else "FIELD MISSING", label, n, f"{u} content")
-        allowed = set(STRUCTURAL)
-        for key, name in FIELD_NAMES.items():
-            v = p.get(key)
-            if v is None:
-                continue
+        for name, want, rule in expected_fields(R, u):
             allowed.add(name)
-            want = True if key == "isSynthetic" else v
             if name in o:
                 if o[name] != want:
                     rep("WRONG FIELD VALUE", label, n, f"{u} {name}", f"{json.dumps(o[name])[:60]} != {json.dumps(want)[:60]}")
-            elif key == "isSynthetic" and o.get("isCompactSummary"):
-                pass
-            elif required.get((key, version, bool(agent))):
-                rep("FIELD MISSING", label, n, f"{u} {name}", f"the event has {key}")
-            elif (key, version, bool(agent)) not in required:
-                rep.unchecked[f"event fields without recorded rows of their Claude Code version: {name}"] += 1
+            elif rule == "required" or (rule == "learned" and required.get((name, version, bool(agent)))):
+                rep("FIELD MISSING", label, n, f"{u} {name}", f"expected {json.dumps(want)[:60]}")
+            elif rule == "learned" and (name, version, bool(agent)) not in required:
+                rep.unchecked[f"fields without recorded rows of their Claude Code version: {name}"] += 1
     for key in o:
         if key not in allowed:
             rep("FIELD WITHOUT A RECORD", label, n, f"{o['uuid']} {key}", json.dumps(o[key])[:60])
@@ -570,6 +656,32 @@ def check_line(R, rep, required, agent, o, u, k, label, n):
         if t > when(e["created"]) + CLIENT_LINE_SLACK:
             rep("WRONG TIMESTAMP", label, n, o["uuid"], f"{ts}, after the event's created_at {e['created']}")
         rep.unchecked["timestamps the records bound only from above (boundaries, informational and refusal lines)"] += 1
+
+
+def check_made_boundary(R, rep, agent, o, before, label, n):
+    """A subagent compaction boundary, which the splitter has to make: its summary is in the
+    stream, the boundary is not."""
+    u = o["uuid"]
+    allowed = base_keys(agent) | {"subtype", "logicalParentUuid", "compactMetadata", "content", "level", "isMeta"}
+    for key in ("isSidechain", "sessionId", "agentId", "timestamp"):
+        if key not in o:
+            rep("FIELD MISSING", label, n, f"{u} {key}")
+    if o.get("isSidechain") is not True or o.get("sessionId") != R.session_id or o.get("agentId") != agent:
+        rep("WRONG FIELD VALUE", label, n, f"{u} isSidechain, sessionId or agentId")
+    if o.get("logicalParentUuid") != before:
+        rep("WRONG FIELD VALUE", label, n, f"{u} logicalParentUuid", f"{o.get('logicalParentUuid')}, the line before it is {before}")
+    for name, want, rule in BOUNDARY_FIELDS:
+        if name in o and o[name] != want:
+            rep("WRONG FIELD VALUE", label, n, f"{u} {name}", json.dumps(o[name])[:60])
+        elif name not in o and rule == "required":
+            rep("FIELD MISSING", label, n, f"{u} {name}")
+    for key in o:
+        if key not in allowed:
+            rep("FIELD WITHOUT A RECORD", label, n, f"{u} {key}", json.dumps(o[key])[:60])
+    ts = o.get("timestamp")
+    if ts is not None and (not isinstance(ts, str) or not TS_FORM.fullmatch(ts)):
+        rep("TIMESTAMP FORM", label, n, u, str(ts))
+    rep.unchecked["compactMetadata and timestamp of subagent compaction boundaries"] += 1
 
 
 def nearest(u, par, pos, body, test, limit):
