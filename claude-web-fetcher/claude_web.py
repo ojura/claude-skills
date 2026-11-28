@@ -545,34 +545,70 @@ class ClaudeWeb:
         return self._get_json(f"/v1/sessions/{session_id}", self._ccr())
 
     def get_session_events(self, session_id: str, limit=1000, after_id: str | None = None):
+        """One page of /v1/sessions/{id}/events, oldest first: {data, first_id, has_more,
+        last_id}; pass last_id as after_id for the next page. For a Code session these are the
+        events code_session_events returns, each as its bare payload with created_at, without
+        the sequence_num, event_type, source and received_at that session_transcripts.py
+        needs."""
         params = f"?limit={limit}"
         if after_id:
             params += f"&after_id={urllib.parse.quote(after_id)}"
         return self._get_json(f"/v1/sessions/{session_id}/events{params}", self._ccr())
 
     def conversation_session(self, conversation_uuid: str) -> dict | None:
-        """The Claude Code session a claude.ai conversation's tools run in, or None. The
-        session is tagged bard-conversation:<conversation uuid>."""
+        """The Claude Code session that runs a claude.ai conversation's tools, or None. The
+        server tags that session bard-conversation:<conversation uuid>."""
         tag = urllib.parse.quote(f"bard-conversation:{conversation_uuid}", safe="")
         q = f"tags={tag}&statuses=active&statuses=paused&statuses=failed&statuses=archived&limit=10"
         data = self._get_json(f"/v1/code/sessions?{q}", self._ccr()).get("data", [])
         return data[0] if data else None
 
     def code_session_events(self, session_id: str, cursor: str | None = None, limit=500) -> dict:
-        """One page of /v1/code/sessions/{id}/events, newest first: {data, next_cursor}.
-        Pass next_cursor back to get the page before it; an empty next_cursor ends the
-        stream. This stream holds the session's transcript: user, assistant, tool results,
-        subagent (marked agent_id) and system events. Its thinking blocks carry signatures,
-        and as text the block's summary titles followed by "…". It is a different stream from
-        get_session_events, which returns environment logs."""
+        """One page of /v1/code/sessions/{id}/events, newest first: {data, next_cursor,
+        resume_cursor}. Pass next_cursor back to get the page before it; an empty next_cursor
+        ends the stream.
+
+        Each event is {event_id, event_type, sequence_num, created_at, source, payload}, and an
+        event a client sent also has received_at. The stream records what the session's worker
+        and its clients sent: the main thread's and the subagents' (marked agent_id) user and
+        assistant messages, system events, results, and control requests and responses. It is
+        not the transcript Claude Code writes in the container: the server numbers events as
+        they arrive, the worker sends some lines in batches, and many transcript lines have no
+        event (session_transcripts.py describes both). Thinking blocks hold their signatures,
+        and as text the block's summary titles followed by "…"."""
         q = f"?limit={limit}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
         return self._get_json(f"/v1/code/sessions/{session_id}/events{q}", self._ccr())
+
+    def code_session_teleport_events(self, session_id: str, cursor: str | None = None, limit=1000,
+                                     subagents=False, session_agent_id: str | None = None) -> dict:
+        """One page of /v1/code/sessions/{id}/teleport-events, oldest first: {data,
+        next_cursor}. Pass next_cursor back for the next page; a missing next_cursor ends it.
+
+        Each row is {created_at, event_id, event_type, is_compaction, payload}, and payload is a
+        transcript line as Claude Code wrote it in the session's container, with its own
+        parentUuid. Without options the rows are the main transcript from its last compaction
+        on: the lines that compaction preserved, the boundary (is_compaction true) and every
+        later line. subagents=True returns the subagents' transcripts instead, sorted by agent
+        and with session_agent_id on each row: an agent that never compacted from its prompt
+        line, one that compacted from its last compaction on. session_agent_id returns one
+        agent's rows. Asked through this client for from_first_event=true, the server returned
+        the same rows; Claude Code's own client sends that option with its sign-in token, and
+        whether the server returns earlier lines to it was not checked."""
+        q = {"limit": limit}
+        if cursor:
+            q["cursor"] = cursor
+        if subagents:
+            q["subagents"] = "true"
+        if session_agent_id:
+            q["session_agent_id"] = session_agent_id
+        return self._get_json(f"/v1/code/sessions/{session_id}/teleport-events?{urllib.parse.urlencode(q)}",
+                              self._ccr())
 
     def session_file(self, session_id: str, path: str) -> bytes:
         """A file synced from a Code session's environment, readable while the session is
         disconnected. The server accepts only paths under /mnt/user-data/outputs,
-        /mnt/user-data/working and /mnt/project-files (400 otherwise) and returns 404 for a
-        path it holds no synced copy of."""
+        /mnt/user-data/working and /mnt/project-files (400 otherwise), and returns 404 when it
+        has not synced the path."""
         q = urllib.parse.urlencode({"path": path})
         return self._get(f"/v1/code/sessions/{session_id}/file?{q}", self._ccr())
 
