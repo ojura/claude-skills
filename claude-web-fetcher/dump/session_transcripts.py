@@ -6,8 +6,8 @@ container's projects directory (layout.py holds the paths).
 usage: python3 -I session_transcripts.py <dir>
 
 <dir> holds session-events.jsonl and, when session_events.py could fetch it,
-teleport-events.jsonl. The files are written under <dir>/container/, which mirrors the
-container's absolute paths. The script prints how many lines came from where.
+teleport-events.jsonl. The files are written under <dir>/container/; the paths below it are
+the container's absolute paths. The script prints how many lines came from where.
 
 Recorded lines
 --------------
@@ -19,8 +19,8 @@ that compacted, the lines from its last compaction on. The recorded lines are wr
 as returned. They replace the lines made from the events from the first line the two share,
 or, when the recorded lines start the transcript, the whole file. The server returns them
 without cwd, version, gitBranch, userType and entrypoint. A line made from an event that the
-recorded lines lack is written after them. Recorded lines that share no line with the events
-are written after the lines made from the events: the stream lacks the user and assistant
+recorded lines lack is written after them. Recorded lines that do not share a line with the
+events are written after the lines made from the events: the stream lacks the user and assistant
 events of an agent that was resumed after the session's container was replaced, so such an
 agent's file has a gap between the two parts.
 
@@ -30,18 +30,19 @@ Order and placement (main thread)
 ---------------------------------
 The server numbers events as they arrive, and the worker uploads its lines in batches, so a
 message sent from claude.ai can be numbered before lines the worker wrote earlier. The worker's
-own lines therefore keep their sequence order, and each message sent from a client (an event
-with received_at) is placed just before the first init or status event that lists its uuid in
-user_message_uuids, which is where the worker took it:
+own lines therefore keep their sequence order. Each message sent from a client (an event with
+received_at) is placed just before the first init or status event that lists its uuid in
+user_message_uuids, because the worker took the message there:
   - a message that an init lists opened a turn, and is a user line;
   - a message that only status events list arrived while a turn was running, and is the
     queued_command attachment the container writes for it;
-  - a message that no init or status lists is placed by its sequence number.
+  - a message that is not listed by an init or status event is placed by its sequence
+    number.
 A message the worker queued itself (a task notification or an agent's message: a user event
-with isReplay and an origin) is a user line when it opens a turn, which is when it follows an
-init that lists no client message and that init follows a result; otherwise it is a
-queued_command attachment. A user event with isReplay and no origin (the output of a local
-command such as /model) is a user line. A message recalled with cancel_async_message, answered
+with isReplay and an origin) is a user line when it opens a turn: it follows an init whose
+user_message_uuids is empty, and that init follows a result. Otherwise it is a queued_command
+attachment. A user event with isReplay but without an origin (the output of a local command
+such as /model) is a user line. A message recalled with cancel_async_message, answered
 cancelled: true, is not a line: the worker never took it.
 
 Links
@@ -49,8 +50,8 @@ Links
 A tool result's parent is the line holding its tool call. A compaction boundary's parent is
 null and its logicalParentUuid comes from the event. Every other line's parent is the line
 written before it. At each rewind_conversation response, the next line's parent becomes the
-parent of the rewound message, which is how Claude Code links a message that is re-sent or
-edited after an abandoned attempt.
+parent of the rewound message: Claude Code links a message that is re-sent or edited after an
+abandoned attempt this way.
 
 Against one session's records (63,513 events, 30 rewinds, 342 recorded main lines), these
 rules agree with the precedingAssistantUuid of all 30 rewind responses, both for the rewound
@@ -64,8 +65,8 @@ Taken from the event: type, message, uuid, and these payload fields under the na
 transcripts use: requestId, toolUseResult, thinkingDisplay, thinkingDurationMs, wireToolInputs,
 wireIngestContext, isApiErrorMessage, error, apiError, apiErrorStatus, apiErrorParams,
 apiErrorType, refusedMessageId, isVirtual, origin and isMeta. isSynthetic becomes isMeta,
-except on a compaction summary, which gets isCompactSummary and isVisibleInTranscriptOnly as
-the recorded summary has. A summary is the first synthetic user message after a main-thread
+except on a compaction summary: it gets isCompactSummary and isVisibleInTranscriptOnly, as the
+recorded summary has them. A summary is the first synthetic user message after a main-thread
 boundary, or a subagent's synthetic user message whose text starts as a summary does.
 
 Derived: parentUuid and sourceToolAssistantUUID (above); sessionId (the session_id of the init
@@ -77,10 +78,11 @@ payload timestamp, as the recorded lines have them.
 Timestamps: a worker line's comes from its payload. A client message's user line uses
 received_at, the worker's receipt (the recorded timestamp was within 21 ms of it for 6 of 6
 such lines), and its queued attachment uses created_at (the recorded one was 36 to 43 ms later
-for 4 of 4). Boundary, informational and refusal lines have no payload timestamp and use
-created_at (the one recorded boundary is 0.11 s earlier).
+for 4 of 4). Boundary, informational and refusal events lack a payload timestamp, so their
+lines use created_at (the one recorded boundary is 0.11 s earlier).
 
-Left in session-events.jsonl only, because transcript lines have no field for them: aborted,
+Left in session-events.jsonl only, because transcript lines do not have a field for them:
+aborted,
 client_composed, disallowed_tools, emitted_at_ms, file_attachments, files_in_person, isReplay,
 live_index, live_turn_id, local_command_outcome, local_command_source,
 narration_block_indexes, parent_tool_use_id, priority, refusal_retry,
@@ -121,7 +123,7 @@ Their uuid is made with uuid5 from the event they stand for.
     task_started event's created_at; the recorded prompt lines are 0.15 to 0.56 s earlier
     (5 of 5) and have the same text.
   - A subagent's compaction boundary, placed before each subagent compaction summary: the
-    stream has no boundary event for a subagent, so its compactMetadata is unknown and its
+    stream does not record a subagent's boundary, so its compactMetadata is unknown and its
     timestamp is the summary's.
   - A fork's fork-context-ref line, whose parentLastUuid is the parent of the first line of
     the API message holding the Agent call. Of 170 local forks checked, 160 follow that rule;
@@ -141,9 +143,10 @@ the events of an agent resumed after the container was replaced.
 
 Not determinable from the records: whether a message listed second by an init is a user line
 or an attachment (it is written as a user line); whether the container wrote lines for
-queued_notification events (scheduled task fires; none is written); whether the container's
-informational and refusal lines have the events' uuids, and whether a user event with
-isReplay and no origin is a user line, since none falls in a recorded range.
+queued_notification events (scheduled task fires; they are not written); whether the
+container's informational and refusal lines have the events' uuids, and whether a user event
+with isReplay but without an origin is a user line, since all such events come before the
+recorded range.
 """
 import sys
 import os
@@ -176,7 +179,7 @@ made = set()
 
 
 def made_uuid(kind, source):
-    """The uuid of a line that no event identifies, made from the event it stands for."""
+    """The uuid of a line that is not an event of the stream, made from the event it stands for."""
     u = str(uuid.uuid5(NS, f"{kind}|{source}"))
     made.add(u)
     return u
@@ -333,7 +336,7 @@ for e in stream.read_events(os.path.join(d, "session-events.jsonl")):
              replay=t == "user" and not agent and bool(p.get("isReplay")) and isinstance(p.get("origin"), dict))
 
 if not session_id:
-    sys.exit("the events hold no session_id, so the transcript files cannot be named")
+    sys.exit("the events do not hold a session_id, which the transcript file names need")
 session_id = layout.checked_id(session_id, "session id")
 first_env = first_env or {"cwd": "/", "version": None}
 
@@ -391,7 +394,7 @@ for c in clients:
     else:
         at = next((i for i, it in enumerate(main) if it["seq"] > c["seq"]), len(main))
         queued = False
-        counts["client messages placed by sequence number (no init or status lists them)"] += 1
+        counts["client messages placed by sequence number (not listed by an init or status event)"] += 1
     item_env = main[at]["env"] if at < len(main) else env
     insert[at].append(client_line(c, queued, item_env))
 placed = []
@@ -401,8 +404,9 @@ for i in range(len(main) + 1):
         placed.append(main[i])
 main = threads[""] = placed
 
-# A message the worker queued itself opens a turn when it follows an init that lists no client
-# message, and that init follows a result. Otherwise the container has it as an attachment.
+# A message the worker queued itself opens a turn when it follows an init whose
+# user_message_uuids is empty, and that init follows a result. Otherwise the container has it
+# as an attachment.
 for i, it in enumerate(main):
     if not it.get("replay"):
         continue
@@ -496,7 +500,7 @@ for agent, rows in recorded.items():
         pos = next((i for i, o in enumerate(lines) if source_of(o) in rec_ids), None)
     if pos is None:
         pos = len(lines)
-        counts["recorded transcripts sharing no line with the events, written after them"] += 1
+        counts["recorded transcripts that do not share a line with the events, written after them"] += 1
     # Lines made without an event (prompt lines, subagent boundaries) give way to the recorded
     # ones; a line from an event that the recorded lines lack is kept after them.
     kept = [o for o in lines[pos:] if source_of(o) not in rec_ids and source_of(o) not in made]
@@ -516,6 +520,9 @@ def write_jsonl(file_path, lines):
 
 
 cwd = first_env["cwd"] or "/"
+for agent in files:
+    if agent:
+        layout.checked_id(agent, "agent id")     # refuse before any file is written
 main_lines = files.pop("", [])
 write_jsonl(layout.main_transcript(d, cwd, session_id), main_lines)
 print("main", layout.main_transcript(d, cwd, session_id), len(main_lines), "lines")
