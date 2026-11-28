@@ -74,10 +74,10 @@ def _api_tool_result_content(content, images=None):
     everything else into plain text. The item as it arrived goes into escrow, so the reverse
     conversion still reproduces it.
 
-    Images are the awkward case. claude.ai writes them as {type:image, file_uuid:…}, which
-    points at a file on its own servers and carries no inline `source`, so the API has nothing
-    to read and drops the block. Pass `images` as {file_uuid: {media_type, data}} with the
-    bytes fetched from /api/{org}/files/{uuid}/preview and each one becomes a
+    Images are the awkward case. claude.ai writes them as {type:image, file_uuid:…}. That
+    points at a file on its own servers and lacks an inline `source`, so the API has nothing
+    to read and drops the block. Pass `images` as {file_uuid: {media_type, data}}, as
+    teleport.fetch_images returns them, and each one becomes a
     {type:image, source:{type:base64, media_type, data}} block instead. A file_uuid with no
     entry becomes a line of text saying the image was left out. Either way the original
     content sits in the tool_result's `_orig_content`, so the reverse is unaffected."""
