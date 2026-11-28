@@ -160,7 +160,7 @@ for s in b_secs:
 def expect_file(fid, region, where, kind):
     e = man.get(fid)
     if e:
-        need(kind, where, f"]({F.link_target(e['local'])})", region)
+        need(kind, where, f"]({F.link_target(e['local'])}) ({F.fields(e, F.MANIFEST_ELSEWHERE)})", region)
     else:
         not_downloaded.add(fid)
         need(kind + " (not-downloaded note)", where, F.not_downloaded_mark(fid), region)

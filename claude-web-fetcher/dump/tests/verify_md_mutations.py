@@ -118,7 +118,8 @@ def build_fixture(d):
                                 "content": [{"type": "text", "text": "error!"}]}]}]}
     json.dump(export, open(os.path.join(d, "conversation.export.json"), "w"))
     json.dump({U["f1"]: {"local": "files/uploads/notes.txt", "bytes": 12, "kind": "upload", "name": "notes.txt",
-                         "created_at": ts(0), "message_uuid": U["m0"]}},
+                         "created_at": ts(0), "message_uuid": U["m0"], "endpoint": "files/preview",
+                         "media_type": "image/webp"}},
               open(os.path.join(d, "files", "manifest.json"), "w"))
     ev, seq = [], [0]
 
@@ -265,6 +266,11 @@ def m_export_only(t, b):
     return t, b, n
 
 
+def m_manifest_fields(t, b):
+    t, n = sub(r" · endpoint files/preview", " · endpoint files/contents", t)
+    return t, b, n
+
+
 def m_branch_order(t, b):
     """Move the first message section of branches.md to the end of the file."""
     m = re.search(r'^<a id="m-.*?(?=^<a id=|^# |\Z)', b, re.M | re.S)
@@ -285,7 +291,8 @@ MUTATIONS = [("result headings deleted", m_result_headings), ("failed results re
              ("pointers to message events deleted", m_event_pointers), ("pasted text emptied", m_pasted_text),
              ("first message of branches.md moved to the end", m_branch_order),
              ("parents in the export deleted", m_export_parents),
-             ("lines for messages only the export has deleted", m_export_only)]
+             ("lines for messages only the export has deleted", m_export_only),
+             ("download endpoint changed", m_manifest_fields)]
 
 
 def main():

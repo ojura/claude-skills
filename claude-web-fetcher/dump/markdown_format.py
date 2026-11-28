@@ -73,9 +73,15 @@ def not_downloaded(fid, label=None):
     return f"`{label or fid}` ({not_downloaded_mark(fid)}: not downloaded)"
 
 
+# Fields of a files/manifest.json entry that the section shows elsewhere or that repeat the
+# conversation: the link holds the path, and the message and its file entry hold the rest.
+MANIFEST_ELSEWHERE = ("local", "name", "sandbox_path", "created_at", "message_uuid")
+
+
 def downloaded(entry, label=None, image=False):
-    """A link to a file listed in files/manifest.json, with the kind and size the manifest records."""
-    return file_link(entry["local"], label, image) + f" ({entry.get('kind')}, {entry.get('bytes')} bytes)"
+    """A link to a file listed in files/manifest.json, followed by the manifest's other fields:
+    kind, size in bytes, and the endpoint and media type when the manifest records them."""
+    return file_link(entry["local"], label, image) + f" ({fields(entry, MANIFEST_ELSEWHERE)})"
 
 
 def value(v):

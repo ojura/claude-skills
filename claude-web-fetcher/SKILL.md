@@ -181,8 +181,8 @@ Put the output in its own new directory, and run the scripts from `dump/` with `
    <dir>` writes `session.json` and `session-events.jsonl` (every event of the session,
    including the subagents' work, which the claude.ai conversation does not contain), then
    `session_thinking.py <dir>` matches each claude.ai thinking block to its event and
-   writes `thinking.json` (signature, event text, and whether that text only repeats the
-   summary titles). `session_transcripts.py <dir>` splits the events into the transcript
+   writes `thinking.json`: the event's signature and text, whether that text only repeats
+   the summary titles, and the event's `aborted` and `is_virtual` flags. `session_transcripts.py <dir>` splits the events into the transcript
    files Claude Code keeps in the container, under `<dir>/container/root/.claude/projects/
    <slug>/`: `<session_id>.jsonl` and `<session_id>/subagents/agent-<id>.jsonl` with
    `agent-<id>.meta.json`. Its docstring lists which fields come from the events unchanged
@@ -193,17 +193,27 @@ Put the output in its own new directory, and run the scripts from `dump/` with `
    the result: every transcript event written once in the right file with its message
    unchanged, every parent link resolving within its file, and each claude.ai message's
    chain reaching the message claude.ai puts above it. Mismatches are listed in capitals.
-5. `render.py <dir>` writes `transcript.md` (root to the active leaf) and `branches.md`
-   (every other message), with links both ways at each branch point, and the signatures
-   from `thinking.json` in collapsed sections.
-6. `verify.py <dir>` looks for every text, tool input, tool result, image, summary, pasted
-   text, document marker, injected prompt and matched signature in its message's section
-   of the output, and lists anything missing.
+5. `render.py <dir>` writes `transcript.md` (the conversation's fields, then the active
+   branch from the first message to the current leaf) and `branches.md` (every other
+   message, with links both ways at each branch point, then the messages that reached the
+   Code session from claude.ai and are missing from claude.ai's tree, such as recalled
+   messages; `transcript.md` points to each of them). Every block is written with all its
+   fields and its timestamps as the source has them; a field that is null, false or empty
+   is left out, and the header says so. The header lists the inputs used, since the export,
+   `thinking.json` and `session-events.jsonl` are optional. The signatures from
+   `thinking.json` are in collapsed sections.
+6. `verify.py <dir>` checks the Markdown against the same inputs: the inputs line, where each
+   message is in both files, each message's heading and field line, every block in order by
+   its heading line with its content inside its own part of the section, the messages only
+   the export has, and the messages from the session's events. It lists every mismatch and
+   exits with status 1 if there is one. `tests/verify_md_mutations.py [<dir>]` edits the
+   rendered Markdown in 19 ways and requires `verify.py` to fail on each.
 
-The live tree supplies the block order, the active leaf and the file uuids. The export
-adds the system prompts injected into the first message, the document markers in human
-messages, and the `SendUserMessage` call behind each message a Claude Code conversation
-sent; the live read shows those messages as plain text.
+The live tree supplies the block order, the active leaf, the timestamps and the file uuids.
+The export adds the system prompts injected into the first message, the document markers in
+human messages, and, for a conversation whose tools run as Claude Code, the
+`SendUserMessage` call behind each of Claude's messages (`export_join.py`); the live tree
+shows such a message as plain text.
 
 ## FileRef kinds
 Every kind except `wiggle` has `file_uuid` set and is read from `files/contents`. `FileRef.key`
