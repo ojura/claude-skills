@@ -123,7 +123,7 @@ def image_type(data: bytes) -> tuple[str, str]:
     return "", ""
 
 
-# The endpoints download_file reads a file from, in the order it tries them:
+# The endpoints fetch_file reads a file from, in the order it tries them:
 #   files/contents          the original bytes of a file stored under a file uuid
 #   files/preview           a re-encoding claude.ai shows in the page (a smaller WebP for an image)
 #   wiggle/download-file    one path on the conversation's sandbox VM
