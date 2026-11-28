@@ -18,7 +18,9 @@ through symlinks from a temporary directory and renders there instead; <conv_dir
 not written.
 
 Then each mutation edits transcript.md or branches.md, and verify.py must exit with status 1.
-A mutation that leaves the files unchanged counts as a failure of the test. The scripts under test
+On the built-in conversation, a mutation that leaves the files unchanged counts as a failure
+of the test; on a given dump it is reported as skipped, since the dump may lack what it edits
+(an older files/manifest.json has no endpoint field, for example). The scripts under test
 are the ones in the dump/ directory above this file. Exits with status 1 if any check fails.
 """
 import json
@@ -322,7 +324,10 @@ def main():
         for name, fn in MUTATIONS:
             t, b, n = fn(t0, b0)
             if not n or (t, b) == (t0, b0):
-                check(False, f"mutation '{name}' found something to change")
+                if len(sys.argv) > 1:
+                    print(f"skip  {name}: the given dump has nothing it changes", flush=True)
+                else:
+                    check(False, f"mutation '{name}' found something to change")
                 continue
             open(os.path.join(d, "transcript.md"), "w", newline="").write(t)
             open(os.path.join(d, "branches.md"), "w", newline="").write(b)

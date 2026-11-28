@@ -54,6 +54,9 @@ events, first_event_at = session_records.load(ev_path, set(by)) if os.path.exist
 inputs = F.sources_line(export is not None, THINK is not None, len(man), os.path.exists(ev_path))
 print("inputs:", inputs)
 
+# A mismatch line shows this many characters of the missing string; its location (file,
+# message index and block number) identifies the string in full.
+SHOWN = 200
 problems = []
 checked = collections.Counter()
 not_downloaded = set()
@@ -68,7 +71,7 @@ def need(kind, where, s, region):
         return
     checked[kind] += 1
     if s not in region:
-        bad(kind + " missing", where, s[:160])
+        bad(kind + " missing", where, s[:SHOWN])
 
 
 def when(s):
@@ -204,12 +207,12 @@ def check_fields_in_heading(b, heading_line, where):
         if k not in skip and F.shown(v):
             checked["heading field"] += 1
             if f"{k} {F.value(v)}" not in heading_line:
-                bad("field missing from a heading line", where, f"{k} {F.value(v)}"[:160])
+                bad("field missing from a heading line", where, f"{k} {F.value(v)}"[:SHOWN])
     for k in ("name", "id", "tool_use_id", "file_uuid"):
         if b.get(k) and f"`{b[k]}`" not in heading_line:
             bad("identifier missing from a heading line", where, f"{k} {b[k]}")
     if b.get("type") == "tool_result" and (" · error" in heading_line) != bool(b.get("is_error")):
-        bad("result status differs", where, heading_line[:160])
+        bad("result status differs", where, heading_line[:SHOWN])
 
 
 def check_thinking(m, b, k, region, where):
@@ -285,10 +288,10 @@ def check_message(m, sec):
     hi, mi = (nonempty + [None, None])[1:3]
     heading = F.message_heading(m)
     if hi is None or L[hi] != heading:
-        bad("message heading differs", where, f"expected {heading} | found {L[hi] if hi is not None else ''}"[:300])
+        bad("message heading differs", where, f"expected {heading} | found {L[hi] if hi is not None else ''}"[:2 * SHOWN])
     meta = F.message_meta(m, ex, export is not None)
     if mi is None or L[mi] != meta:
-        bad("message field line differs", where, f"expected {meta[:200]} | found {(L[mi] if mi is not None else '')[:200]}")
+        bad("message field line differs", where, f"expected {meta[:SHOWN]} | found {(L[mi] if mi is not None else '')[:SHOWN]}")
     for k, v in m.items():
         if k not in F.MESSAGE_ELSEWHERE and F.shown(v) and f"{k} {F.value(v)}" not in meta:
             bad("field missing from a message field line", where, k)
@@ -297,7 +300,7 @@ def check_message(m, sec):
     ids = {id(b) for b in blocks}
     for b in m.get("content") or []:
         if id(b) not in ids:
-            bad("live block left out by the join", where, json.dumps(block_key(b))[:160])
+            bad("live block left out by the join", where, json.dumps(block_key(b))[:SHOWN])
     k_of = {id(b): k for k, b in enumerate(b for b in m.get("content") or [] if b.get("type") == "thinking")}
     cur = (mi or 0) + 1
     pos = []
@@ -307,7 +310,7 @@ def check_message(m, sec):
         try:
             j = L.index(h, cur)
         except ValueError:
-            bad("block heading missing, changed or out of order", f"{where} block {n}", h[:200])
+            bad("block heading missing, changed or out of order", f"{where} block {n}", h[:SHOWN])
             pos.append(None)
             continue
         pos.append(j)
@@ -360,7 +363,7 @@ for em in (export or {}).get("chat_messages") or []:
         sids = {tu.get("id") for pairs in sent_messages(m, em).values() for tu, _ in pairs}
         for b in em.get("content") or []:
             if block_key(b) not in keys and b.get("id") not in sids and b.get("tool_use_id") not in sids:
-                bad("export block left out", f"#{m['index']}", json.dumps(block_key(b))[:160])
+                bad("export block left out", f"#{m['index']}", json.dumps(block_key(b))[:SHOWN])
 b_text = open(os.path.join(d, "branches.md"), newline="").read()
 for em in eo.get(None, []):
     where = f"export-only message {em['uuid']}"
