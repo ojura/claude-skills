@@ -1,4 +1,4 @@
-"""Check transcript.md and branches.md against the sources render.py reads.
+"""Check transcript.md and branches.md against the sources read by render.py.
 
 usage: python3 -I verify.py <conv_dir>
 
@@ -10,20 +10,20 @@ Lists every mismatch and exits with status 1 if there is one, otherwise 0. It ch
   holds the active branch in order from the first message to the current leaf, and in
   branches.md each message directly follows its parent within its branch, while a branch's
   first message follows a message written earlier;
-- each section: the message heading and the field line, then every block that
-  export_join.blocks_in_order gives, in that order. Each block is found by its heading line,
+- each section: the message heading and the field line, then every block given by
+  export_join.blocks_in_order, in that order. Each block is found by its heading line,
   and its content must be inside its own part of the section: the text, the thinking
   summaries, the thinking event's text and signature from thinking.json, every tool input
   field, every tool result item, image and file links, deliveries, documents and injected
-  prompts. After the blocks come the SendUserMessage calls the live tree does not show, the
+  prompts. After the blocks come the SendUserMessage calls missing from the live tree, the
   part of the export's text field beyond its blocks, the message's files and pasted texts,
   and the links to every version of the next message where there are several;
 - that every field of a message or block (other than the ones written as content) is in its
-  heading line, which checks markdown_format's line builders as well as the output;
-- that the join loses no block: every live block and every export block is rendered, is a
+  heading line; this checks markdown_format's line builders as well as the output;
+- that the join keeps every block: every live block and every export block is rendered, is a
   SendUserMessage call or result, or belongs to a message only the export has, whose
   content must be in the section of the message holding the same tool result;
-- the message events that claude.ai's tree lacks (session_records.py), when
+- the message events whose claude.ai message is missing from the tree (session_records.py), when
   session-events.jsonl is present: each in branches.md with its fields and content, and the
   line pointing to it in transcript.md, after the right message.
 
@@ -80,8 +80,8 @@ BRANCH = re.compile(r"^# Branch (\d+)$")
 
 
 def parse(name):
-    """Split a Markdown file into its header and sections. A section starts at an anchor line;
-    sections in branches.md carry the number of the "# Branch" heading above them."""
+    """Split a Markdown file into its header and sections. A section starts at an anchor line
+    and records the number of the "# Branch" heading above it."""
     text = open(os.path.join(d, name), newline="").read()
     lines = text.split("\n")
     head, secs, branch = [], [], None
@@ -109,7 +109,7 @@ head_text = "\n".join(t_head)
 if inputs not in t_head:
     found = [ln for ln in t_head if ln.startswith("Rendered from")]
     bad("inputs line differs from the inputs present", "transcript.md header",
-        f"present: {inputs} | written: {found[0] if found else '(no line)'}")
+        f"present: {inputs} | written: {found[0] if found else '(line missing)'}")
 need("conversation fields", "transcript.md header",
      F.json_block({k: v for k, v in live.items() if k != "chat_messages"}), head_text)
 if export:
@@ -197,8 +197,8 @@ def check_result(tr, region, where, heading=True):
 
 
 def check_fields_in_heading(b, heading_line, where):
-    """Every field that markdown_format leaves to the heading must be in it, so that a line
-    builder that drops a field is caught as well as an edited line."""
+    """Every field assigned to the heading line by markdown_format must be in it, so that a
+    line builder that drops a field is caught as well as an edited line."""
     word, skip = F.BLOCK_HEAD.get(b.get("type"), (None, ("type",)))
     for k, v in b.items():
         if k not in skip and F.shown(v):
@@ -370,7 +370,7 @@ for em in eo.get(None, []):
     for b in em.get("content") or []:
         check_block(None, b, None, region, where, {}, export_copy=True)
 
-# --- message events that claude.ai's tree lacks ---
+# --- message events missing from claude.ai's tree ---
 ev_secs = {s["uuid"]: s for s in b_secs if s["kind"] == "e"}
 for s in t_secs + b_secs:
     if s["kind"] == "e" and s["branch"] != "events":

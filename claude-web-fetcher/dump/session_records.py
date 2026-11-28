@@ -1,12 +1,12 @@
-"""What render.py and verify.py read from a Code session's events (session-events.jsonl).
+"""Messages from a Code session's events (session-events.jsonl) that are missing from
+claude.ai's tree, for render.py and verify.py.
 
 A message sent from claude.ai reaches the session as a user event sent by the client
-(source "client") whose payload has bard_message_id, the claude.ai message uuid. A message
-that the user recalls while it waits in the queue gets a control_request of subtype
-cancel_async_message with the event's uuid as message_uuid; the session answers it with a
-control_response that refers to the request's request_id. message_events() returns the
-client's message events whose claude.ai uuid is missing from claude.ai's tree, recalled or
-not, so that render.py can write them and verify.py can check them.
+(source "client") whose payload has bard_message_id, the claude.ai message uuid. When the
+user recalls a message waiting in the queue, the client sends a control_request of subtype
+cancel_async_message with the event's uuid as message_uuid, and the session answers it with a
+control_response that refers to the request's request_id. load() returns the client's message
+events whose claude.ai uuid is missing from claude.ai's tree, recalled or not.
 """
 from stream import read_events
 

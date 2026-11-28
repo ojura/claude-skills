@@ -4,8 +4,8 @@ session's event stream, and write their text and signatures to <dir>/thinking.js
 usage: python3 -I session_thinking.py <dir>
 
 <dir> holds conversation.json and session-events.jsonl (session_events.py), and optionally
-conversation.export.json, which says which live text blocks were sent with SendUserMessage
-(export_join.sent_messages). The script prints which inputs it used.
+conversation.export.json. Its SendUserMessage calls tell the live text blocks that are tool
+calls in the events (export_join.sent_messages). The script prints the inputs used.
 
 claude.ai returns the thinking blocks of a conversation whose tools run as Claude Code empty.
 The session's events hold each block's signature and a text that is usually the block's
@@ -50,7 +50,7 @@ for e in read_events(os.path.join(d, "session-events.jsonl")):
     if p.get("agent_id") or p.get("parent_tool_use_id") or e.get("event_type") not in ("assistant", "user"):
         continue
     if e.get("event_type") == "user":
-        # A user event ends a run of thinking blocks, so a run never spans two turns.
+        # A user event ends a run of thinking blocks, so each run lies within one turn.
         L.append(("user", None, None, int(e["sequence_num"]), p))
         continue
     for b in (p.get("message") or {}).get("content") or []:
@@ -151,10 +151,10 @@ for m in convo["chat_messages"]:
 
 # Blocks left without a match, such as a turn that holds only thinking, are paired with unused
 # thinking events by time: the closest pairs whose event payload.timestamp lies within 5 s of the
-# block's stop_timestamp are taken first. For the 2,699 blocks this script matched by their tool
-# call or text in the conversation it was written for, the event's timestamp came 0.041 s to
-# 57.6 s before the block's stop_timestamp, with a median of 0.106 s; 97 of them were more than
-# 1 s apart and 32 more than 5 s. Its 46 matches by time were at most 0.567 s apart.
+# block's stop_timestamp are taken first. In a conversation with 2,747 thinking blocks, 2,699
+# were matched by their tool call or text; for those, the event's timestamp came 0.041 s to
+# 57.6 s before the block's stop_timestamp, with a median of 0.106 s, and 97 of them were more
+# than 1 s apart and 32 more than 5 s. The 46 matches by time were at most 0.567 s apart.
 open_blocks = []
 for m in convo["chat_messages"]:
     k = 0

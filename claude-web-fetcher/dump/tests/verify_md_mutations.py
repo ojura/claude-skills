@@ -8,7 +8,7 @@ export copy with an injected prompt, a SendUserMessage call and a tool result st
 message of its own, and a Code session's events with a recalled message and the same text
 answered in two turns. It runs session_thinking.py
 on it and checks that each thinking block got the event of its own turn, then runs render.py
-and verify.py, which must pass and list the missing image as not downloaded. At the end it
+and verify.py; verify.py must pass and list the missing image as not downloaded. At the end it
 renders again without the export, thinking.json and the events: verify.py must pass, and fail
 once the export is back, since the output was rendered without it.
 
@@ -18,7 +18,7 @@ through symlinks from a temporary directory and renders there instead; <conv_dir
 not written.
 
 Then each mutation edits transcript.md or branches.md, and verify.py must exit with status 1.
-A mutation that finds nothing to edit counts as a failure of the test. The scripts under test
+A mutation that leaves the files unchanged counts as a failure of the test. The scripts under test
 are the ones in the dump/ directory above this file. Exits with status 1 if any check fails.
 """
 import json
@@ -32,6 +32,7 @@ import tempfile
 DUMP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, DUMP)
 import thinking_key  # noqa: E402
+import markdown_format as F  # noqa: E402
 
 failures = []
 
@@ -239,7 +240,7 @@ def m_inputs_line(t, b):
 
 
 def m_drop_events(t, b):
-    i = b.find("# Messages in the Code session's events")
+    i = b.find(F.EVENTS_HEADING)
     return t, (b[:i] if i >= 0 else b), int(i >= 0)
 
 

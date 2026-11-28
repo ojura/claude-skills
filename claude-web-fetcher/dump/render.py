@@ -5,16 +5,16 @@ usage: python3 -I render.py <conv_dir>
 Reads conversation.json (the live tree) and files/manifest.json (files.py) from <conv_dir>,
 and, when they are there, conversation.export.json (extract_export.py), thinking.json
 (session_thinking.py) and session-events.jsonl (session_events.py). The header of
-transcript.md states which of them it used.
+transcript.md lists the inputs used.
 
 Writes transcript.md: the conversation's fields, then the active branch, from the first
 message to the current leaf. Writes branches.md: every other message, in branches, followed
-by the message events of the Code session that claude.ai's tree lacks, such as messages
-recalled before Claude read them (session_records.py). transcript.md has a line pointing to
+by the messages that reached the Code session from claude.ai and are missing from claude.ai's
+tree, such as recalled messages (session_records.py). transcript.md has a line pointing to
 each of those after the last active-branch message created at or before it.
 
-export_join.py decides which blocks a message has and their order; markdown_format.py decides
-how each line is written; verify.py checks the result against the sources.
+export_join.py gives the blocks of a message in order, markdown_format.py the format of each
+line, and verify.py checks the result against the sources.
 """
 import sys, os, json, datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -115,14 +115,14 @@ def render_thinking(b, t, ex_block):
             note += f"; the block ended at {b['stop_timestamp']}, before the session's first event at {first_event_at}"
         out.append(note + "._")
     elif not b.get("thinking"):
-        out.append("_The thinking text is empty in claude.ai. thinking.json, which holds the Code session's "
-                   "thinking events, was not given._")
+        out.append("_The thinking text is empty in claude.ai, and this was rendered without thinking.json, "
+                   "the file that matches thinking blocks to the Code session's events._")
     return out
 
 
 def render_block(b, sent, t, ex_block):
-    """One content block. `sent` is the message's sent_messages() result; the pair a text
-    block uses is removed from it."""
+    """One content block. `sent` is the message's sent_messages() result; a text block takes
+    its pair out of it."""
     typ = b.get("type")
     if typ == "thinking":
         return render_thinking(b, t, ex_block)

@@ -2,9 +2,9 @@
 
 The live tree (conversation.json) gives the block order, the timestamps and the file uuids.
 The export (conversation.export.json) adds the injected system prompts and the document
-markers in human messages, and the SendUserMessage call behind each message that a
-conversation whose tools run as Claude Code sent; the live tree shows such a message as a
-plain text block. render.py writes the joined blocks, verify.py checks them, and
+markers in human messages and, in a conversation whose tools run as Claude Code, the
+SendUserMessage call behind each message Claude sent to the user; the live tree shows such a
+message as a plain text block. render.py writes the joined blocks, verify.py checks them, and
 session_thinking.py uses the SendUserMessage calls to find the tool call behind a text block.
 """
 import json
@@ -27,7 +27,8 @@ def block_key(b):
 
 
 def sent_messages(live_msg, export_msg):
-    """The export's SendUserMessage calls in this message that the live tree shows as text.
+    """The export's SendUserMessage calls in this message, each shown as a text block in the
+    live tree.
 
     Returns a dict from the message text to a list of (tool_use block, tool_result block or
     None) pairs, in export order; the same text sent twice gives two pairs. A call whose id is
@@ -56,7 +57,7 @@ def blocks_in_order(live_msg, export_msg):
     A human message follows the export's order when the export holds every live block, since
     the export places the document markers and injected prompts among them; the live block is
     used wherever both copies have one. Otherwise the live blocks come first, then the blocks
-    only the export has, except the SendUserMessage calls and their results, which belong to
+    only the export has, except the SendUserMessage calls and their results: those belong to
     the live text blocks (see sent_messages)."""
     live = live_msg.get("content") or []
     if not export_msg:
@@ -88,8 +89,8 @@ def export_text_rest(export_msg):
 
 def export_only(live_msgs, export):
     """The messages only the export has, by the uuid of the live message that holds the same
-    tool result (the export stores some tool results as messages of their own). A message
-    whose results no live message holds is listed under None."""
+    tool result (the export stores some tool results as messages of their own). When the
+    results of such a message are not all held by one live message, it is listed under None."""
     if not export:
         return {}
     live_uuids = {m["uuid"] for m in live_msgs}

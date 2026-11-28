@@ -1,10 +1,10 @@
-"""The Markdown that render.py writes to transcript.md and branches.md, and that verify.py
-reads back: the line formats, how fields and timestamps are written, when a tool input string
+"""The Markdown in transcript.md and branches.md, written by render.py and read back by
+verify.py: the line formats, how fields and timestamps are written, when a tool input string
 gets a block of its own, and how a link to a downloaded file is written.
 
 Every timestamp is written exactly as the source has it (ISO 8601 with its sub-second digits
 and time zone). A message or block field is written as "<key> <value>" in its heading line,
-except the fields render.py writes elsewhere, which MESSAGE_ELSEWHERE and BLOCK_HEAD list.
+except the fields written elsewhere; MESSAGE_ELSEWHERE and BLOCK_HEAD list them.
 A field whose value is null, false or empty is left out, and the header of transcript.md says
 so.
 """
@@ -74,7 +74,7 @@ def not_downloaded(fid, label=None):
 
 
 def downloaded(entry, label=None, image=False):
-    """A link to a file listed in files/manifest.json, with its kind and size there."""
+    """A link to a file listed in files/manifest.json, with the kind and size the manifest records."""
     return file_link(entry["local"], label, image) + f" ({entry.get('kind')}, {entry.get('bytes')} bytes)"
 
 
@@ -138,7 +138,7 @@ def export_only_note(em):
                 em, ("uuid", "content", "text"))
 
 
-EXPORT_ONLY_HEADING = "# Messages only the export has, whose tool results no live message holds"
+EXPORT_ONLY_HEADING = "# Messages only the export has, with tool results missing from the live tree"
 
 
 # For each block type: its heading word and the fields written elsewhere than the heading.
@@ -196,7 +196,7 @@ SENT_ONLY_HEADING = "**Message sent with SendUserMessage** (from the export; the
 
 
 def sources_line(export, thinking, manifest_files, events):
-    """The header line that states which inputs render.py used."""
+    """The header line that lists the inputs used by render.py."""
     return ("Rendered from `conversation.json`"
             + (", `conversation.export.json`" if export else ", without `conversation.export.json`")
             + (", `thinking.json`" if thinking else ", without `thinking.json`")
@@ -204,7 +204,7 @@ def sources_line(export, thinking, manifest_files, events):
             + (", `session-events.jsonl`" if events else ", without `session-events.jsonl`") + ".")
 
 
-EVENTS_HEADING = "# Messages in the Code session's events that claude.ai's tree lacks"
+EVENTS_HEADING = "# Messages from the Code session's events, missing from claude.ai's tree"
 
 
 def event_heading(e):
