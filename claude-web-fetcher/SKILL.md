@@ -150,7 +150,13 @@ Put the output in its own new directory, and run the scripts from `dump/` with `
    files Claude Code keeps in the container, under `<dir>/container/root/.claude/projects/
    <slug>/`: `<session_id>.jsonl` and `<session_id>/subagents/agent-<id>.jsonl` with
    `agent-<id>.meta.json`. Its docstring lists which fields come from the events unchanged
-   and which are derived or left out.
+   and which are derived or left out, and how `parentUuid` is derived: Claude Code's linking
+   rule, plus the claude.ai tree for messages re-sent after an abandoned attempt.
+   `session_turns.py` holds the one definition of a message that arrived during a running
+   turn, which both the splitter and the checker use. `verify_transcripts.py <dir>` checks
+   the result: every transcript event written once in the right file with its message
+   unchanged, every parent link resolving within its file, and each claude.ai message's
+   chain reaching the message claude.ai puts above it. Mismatches are listed in capitals.
 5. `render.py <dir>` writes `transcript.md` (root to the active leaf) and `branches.md`
    (every other message), with links both ways at each branch point, and the signatures
    from `thinking.json` in collapsed sections.
