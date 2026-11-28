@@ -149,9 +149,8 @@ with ClaudeWeb() as c:
   events, results, and control requests and responses such as rewinds and recalled messages.
   It is not the container's transcript: the server numbers events as they arrive, and many
   transcript lines are not in the stream (`dump/session_transcripts.py` describes the
-  differences).
-  Its thinking blocks hold the **signatures** that the claude.ai conversation and the export
-  leave out; their text is the block's summary titles followed by "…".
+  differences). Its thinking blocks hold the signatures (see "Where the thinking signatures
+  are" above).
 - `code_session_teleport_events(session_id, cursor=None, limit=1000, subagents=False,
   session_agent_id=None)` pages through `/v1/code/sessions/{id}/teleport-events` oldest
   first: transcript lines as Claude Code wrote them in the container, with their own
