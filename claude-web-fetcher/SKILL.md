@@ -203,10 +203,15 @@ Put the output in its own new directory, and run the scripts from `dump/` with `
    put it, re-sent messages are linked as the rewind responses say, and recalled messages are
    left out. Its docstring states where every line and field comes from and how the files
    differ from the container's.
-   `verify_transcripts.py <dir>` checks
-   the result: every transcript event written once in the right file with its message
-   unchanged, every parent link resolving within its file, and each claude.ai message's
-   chain reaching the message claude.ai puts above it. Mismatches are listed in capitals.
+   `verify_transcripts.py <dir>` checks the rebuilt files against the session's records
+   and does not use the splitter's code: the transcript lines
+   `GET /v1/code/sessions/{id}/teleport-events` returns (kept by `session_events.py` in
+   `<dir>/teleport-events.jsonl`), the rewind and `cancel_async_message` responses, the
+   `user_message_uuids` of `init` and `status` events, the event payloads and the claude.ai
+   tree. Its docstring lists each rule and the measurements behind it. It prints every
+   mismatch on a line of its own and exits with status 1 when there is any.
+   `tests/test_verify_transcripts.py <dir> <scratch dir>` runs it on the recorded lines and
+   on mutated copies of the rebuilt files.
 5. `render.py <dir>` writes `transcript.md` (the conversation's fields, then the active
    branch from the first message to the current leaf) and `branches.md` (every other
    message, with links both ways at each branch point, then the messages that reached the

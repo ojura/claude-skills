@@ -1,38 +1,37 @@
 """Check the transcript files that session_transcripts.py writes against the session's records.
 
-usage: python3 -I verify_transcripts.py <dir> [--offline] [--json <file>]
+usage: python3 -I verify_transcripts.py <dir> [--json <file>]
 
-<dir> is a dump directory with session-events.jsonl (session_events.py), conversation.json
-(fetch.py; optional) and the rebuilt files under <dir>/container/ (layout.py). Each mismatch
-is printed on a line of its own, "<CHECK> <file>:<line> <detail>" with lines numbered from 1,
-and a count per check follows. The exit status is 1 when any mismatch is found, otherwise 0.
---json writes the mismatches to a file as a list of objects. Nothing is exempted: a mismatch
-of any kind is printed and counted.
+<dir> is a dump directory with session-events.jsonl and teleport-events.jsonl
+(session_events.py), conversation.json (fetch.py; optional) and the rebuilt files under
+<dir>/container/ (layout.py). Each mismatch is printed on a line of its own, "<CHECK>
+<file>:<line> <detail>" with lines numbered from 1, and a count per check follows. The exit
+status is 1 when any mismatch is found, otherwise 0. --json writes the mismatches to a file as
+a list of objects. Every mismatch is printed and counted, whatever its kind.
 
 The checker does not use the splitter's code. Its expectations come from these records:
 
 - Recorded lines. GET /v1/code/sessions/{id}/teleport-events returns transcript lines as
-  Claude Code wrote them in the container. The checker fetches them once (read-only GET calls)
-  and keeps them in <dir>/teleport-events.jsonl: the main thread's rows, then the subagents'
-  rows (query subagents=true; each row has session_agent_id). For the main thread, and for each
-  subagent that was compacted, the rows start with the lines the last compaction kept (the
-  preserved segment named in its compactMetadata) and run to the end. For a subagent that was
-  never compacted they start at its first line. Asking with from_first_event=true returned the
-  same rows. --offline skips the fetch; without the file these checks are reported as not run.
-  From the first recorded row of a file to its end, the rebuilt file must contain exactly the
-  recorded rows, in their order, each equal to its recorded line key by key.
+  Claude Code wrote them in the container, and session_events.py keeps them in
+  <dir>/teleport-events.jsonl: the main thread's rows, then the subagents' rows (each with
+  session_agent_id). For the main thread, and for each subagent that was compacted, the rows
+  start with the lines the last compaction kept (the preserved segment listed in its
+  compactMetadata) and run to the end. For a subagent that was never compacted they start at
+  its first line. Without the file these checks are reported as not run. From the first
+  recorded row of a file to its end, the rebuilt file must contain exactly the recorded rows,
+  in their order, each equal to its recorded line key by key.
 - The event stream: which lines exist (user and assistant events, and the system events
   compact_boundary, informational and model_refusal_no_fallback), their messages, uuids,
   agent ids, timestamps and the fields mapped below.
-- cancel_async_message requests answered {"cancelled": true}: the message they name was
-  recalled and must not be written at all.
+- cancel_async_message requests answered {"cancelled": true}: the message whose uuid they give
+  was recalled and must not be written at all.
 - rewind_conversation responses: precedingAssistantUuid is the nearest assistant line above
   the target message that is not virtual (is_virtual), and the first message the client sends
   after the response continues from there.
 - user_message_uuids of init and status events: a claude.ai message listed first by an init
-  started a turn and is a user line; one listed by a status but by no init was queued during a
-  turn and is a queued_command attachment whose source_uuid is the event's uuid. In the
-  recorded main thread this holds for 6 of 6 and 4 of 4 messages.
+  started a turn and is a user line; one that status events list and init events never list
+  was queued during a turn and is a queued_command attachment whose source_uuid is the
+  event's uuid. In the recorded main thread this holds for 6 of 6 and 4 of 4 messages.
 - The claude.ai tree (conversation.json): every message on the active branch is on the chain
   from the main file's last line, every other message is off it, and the nearest claude.ai
   message above each message line is the one the tree puts above it.
@@ -43,9 +42,11 @@ subagents):
 - A line's parent is the line before it in the file, except that a tool result's parent is the
   line holding its tool call, a compaction boundary's parent is null (its logicalParentUuid
   points to the line before the compaction), the first line of a file has a null parent, and
-  the first line written after a rewind continues from the rewound message's parent. All 12,360
-  recorded rows that are not the first row of a recorded range follow this, and every
-  tool-result row has sourceToolAssistantUUID equal to its parent.
+  the first line written after a rewind continues from the rewound message's parent. The 12,351
+  rows after the first row of each of the 19 recorded ranges follow this, the 9 ranges that
+  start at a transcript's first line start with a null parent, and 3,788 tool-result rows have
+  sourceToolAssistantUUID equal to their parent (the other 4 are the forks' second lines,
+  checked as the start of a fork's file).
 - Lines that come from worker events are in the file in the order of their sequence numbers
   (7,543 recorded rows that are events, every adjacent pair in order).
 - A worker line's timestamp is its event's payload timestamp. A claude.ai message written as a
@@ -65,15 +66,16 @@ event's, which is the only record there although it is not always the message Cl
 wrote: of the 7,542 recorded rows that are user or assistant events, 4,642 assistant rows have
 another stop_reason and usage (the event's stop_reason is null), and 28 user rows hold as a
 string what the event holds as text blocks (27 synthetic messages and one slash command, whose
-row holds the command's text); a tool result sourceToolAssistantUUID; a compaction boundary subtype, logicalParentUuid
-and compactMetadata (the event's compact_metadata with camelCase keys, extra keys allowed);
-an informational or refusal line subtype and content. cwd and version may be present and then
-equal the latest init event's cwd and claude_code_version; the recorded rows do not contain
-them. The event fields in FIELD_NAMES must keep their value under their transcript name. Whether
-a line must have one depends on the Claude Code version that wrote it (requestId, for example,
-is on 658 of the 4,647 recorded assistant rows that are events): the checker requires a field
-only for the versions where every recorded row whose event has the field contains it. Any
-other key is reported, because nothing in the records gives its value.
+row holds the command's text); a tool result sourceToolAssistantUUID; a compaction boundary
+subtype, logicalParentUuid and compactMetadata (the event's compact_metadata with camelCase
+keys, extra keys allowed); an informational or refusal line subtype and content. cwd and
+version may be present and then equal the latest init event's cwd and claude_code_version; the
+recorded rows do not contain them (for the lines before the first init event, the first
+init's). The event fields in FIELD_NAMES must keep their value under their transcript name.
+Whether a line must have one depends on the Claude Code version that wrote it (requestId, for
+example, is on 658 of the 4,647 recorded assistant rows that are events): the checker requires
+a field only for the versions where every recorded row whose event has the field contains it.
+Any other key is reported, because the records do not give its value.
 
 Subagent files. A file exists for each agent with events or recorded rows, next to a meta file
 with agentType, description and toolUseId from the events, spawnDepth from task_started,
@@ -95,7 +97,7 @@ was queued or started a turn (no init or status lists them), and the parent of t
 recorded line of a compacted subagent, which is a line the stream does not contain. These are
 counted at the end.
 """
-import sys, os, re, json, bisect, argparse, collections, datetime, urllib.parse
+import sys, os, re, json, bisect, argparse, collections, datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import layout, stream
 
@@ -230,8 +232,10 @@ class Records:
                 self.recorded[row.get("session_agent_id") or ""].append(row["payload"])
 
     def init_at(self, seq):
-        i = bisect.bisect_right(self.init_seqs, seq) - 1
-        return self.inits[i] if i >= 0 else (None, None, None)
+        """The latest main-thread init before seq; for an event before the first init, the first."""
+        if not self.inits:
+            return None, None, None
+        return self.inits[max(bisect.bisect_right(self.init_seqs, seq) - 1, 0)]
 
     def client(self, u):
         e = self.ev.get(u)
@@ -255,32 +259,6 @@ class Records:
         if e["p"].get("timestamp"):
             return when(e["p"]["timestamp"]), ("queued" if e["p"].get("isReplay") else "exact")
         return None, None
-
-
-def fetch_recorded(d):
-    """Fetch the recorded lines with read-only GET calls and write <dir>/teleport-events.jsonl."""
-    sys.path.insert(0, layout.SKILL_DIR)
-    from claude_web import ClaudeWeb
-    conv = json.load(open(os.path.join(d, "conversation.json")))["uuid"]
-    rows = []
-    with ClaudeWeb() as c:
-        s = c.conversation_session(conv)
-        if s is None:
-            raise SystemExit(f"conversation {conv}: the server lists no Code session for it")
-        for extra in ({}, {"subagents": "true"}):
-            cursor = None
-            while True:
-                q = {"limit": 1000, **extra, **({"cursor": cursor} if cursor else {})}
-                r = c._get_json(f"/v1/code/sessions/{s['id']}/teleport-events?" + urllib.parse.urlencode(q), c._ccr())
-                rows += r.get("data") or []
-                cursor = r.get("next_cursor")
-                if not cursor or not r.get("data"):
-                    break
-    tmp = os.path.join(d, RECORDED_FILE + ".tmp")
-    with open(tmp, "w") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    os.replace(tmp, os.path.join(d, RECORDED_FILE))
 
 
 # ---- fields the recorded rows show are always written ----
@@ -661,7 +639,7 @@ def check_start(R, rep, agent, is_fork, lines, body, label):
         rep("PROMPT LINE MISSING", label, n, o["uuid"], "the first line must be a user line holding the task_started prompt, with a null parent")
 
 
-def check_meta(R, rep, agent, path, main_info, label):
+def check_meta(R, rep, agent, path, label):
     info = R.agent_info.get(agent) or {}
     want = {"agentType": info.get("type"), "description": info.get("description"), "toolUseId": info.get("call")}
     if info.get("type") == "fork":
@@ -726,7 +704,7 @@ def check_fork_ref(R, rep, agent, sub_lines, main, label):
 def check(d, rep):
     R = Records(d)
     if R.recorded is None:
-        rep.unchecked[f"recorded-line checks: {RECORDED_FILE} is missing"] += 1
+        rep.unchecked[f"recorded-line checks: {RECORDED_FILE} is missing (session_events.py writes it)"] += 1
     required = learn_required(R)
     if R.session_id is None or R.first_cwd is None:
         rep("STREAM WITHOUT A SESSION ID OR INIT", d, None, "session")
@@ -758,7 +736,7 @@ def check(d, rep):
             continue
         results[a] = check_file(R, rep, required, a, f, rel(f))
         if a:
-            check_meta(R, rep, a, layout.subagent_meta(d, R.first_cwd, R.session_id, a), results.get(""), rel(f))
+            check_meta(R, rep, a, layout.subagent_meta(d, R.first_cwd, R.session_id, a), rel(f))
     for a, f in files.items():
         if a and (R.agent_info.get(a) or {}).get("type") == "fork" and "" in results and os.path.exists(f):
             first = [json.loads(x) for x in open(f).read().split("\n")[:1] if x.strip()]
@@ -787,7 +765,7 @@ def check_main_chain(R, rep, res, label):
     body, pos, kind = res["body"], res["pos"], res["kind"]
     par = {o["uuid"]: o.get("parentUuid") for _, o in body}
     lineno = lambda u: body[pos[u]][0] if u in pos else None
-    virtual = lambda u: body[pos[u]][1].get("type") == "assistant" and not (
+    real_assistant = lambda u: body[pos[u]][1].get("type") == "assistant" and not (
         kind[pos[u]][0] == "event" and R.ev[u]["p"].get("is_virtual"))
     line_of_event = {s: body[i][1]["uuid"] for i, (k, s) in enumerate(kind) if k in ("event", "queued")}
     limit = len(body) + 1
@@ -799,14 +777,14 @@ def check_main_chain(R, rep, res, label):
         if t is None:
             rep("REWOUND MESSAGE NOT IN THE FILE", label, None, rw["target"], f"rewind at event {rw['seq']}")
             continue
-        got = nearest(t, par, pos, body, virtual, limit)
+        got = nearest(t, par, pos, body, real_assistant, limit)
         if got != rw["preceding"]:
             rep("REWOUND MESSAGE ON THE WRONG CHAIN", label, lineno(t), t,
                 f"nearest assistant line above it is {where_is(got, pos, body)}, the rewind response gives {where_is(rw['preceding'], pos, body)}")
         nxt = next((u for u in R.order[""] if R.ev[u]["seq"] > rw["response_seq"] and R.client(u)
                     and u not in R.recalled and u in line_of_event), None)
         if nxt is not None:
-            got = nearest(line_of_event[nxt], par, pos, body, virtual, limit)
+            got = nearest(line_of_event[nxt], par, pos, body, real_assistant, limit)
             if got != rw["preceding"]:
                 rep("RE-SENT MESSAGE ON THE WRONG CHAIN", label, lineno(line_of_event[nxt]), line_of_event[nxt],
                     f"nearest assistant line above it is {where_is(got, pos, body)}, the rewind at event {rw['seq']} gives {where_is(rw['preceding'], pos, body)}")
@@ -853,11 +831,8 @@ def check_main_chain(R, rep, res, label):
 def main():
     ap = argparse.ArgumentParser(description="Check the rebuilt Claude Code transcripts against the session's records.")
     ap.add_argument("dir")
-    ap.add_argument("--offline", action="store_true", help=f"do not fetch {RECORDED_FILE} when it is missing")
     ap.add_argument("--json", help="also write the mismatches to this file")
     a = ap.parse_args()
-    if not a.offline and not os.path.exists(os.path.join(a.dir, RECORDED_FILE)):
-        fetch_recorded(a.dir)
     rep = Report()
     check(a.dir, rep)
     order = sorted(rep.bad, key=lambda b: (b["check"], b["file"], b["line"] or 0, b["key"]))

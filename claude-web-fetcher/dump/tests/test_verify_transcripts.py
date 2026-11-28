@@ -3,7 +3,7 @@
 usage: python3 -I test_verify_transcripts.py <dump dir> <scratch dir>
 
 <dump dir> holds session-events.jsonl, conversation.json, teleport-events.jsonl (written by
-verify_transcripts.py) and the rebuilt files under container/. Everything the tests write goes
+session_events.py) and the rebuilt files under container/. Everything the tests write goes
 under <scratch dir>, which must be empty or missing. The exit status is 1 when a test fails.
 
 1. Mutations. Each mutation from the review of the transcript splitter is applied to a copy of
@@ -14,8 +14,8 @@ under <scratch dir>, which must be empty or missing. The exit status is 1 when a
 2. Recorded transcripts. The lines teleport-events returned are written as the rebuilt files
    (main thread and subagents), each subagent with the meta file the events give, and the
    checker runs without the recorded lines as evidence. Its rules for parents, order,
-   timestamps, line forms and the start of a subagent file must then report nothing: these
-   lines are what Claude Code wrote in the container, so a mismatch there is a wrong rule.
+   timestamps, line forms and the start of a subagent file must then find zero mismatches:
+   these lines are what Claude Code wrote in the container, so a mismatch there is a wrong rule.
 """
 import sys, os, re, json, glob, random, shutil, subprocess, collections, time
 
@@ -28,9 +28,9 @@ INPUTS = ("session-events.jsonl", "conversation.json")
 TIMEOUT = 120
 
 
-def run_checker(d, offline=True):
+def run_checker(d):
     out = os.path.join(d, "mismatches.json")
-    cmd = [sys.executable, "-I", "-B", CHECKER, d, "--json", out] + (["--offline"] if offline else [])
+    cmd = [sys.executable, "-I", "-B", CHECKER, d, "--json", out]
     t0 = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
@@ -62,7 +62,7 @@ def write(f, lines):
 
 
 def claude_ai_lines(src):
-    """uuids of the stream's user events that carry a message of the claude.ai tree."""
+    """uuids of the stream's user events whose bard_message_id is a message of the claude.ai tree."""
     cm = {m["uuid"] for m in json.load(open(os.path.join(src, "conversation.json")))["chat_messages"]}
     return {e["payload"]["uuid"] for e in stream.read_events(os.path.join(src, "session-events.jsonl"))
             if e["event_type"] == "user" and (e["payload"].get("bard_message_id") in cm)}
