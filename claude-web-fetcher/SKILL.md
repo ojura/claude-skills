@@ -99,18 +99,33 @@ with ClaudeWeb() as c:
 - A conversation whose tools run as Claude Code on claude.ai (`integration_name: "Claude Code"`
   on its tool blocks, messages sent through `SendUserMessage`) returned every thinking block
   with empty text and no signature, from the live read and from the export alike, whether or
-  not the block was marked `thinking_hidden`. For such a conversation neither surface has
-  the thinking text; only the `summaries` titles remain.
+  not the block was marked `thinking_hidden`. Its Code session's events (below) hold the
+  signatures, and as thinking text only the `summaries` titles, one per line, followed by
+  "…". The reasoning itself exists only encrypted in the signature.
 
 ### Claude Code-web sessions (epitaxy / cowork)
 - `list_sessions()` / `get_session(id)` / `get_session_events(id, limit=1000, after_id=None)`
-- **Caveat:** these need the SPA's CCR gating headers (`anthropic-client-feature`,
-  `anthropic-beta`), captured only under `backend="patchright"`. Under the default
-  CDP backend `_ccr_headers` is empty, so these methods **raise a clear RuntimeError
-  before sending any request**, so use `backend="patchright"` for Code-web sessions.
-
-Session events have a `type` field: `user`, `assistant`, `tool_use`, `tool_result`,
-`env_manager_log`, `control_request`, etc.
+  read `/v1/sessions`. `get_session_events` there returns the environment's log
+  (`env_manager_log` such as "Allocating sandbox", `control_request`, ...).
+- `conversation_session(conversation_uuid)` returns the Code session a claude.ai
+  conversation's tools run in (when its tool blocks say `integration_name: "Claude Code"`),
+  found by the session tag `bard-conversation:<conversation uuid>`.
+- `code_session_events(session_id, cursor=None, limit=500)` pages through
+  `/v1/code/sessions/{id}/events` newest first; pass `next_cursor` back until it is empty.
+  This stream is the session's transcript: user and assistant messages, tool results, the
+  subagents' events (marked `agent_id`), and system events. Its thinking blocks carry the
+  **signatures** that the claude.ai conversation and the export leave out; their text is the
+  block's summary titles followed by "…".
+- `session_file(session_id, path)` reads a file synced from the session's environment, also
+  while the session is disconnected. Only paths under `/mnt/user-data/outputs`,
+  `/mnt/user-data/working` and `/mnt/project-files` are accepted; files elsewhere, such as
+  `/home/claude`, are not synced and can only be read from a running environment.
+- These calls send `CCR_HEADERS` (`anthropic-version`, `anthropic-beta: ccr-byoc-2025-07-29`,
+  `anthropic-client-feature: ccr`), the values claude.ai's page sends; without
+  `anthropic-version` the endpoints return 400. The patchright backend captures the page's
+  headers live instead.
+- A conversation whose environment is a Code session has no claude.ai sandbox:
+  `wiggle/download-file` and `wiggle/list-files` return 404 or 400 for it.
 
 ## Dumping one conversation in full
 
@@ -126,11 +141,18 @@ Put the output in its own new directory, and run the scripts from `dump/` with `
 3. Optional, for the content only the export has: `export_account(<export_dir>, start_date,
    end_date)` covering the conversation's dates, unzip the conversations part, then
    `extract_export.py <conversations.json> <dir>/conversation.json <dir>/conversation.export.json`.
-4. `render.py <dir>` writes `transcript.md` (root to the active leaf) and `branches.md`
-   (every other message), with links both ways at each branch point.
-5. `verify.py <dir>` looks for every text, tool input, tool result, image, summary, pasted
-   text, document marker and injected prompt of both sources in its message's section of
-   the output, and lists anything missing.
+4. For a conversation whose tools ran as Claude Code: `session_events.py <conversation_uuid>
+   <dir>` writes `session.json` and `session-events.jsonl` (every event of the session,
+   including the subagents' work, which the claude.ai conversation does not contain), then
+   `session_thinking.py <dir>` matches each claude.ai thinking block to its event and
+   writes `thinking.json` (signature, event text, and whether that text only repeats the
+   summary titles).
+5. `render.py <dir>` writes `transcript.md` (root to the active leaf) and `branches.md`
+   (every other message), with links both ways at each branch point, and the signatures
+   from `thinking.json` in collapsed sections.
+6. `verify.py <dir>` looks for every text, tool input, tool result, image, summary, pasted
+   text, document marker, injected prompt and matched signature in its message's section
+   of the output, and lists anything missing.
 
 The live tree supplies the block order, the active leaf and the file uuids. The export
 adds the system prompts injected into the first message, the document markers in human

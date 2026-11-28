@@ -24,6 +24,16 @@ from dataclasses import dataclass
 
 BASE = "https://claude.ai"
 
+# The headers claude.ai's own page sends to /v1/sessions and /v1/code/sessions. Without
+# anthropic-version those endpoints return 400. The patchright backend captures the
+# page's headers live instead; the CDP backend sends these.
+CCR_HEADERS = {
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "ccr-byoc-2025-07-29",
+    "anthropic-client-feature": "ccr",
+    "content-type": "application/json",
+}
+
 
 @dataclass
 class FileRef:
@@ -110,6 +120,8 @@ class ClaudeWeb:
         else:
             raise ValueError("backend must be 'cdp' or 'patchright'")
         self.org_id = self._ccr_headers.get("x-organization-uuid") or self._discover_org()
+        if not self._ccr_headers:
+            self._ccr_headers = {**CCR_HEADERS, "x-organization-uuid": self.org_id}
 
     def _init_patchright(self, session_key):
         from patchright.sync_api import sync_playwright
@@ -352,11 +364,7 @@ class ClaudeWeb:
     # --- Code-web sessions ---
 
     def _ccr(self):
-        """CCR gating headers for /v1/sessions; captured only under patchright."""
-        if not self._ccr_headers:
-            raise RuntimeError(
-                "Code-web /v1/sessions needs the CCR gating headers, captured only under "
-                "backend='patchright'. Re-instantiate ClaudeWeb(backend='patchright').")
+        """Headers for /v1/sessions and /v1/code/sessions (see CCR_HEADERS)."""
         return self._ccr_headers
 
     def list_sessions(self):
@@ -370,6 +378,32 @@ class ClaudeWeb:
         if after_id:
             params += f"&after_id={urllib.parse.quote(after_id)}"
         return self._get_json(f"/v1/sessions/{session_id}/events{params}", self._ccr())
+
+    def conversation_session(self, conversation_uuid: str) -> dict | None:
+        """The Claude Code session a claude.ai conversation's tools run in, or None. The
+        session is tagged bard-conversation:<conversation uuid>."""
+        tag = urllib.parse.quote(f"bard-conversation:{conversation_uuid}", safe="")
+        q = f"tags={tag}&statuses=active&statuses=paused&statuses=failed&statuses=archived&limit=10"
+        data = self._get_json(f"/v1/code/sessions?{q}", self._ccr()).get("data", [])
+        return data[0] if data else None
+
+    def code_session_events(self, session_id: str, cursor: str | None = None, limit=500) -> dict:
+        """One page of /v1/code/sessions/{id}/events, newest first: {data, next_cursor}.
+        Pass next_cursor back to get the page before it; an empty next_cursor ends the
+        stream. This stream holds the session's transcript: user, assistant, tool results,
+        subagent (marked agent_id) and system events. Its thinking blocks carry signatures,
+        and as text the block's summary titles followed by "…". It is a different stream from
+        get_session_events, which returns environment logs."""
+        q = f"?limit={limit}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
+        return self._get_json(f"/v1/code/sessions/{session_id}/events{q}", self._ccr())
+
+    def session_file(self, session_id: str, path: str) -> bytes:
+        """A file synced from a Code session's environment, readable while the session is
+        disconnected. The server accepts only paths under /mnt/user-data/outputs,
+        /mnt/user-data/working and /mnt/project-files (400 otherwise) and returns 404 for a
+        path it holds no synced copy of."""
+        q = urllib.parse.urlencode({"path": path})
+        return self._get(f"/v1/code/sessions/{session_id}/file?{q}", self._ccr())
 
     # --- Files ---
 

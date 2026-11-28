@@ -9,6 +9,8 @@ live = json.load(open(os.path.join(d, "conversation.json")))
 ep = os.path.join(d, "conversation.export.json")
 ex = json.load(open(ep)) if os.path.exists(ep) else {"chat_messages": []}
 man = json.load(open(os.path.join(d, "files", "manifest.json")))
+tp = os.path.join(d, "thinking.json")
+THINK = json.load(open(tp)) if os.path.exists(tp) else {}
 out = open(os.path.join(d, "transcript.md"), newline="").read() + open(os.path.join(d, "branches.md"), newline="").read()
 sections = {}
 parts = out.split('<a id="m-')
@@ -79,8 +81,16 @@ def check_block(b):
 for m in live["chat_messages"]:
     cur = sections.get(m["uuid"], "")
     ok["message section"] += bool(cur)
+    k = 0
     for b in m.get("content") or []:
         check_block(b)
+        if b.get("type") == "thinking":
+            t = THINK.get(f"{m['uuid']}:{k}")
+            k += 1
+            if t:
+                if not t.get("same_as_summaries"):
+                    need("thinking text from the session events", t.get("thinking"))
+                need("thinking signature from the session events", t.get("signature"))
     for f in m.get("files") or []:
         need("message file", man[f["file_uuid"]]["local"].replace(" ", "%20"))
     for a in m.get("attachments") or []:

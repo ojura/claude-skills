@@ -21,6 +21,8 @@ msgs = convo["chat_messages"]
 by = {m["uuid"]: m for m in msgs}
 ex_by = {m["uuid"]: m for m in export["chat_messages"]}
 attachments = {a["id"]: a for m in msgs for a in m.get("attachments") or []}
+tp = os.path.join(conv_dir, "thinking.json")
+THINK = json.load(open(tp)) if os.path.exists(tp) else {}   # session_thinking.py
 
 
 def fence(text, info=""):
@@ -113,10 +115,24 @@ def render_block(b, sent):
                    + (f" ({', '.join(flags)})" if flags else ""))
         if b.get("summaries"):
             out.append("\n".join("- " + (s.get("summary") or "") for s in b["summaries"]))
+        ev = b.get("_event")
+        how = (f", matched by time ({ev['seconds_apart']} s apart)" if ev and ev.get("matched_by") == "time" else "")
         if b.get("thinking"):
+            if ev:
+                out.append(f"_Text from the Code session's event {ev['sequence_num']}{how}._")
             out.append(fence(b["thinking"]))
+        elif ev and ev.get("same_as_summaries"):
+            out.append(f"_The Code session's event {ev['sequence_num']}{how} holds these summary lines as the thinking text, "
+                       "followed by \u2026; the reasoning itself exists only encrypted in the signature._")
+        elif ev:
+            out.append(f"_Empty in claude.ai and in the Code session's event {ev['sequence_num']}{how}; only the signature exists._")
+        elif THINK:
+            out.append("_Empty in claude.ai, and the Code session's events hold no matching block._")
         else:
             out.append("_claude.ai returns this block's thinking text empty, in the live read and in the export._")
+        if ev and ev.get("signature"):
+            out.append(f"<details><summary>signature ({len(ev['signature'])} characters)</summary>\n\n"
+                       + fence(ev["signature"]) + "\n\n</details>")
     elif t == "tool_use":
         extra = [f"{k}: {b[k]}" for k in ("message", "tool_origin", "integration_name", "hidden_in_chat")
                  if b.get(k) and not (k == "integration_name" and b[k] == "Claude Code")]
@@ -216,7 +232,14 @@ def render_message(m, notes=()):
     out.append(" · ".join(meta))
     out += list(notes)
     sent = sent_map(m, ex)
+    k = 0
     for b in blocks_for(m, ex, sent):
+        if b.get("type") == "thinking":
+            t = THINK.get(f"{m['uuid']}:{k}")
+            k += 1
+            if t:
+                text = "" if t.get("same_as_summaries") else t["thinking"]
+                b = {**b, "thinking": b.get("thinking") or text, "_event": t}
         out += render_block(b, sent)
     for txt, (tu, tr) in sent.items():
         out.append("**Message sent with SendUserMessage** (from the export; the live read does not show it)")
