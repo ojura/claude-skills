@@ -137,27 +137,36 @@ with ClaudeWeb() as c:
 
 ### Claude Code-web sessions (epitaxy / cowork)
 - `list_sessions()` / `get_session(id)` / `get_session_events(id, limit=1000, after_id=None)`
-  read `/v1/sessions`. `get_session_events` there returns the environment's log
-  (`env_manager_log` such as "Allocating sandbox", `control_request`, ...).
-- `conversation_session(conversation_uuid)` returns the Code session a claude.ai
-  conversation's tools run in (when its tool blocks say `integration_name: "Claude Code"`),
-  found by the session tag `bard-conversation:<conversation uuid>`.
+  read `/v1/sessions`. For a Code session, `get_session_events` returns the same events as
+  `code_session_events`, oldest first, each as its bare payload without the sequence number.
+- `conversation_session(conversation_uuid)` returns the Code session that runs a claude.ai
+  conversation's tools (when its tool blocks say `integration_name: "Claude Code"`), found by
+  the session tag `bard-conversation:<conversation uuid>`.
 - `code_session_events(session_id, cursor=None, limit=500)` pages through
   `/v1/code/sessions/{id}/events` newest first; pass `next_cursor` back until it is empty.
-  This stream is the session's transcript: user and assistant messages, tool results, the
-  subagents' events (marked `agent_id`), and system events. Its thinking blocks carry the
-  **signatures** that the claude.ai conversation and the export leave out; their text is the
-  block's summary titles followed by "…".
+  The stream records what the session's worker and its clients sent: the user and assistant
+  messages of the main thread and of the subagents (marked `agent_id`), tool results, system
+  events, results, and control requests and responses such as rewinds and recalled messages.
+  It is not the container's transcript: the server numbers events as they arrive, and many
+  transcript lines have no event (`dump/session_transcripts.py` describes the differences).
+  Its thinking blocks hold the **signatures** that the claude.ai conversation and the export
+  leave out; their text is the block's summary titles followed by "…".
+- `code_session_teleport_events(session_id, cursor=None, limit=1000, subagents=False,
+  session_agent_id=None)` pages through `/v1/code/sessions/{id}/teleport-events` oldest
+  first: transcript lines as Claude Code wrote them in the container, with their own
+  `parentUuid`. Without options it returns the main transcript from its last compaction on;
+  with `subagents=True`, each subagent's transcript, from its prompt line when the agent
+  never compacted and from its last compaction otherwise.
 - `session_file(session_id, path)` reads a file synced from the session's environment, also
   while the session is disconnected. Only paths under `/mnt/user-data/outputs`,
-  `/mnt/user-data/working` and `/mnt/project-files` are accepted; files elsewhere, such as
-  `/home/claude`, are not synced and can only be read from a running environment.
+  `/mnt/user-data/working` and `/mnt/project-files` are accepted; for a path elsewhere, such
+  as under `/home/claude`, the server answers 400.
 - These calls send `CCR_HEADERS` (`anthropic-version`, `anthropic-beta: ccr-byoc-2025-07-29`,
   `anthropic-client-feature: ccr`), the values claude.ai's page sends; without
   `anthropic-version` the endpoints return 400. The patchright backend captures the page's
   headers live instead.
-- A conversation whose environment is a Code session has no claude.ai sandbox:
-  `wiggle/download-file` and `wiggle/list-files` return 404 or 400 for it.
+- For a conversation whose tools run in a Code session, `wiggle/download-file` and
+  `wiggle/list-files` return 404 or 400; its synced files are read with `session_file`.
 
 ## Dumping one conversation in full
 
@@ -178,19 +187,23 @@ Put the output in its own new directory, and run the scripts from `dump/` with `
    end_date)` covering the conversation's dates, unzip the conversations part, then
    `extract_export.py <conversations.json> <dir>/conversation.json <dir>/conversation.export.json`.
 4. For a conversation whose tools ran as Claude Code: `session_events.py <conversation_uuid>
-   <dir>` writes `session.json` and `session-events.jsonl` (every event of the session,
-   including the subagents' work, which the claude.ai conversation does not contain), then
+   <dir>` writes `session.json`, `session-events.jsonl` (every event of the session's stream,
+   including the subagents' events, which the claude.ai conversation does not contain) and
+   `teleport-events.jsonl` (the transcript lines Claude Code wrote in the container, for each
+   transcript from its last compaction on, or from its start if it never compacted); run it
+   again to add newer events. Then
    `session_thinking.py <dir>` matches each claude.ai thinking block to its event and
    writes `thinking.json`: the event's signature and text, whether that text only repeats
    the summary titles, and the event's `aborted` and `is_virtual` flags.
-   `session_transcripts.py <dir>` splits the events into the transcript
-   files Claude Code keeps in the container, under `<dir>/container/root/.claude/projects/
-   <slug>/`: `<session_id>.jsonl` and `<session_id>/subagents/agent-<id>.jsonl` with
-   `agent-<id>.meta.json`. Its docstring lists which fields come from the events unchanged
-   and which are derived or left out, and how `parentUuid` is derived: Claude Code's linking
-   rule, plus the claude.ai tree for messages re-sent after an abandoned attempt.
-   `session_turns.py` holds the one definition of a message that arrived during a running
-   turn, which both the splitter and the checker use. `verify_transcripts.py <dir>` checks
+   `session_transcripts.py <dir>` rebuilds the transcript files Claude Code
+   keeps in the container, under `<dir>/container/root/.claude/projects/<slug>/`:
+   `<session_id>.jsonl` and `<session_id>/subagents/agent-<id>.jsonl` with
+   `agent-<id>.meta.json`. It writes the recorded lines as they are and makes the earlier
+   lines from the events: each message goes where the session's `init` and `status` events
+   put it, re-sent messages are linked as the rewind responses say, and recalled messages are
+   left out. Its docstring states where every line and field comes from and how the files
+   differ from the container's.
+   `verify_transcripts.py <dir>` checks
    the result: every transcript event written once in the right file with its message
    unchanged, every parent link resolving within its file, and each claude.ai message's
    chain reaching the message claude.ai puts above it. Mismatches are listed in capitals.
