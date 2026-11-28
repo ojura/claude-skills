@@ -84,3 +84,21 @@ def export_text_rest(export_msg):
         if b.get("type") == "text" and b.get("text"):
             rest = rest.replace(b["text"], "", 1)
     return rest.replace(EXPORT_PLACEHOLDER, "").strip("\n")
+
+
+def export_only(live_msgs, export):
+    """The messages only the export has, by the uuid of the live message that holds the same
+    tool result (the export stores some tool results as messages of their own). A message
+    whose results no live message holds is listed under None."""
+    if not export:
+        return {}
+    live_uuids = {m["uuid"] for m in live_msgs}
+    holder = {b.get("tool_use_id"): m["uuid"] for m in live_msgs for b in m.get("content") or []
+              if b.get("type") == "tool_result"}
+    out = {}
+    for em in export["chat_messages"]:
+        if em["uuid"] in live_uuids:
+            continue
+        hs = {holder.get(b.get("tool_use_id")) for b in em.get("content") or []}
+        out.setdefault(hs.pop() if len(hs) == 1 else None, []).append(em)
+    return out

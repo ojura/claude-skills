@@ -2,256 +2,201 @@
 
 usage: python3 -I render.py <conv_dir>
 
-<conv_dir> holds conversation.json (live tree), conversation.export.json (the same
-conversation from the account export, optional) and files/manifest.json (files.py).
-The live tree gives the order of blocks, the active leaf and the file uuids. The export
-adds the injected system prompts, the document markers in human messages and the
-SendUserMessage tool call behind each message Claude sent.
+Reads conversation.json (the live tree) and files/manifest.json (files.py) from <conv_dir>,
+and, when they are there, conversation.export.json (extract_export.py), thinking.json
+(session_thinking.py) and session-events.jsonl (session_events.py). The header of
+transcript.md states which of them it used.
 
-Writes transcript.md (active branch) and branches.md (every other message).
+Writes transcript.md: the conversation's fields, then the active branch, from the first
+message to the current leaf. Writes branches.md: every other message, in branches, followed
+by the message events of the Code session that claude.ai's tree lacks, such as messages
+recalled before Claude read them (session_records.py). transcript.md has a line pointing to
+each of those after the last active-branch message created at or before it.
+
+export_join.py decides which blocks a message has and their order; markdown_format.py decides
+how each line is written; verify.py checks the result against the sources.
 """
-import sys, os, json, re
+import sys, os, json, datetime
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import markdown_format as F
+import thinking_key
+import session_records
+from export_join import blocks_in_order, block_key, sent_messages, export_text_rest, export_only
 
 conv_dir = sys.argv[1]
 convo = json.load(open(os.path.join(conv_dir, "conversation.json")))
 exp_path = os.path.join(conv_dir, "conversation.export.json")
-export = json.load(open(exp_path)) if os.path.exists(exp_path) else {"chat_messages": []}
+export = json.load(open(exp_path)) if os.path.exists(exp_path) else None
 manifest = json.load(open(os.path.join(conv_dir, "files", "manifest.json")))
 msgs = convo["chat_messages"]
 by = {m["uuid"]: m for m in msgs}
-ex_by = {m["uuid"]: m for m in export["chat_messages"]}
+ex_by = {m["uuid"]: m for m in export["chat_messages"]} if export else {}
 attachments = {a["id"]: a for m in msgs for a in m.get("attachments") or []}
 tp = os.path.join(conv_dir, "thinking.json")
-THINK = json.load(open(tp)) if os.path.exists(tp) else {}   # session_thinking.py
+THINK = json.load(open(tp)) if os.path.exists(tp) else None
+eo = export_only(msgs, export)
+ev_path = os.path.join(conv_dir, "session-events.jsonl")
+events, first_event_at = session_records.load(ev_path, set(by)) if os.path.exists(ev_path) else ([], None)
 
 
-def fence(text, info=""):
-    """A fenced block longer than any backtick run inside the text."""
-    runs = re.findall(r"`+", text)
-    n = max([3] + [len(r) + 1 for r in runs])
-    return "`" * n + info + "\n" + text + "\n" + "`" * n
-
-
-LANG = {".py": "python", ".js": "javascript", ".mjs": "javascript", ".ts": "typescript",
-        ".sh": "bash", ".md": "markdown", ".tex": "latex", ".html": "html", ".css": "css",
-        ".json": "json", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".xml": "xml",
-        ".svg": "xml", ".ps1": "powershell"}
-
-
-def lang_for(p):
-    return LANG.get(os.path.splitext(p or "")[1].lower(), "")
+def when(s):
+    return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
 
 
 def link(fid, label=None, image=False):
     e = manifest.get(fid)
-    if not e:
-        return f"`{label or fid}` (file {fid}, not downloaded)"
-    target = e["local"].replace(" ", "%20")
-    text = label or os.path.basename(e["local"])
-    return f"![{text}]({target})" if image else f"[{text}]({target})"
-
-
-def ts(s):
-    return (s or "").replace("T", " ")[:19]
-
-
-def anchor(uuid):
-    return f'<a id="m-{uuid}"></a>'
+    return F.downloaded(e, label, image) if e else F.not_downloaded(fid, label)
 
 
 def render_input(inp):
-    """Short fields as one JSON block; each multi-line or long string as its own block."""
+    """The short fields as one JSON block, then each long or multi-line string as its own block."""
     if not isinstance(inp, dict):
-        return [fence(json.dumps(inp, ensure_ascii=False, indent=2), "json")]
-    out, simple, long = [], {}, []
-    hint = inp.get("file_path") or inp.get("path") or ""
+        return [F.json_block(inp)]
+    simple = {k: v for k, v in inp.items() if not F.own_block(v)}
+    out = [F.json_block(simple)] if simple or not inp else []
     for k, v in inp.items():
-        if isinstance(v, str) and ("\n" in v or len(v) > 160):
-            lang = "bash" if k == "command" else lang_for(hint) if k in ("content", "old_string", "new_string") else ""
-            long.append((k, v, lang))
-        else:
-            simple[k] = v
-    if simple:
-        out.append(fence(json.dumps(simple, ensure_ascii=False, indent=2), "json"))
-    for k, v, lang in long:
-        out.append(f"`{k}`:")
-        out.append(fence(v, lang))
+        if F.own_block(v):
+            out += [f"`{k}`:", F.fence(v, F.input_lang(k, inp))]
     return out
 
 
 def render_result_items(items):
-    out = []
     if isinstance(items, str):
-        return [fence(items)]
+        return [F.fence(items)]
+    out = []
     for it in items or []:
         if isinstance(it, dict) and it.get("type") == "text":
-            out.append(fence(it.get("text") or ""))
+            out.append(F.fence(it.get("text") or ""))
         elif isinstance(it, dict) and it.get("type") == "image" and it.get("file_uuid"):
-            out.append(link(it["file_uuid"], image=True))
+            extra = F.result_item_line(it)
+            out.append(link(it["file_uuid"], image=True) + (" · " + extra if extra else ""))
         else:
-            out.append(fence(json.dumps(it, ensure_ascii=False, indent=2), "json"))
+            out.append(F.json_block(it))
     return out
 
 
-def render_block(b, sent):
-    """One content block. `sent` maps a message text to the export's (SendUserMessage
-    tool_use, tool_result) pair for it; used entries are removed."""
-    t = b.get("type")
-    out = []
-    if t == "text":
+def render_result(tr):
+    out = [F.block_heading(tr)] + render_result_items(tr.get("content"))
+    for d in tr.get("file_deliveries") or []:
+        out.append(f"- delivered `{d.get('path')}`: {link(d.get('file_uuid'))}")
+    return out
+
+
+def render_thinking(b, t, ex_block):
+    out = [F.block_heading(b)]
+    if b.get("summaries"):
+        out.append("\n".join("- " + (s.get("summary") or "") for s in b["summaries"]))
+    if b.get("thinking"):
+        out += ["_Thinking text from claude.ai:_", F.fence(b["thinking"])]
+    if ex_block and ex_block.get("thinking") and ex_block.get("thinking") != b.get("thinking"):
+        out += ["_Thinking text from the export:_", F.fence(ex_block["thinking"])]
+    if ex_block and ex_block.get("signature"):
+        out.append(f"<details><summary>signature from the export ({len(ex_block['signature'])} characters)</summary>\n\n"
+                   + F.fence(ex_block["signature"]) + "\n\n</details>")
+    if t:
+        how = f", matched by time, {t['seconds_apart']} s apart" if t.get("matched_by") == "time" else ""
+        src = f"The Code session's event {t['sequence_num']}{how}"
+        if t["thinking"] and t.get("same_as_summaries"):
+            out.append(f"_{src} holds these summary lines as its thinking text, and a last line with only … on it._")
+        elif t["thinking"]:
+            out += [f"_{src} holds this thinking text:_", F.fence(t["thinking"])]
+        else:
+            out.append(f"_{src} holds an empty thinking text._")
+        if t.get("signature"):
+            out.append(f"<details><summary>signature from event {t['sequence_num']} ({len(t['signature'])} characters), "
+                       "which holds the reasoning, encrypted</summary>\n\n" + F.fence(t["signature"]) + "\n\n</details>")
+        else:
+            flags = [k for k in ("aborted", "is_virtual") if t.get(k)]
+            out.append("_The event's signature is empty"
+                       + (f"; the event is marked {' and '.join(flags)}" if flags else "") + "._")
+    elif THINK is not None:
+        note = "_session_thinking.py did not match this block to a thinking event of the Code session"
+        if first_event_at and b.get("stop_timestamp") and when(b["stop_timestamp"]) < when(first_event_at):
+            note += f"; the block ended at {b['stop_timestamp']}, before the session's first event at {first_event_at}"
+        out.append(note + "._")
+    elif not b.get("thinking"):
+        out.append("_The thinking text is empty in claude.ai. thinking.json, which holds the Code session's "
+                   "thinking events, was not given._")
+    return out
+
+
+def render_block(b, sent, t, ex_block):
+    """One content block. `sent` is the message's sent_messages() result; the pair a text
+    block uses is removed from it."""
+    typ = b.get("type")
+    if typ == "thinking":
+        return render_thinking(b, t, ex_block)
+    out = [F.block_heading(b)]
+    if typ == "text":
         txt = b.get("text") or ""
         out.append(txt)
-        if txt in sent:
-            tu, tr = sent.pop(txt)
-            extras = {k: v for k, v in (tu.get("input") or {}).items() if k != "message"}
-            out.append(f"_Sent with `{tu['name']}` `{tu['id']}`"
-                       + (", other input " + json.dumps(extras, ensure_ascii=False) if extras else "") + "._")
+        if sent.get(txt):
+            tu, tr = sent[txt].pop(0)
+            out.append(F.sent_note(tu))
             if tr is not None:
-                out.append("Result:")
-                out += render_result_items(tr.get("content"))
-    elif t == "thinking":
-        flags = [f for f in ("cut_off", "truncated", "hidden", "thinking_hidden") if b.get(f)]
-        out.append(f"**Thinking** {ts(b.get('start_timestamp'))[11:]} to {ts(b.get('stop_timestamp'))[11:]}"
-                   + (f" ({', '.join(flags)})" if flags else ""))
-        if b.get("summaries"):
-            out.append("\n".join("- " + (s.get("summary") or "") for s in b["summaries"]))
-        ev = b.get("_event")
-        how = (f", matched by time ({ev['seconds_apart']} s apart)" if ev and ev.get("matched_by") == "time" else "")
-        if b.get("thinking"):
-            if ev:
-                out.append(f"_Text from the Code session's event {ev['sequence_num']}{how}._")
-            out.append(fence(b["thinking"]))
-        elif ev and ev.get("same_as_summaries"):
-            out.append(f"_The Code session's event {ev['sequence_num']}{how} holds these summary lines as the thinking text, "
-                       "followed by \u2026; the reasoning itself exists only encrypted in the signature._")
-        elif ev:
-            out.append(f"_Empty in claude.ai and in the Code session's event {ev['sequence_num']}{how}; only the signature exists._")
-        elif THINK:
-            out.append("_Empty in claude.ai, and the Code session's events hold no matching block._")
-        else:
-            out.append("_claude.ai returns this block's thinking text empty, in the live read and in the export._")
-        if ev and ev.get("signature"):
-            out.append(f"<details><summary>signature ({len(ev['signature'])} characters)</summary>\n\n"
-                       + fence(ev["signature"]) + "\n\n</details>")
-    elif t == "tool_use":
-        extra = [f"{k}: {b[k]}" for k in ("message", "tool_origin", "integration_name", "hidden_in_chat")
-                 if b.get(k) and not (k == "integration_name" and b[k] == "Claude Code")]
-        out.append(f"**Tool call** `{b.get('name')}` `{b.get('id')}` at {ts(b.get('start_timestamp'))[11:]}"
-                   + (" (" + "; ".join(str(x) for x in extra) + ")" if extra else ""))
+                out += render_result(tr)
+    elif typ == "tool_use":
         out += render_input(b.get("input"))
-    elif t == "tool_result":
-        info = ["error" if b.get("is_error") else "ok"]
-        if b.get("meta"):
-            info.append("meta " + json.dumps(b["meta"], ensure_ascii=False))
-        if b.get("tool_origin"):
-            info.append(f"tool_origin: {b['tool_origin']}")
-        out.append(f"**Result** `{b.get('name')}` `{b.get('tool_use_id')}` ({'; '.join(info)})")
-        out += render_result_items(b.get("content"))
-        for d in b.get("file_deliveries") or []:
-            out.append(f"- delivered `{d.get('path')}`: {link(d.get('file_uuid'))}")
-    elif t == "image":
+    elif typ == "tool_result":
+        out = render_result(b)
+    elif typ == "image":
         out.append(link(b.get("file_uuid"), image=True))
-    elif t == "document":
+    elif typ == "document":
         fid = b.get("file_uuid")
-        title =b.get("title") or (attachments.get(fid) or {}).get("file_name") or ""
         if fid in manifest:
-            out.append(f"**Document** {link(fid, title or None)}")
+            out.append(link(fid, b.get("title")))
         elif fid in attachments:
-            out.append(f"**Document** pasted text `{fid}` (its full text is under Pasted text below)")
+            out.append(f"Pasted text `{fid}`: its full text is under Pasted text below.")
         else:
-            out.append(f"**Document** `{title}` `{fid}` (not downloaded)")
-    elif t == "injected_prompt_block":
-        opts = {k: b.get(k) for k in ("injection_source", "initial_turn_only", "skip_on_truncated_continuation")}
-        out.append("**Injected prompt** (from the export) " + json.dumps(opts))
-        out.append(fence(b.get("prompt") or ""))
+            out.append(F.not_downloaded(fid, b.get("title")))
+    elif typ == "injected_prompt_block":
+        out.append(F.fence(b.get("prompt") or ""))
     else:
-        out.append(f"**Block** `{t}`")
-        out.append(fence(json.dumps(b, ensure_ascii=False, indent=2), "json"))
+        out.append(F.json_block(b))
     return out
 
 
-def sent_map(m, ex):
-    """The export's SendUserMessage calls in this message that the live read shows as text."""
-    if not ex:
-        return {}
-    live_ids = {b.get("id") for b in m.get("content") or [] if b.get("type") == "tool_use"}
-    blocks = ex.get("content") or []
-    results = {b.get("tool_use_id"): b for b in blocks if b.get("type") == "tool_result"}
-    out = {}
-    for b in blocks:
-        if b.get("type") == "tool_use" and b.get("id") not in live_ids and b.get("name") == "SendUserMessage":
-            out[(b.get("input") or {}).get("message")] = (b, results.get(b["id"]))
-    return out
-
-
-def bkey(b):
-    t = b.get("type")
-    if t == "text":
-        return (t, b.get("text") or "")
-    if t == "image" or t == "document":
-        return (t, b.get("file_uuid"))
-    if t == "tool_use":
-        return (t, b.get("id"))
-    if t == "tool_result":
-        return (t, b.get("tool_use_id"))
-    if t == "thinking":
-        return (t, b.get("start_timestamp"))
-    return (t, json.dumps({k: v for k, v in b.items() if v is not None}, sort_keys=True))
-
-
-def blocks_for(m, ex, sent):
-    """The blocks to render, in order. A human message follows the export's order when the
-    export holds every live block, since it places the document markers and injected
-    prompts among them. Otherwise the live blocks come first, then the export-only blocks
-    other than the SendUserMessage calls, which annotate the live text instead."""
-    live = m.get("content") or []
-    if not ex:
-        return live
-    exb = ex.get("content") or []
-    lmap = {bkey(b): b for b in live}
-    if m["sender"] == "human" and all(bkey(b) in {bkey(x) for x in exb} for b in live):
-        return [lmap.get(bkey(b), b) for b in exb]
-    sent_ids = {tu["id"] for tu, _ in sent.values()}
-    extra = [b for b in exb if bkey(b) not in lmap
-             and b.get("id") not in sent_ids and b.get("tool_use_id") not in sent_ids]
-    return live + extra
-
-
-def render_message(m, notes=()):
+def render_message(m):
     ex = ex_by.get(m["uuid"])
-    who = "User" if m["sender"] == "human" else "Claude"
-    out = [anchor(m["uuid"]), f"## #{m['index']} {who} · {ts(m['created_at'])} UTC"]
-    meta = [f"uuid `{m['uuid']}`", f"parent `{m['parent_message_uuid']}`"]
-    for k in ("stop_reason", "input_mode"):
-        if m.get(k):
-            meta.append(f"{k} `{m[k]}`")
-    if m.get("chat_feedback"):
-        meta.append("feedback " + json.dumps(m["chat_feedback"]))
-    if ex is None:
-        meta.append("not in the export")
-    out.append(" · ".join(meta))
-    out += list(notes)
-    sent = sent_map(m, ex)
-    k = 0
-    for b in blocks_for(m, ex, sent):
-        if b.get("type") == "thinking":
-            t = THINK.get(f"{m['uuid']}:{k}")
-            k += 1
-            if t:
-                text = "" if t.get("same_as_summaries") else t["thinking"]
-                b = {**b, "thinking": b.get("thinking") or text, "_event": t}
-        out += render_block(b, sent)
-    for txt, (tu, tr) in sent.items():
-        out.append("**Message sent with SendUserMessage** (from the export; the live read does not show it)")
-        out += render_input(tu.get("input"))
-        if tr is not None:
-            out += render_result_items(tr.get("content"))
+    out = [F.message_anchor(m["uuid"]), F.message_heading(m), F.message_meta(m, ex, export is not None)]
+    sent = sent_messages(m, ex)
+    k_of = {id(b): k for k, b in enumerate(b for b in m.get("content") or [] if b.get("type") == "thinking")}
+    ex_blocks = {block_key(b): b for b in (ex or {}).get("content") or []}
+    for b in blocks_in_order(m, ex):
+        t = None
+        if b.get("type") == "thinking" and THINK is not None and id(b) in k_of:
+            t = THINK.get(thinking_key.make(m["uuid"], k_of[id(b)]))
+        out += render_block(b, sent, t, ex_blocks.get(block_key(b)) if b.get("type") == "thinking" else None)
+    for pairs in sent.values():
+        for tu, tr in pairs:
+            out.append(F.SENT_ONLY_HEADING)
+            out += render_input(tu.get("input"))
+            if tr is not None:
+                out += render_result(tr)
+    rest = export_text_rest(ex)
+    if rest:
+        out += [F.EXPORT_TEXT_HEADING, F.fence(rest)]
     if m.get("files"):
-        out.append("**Files on this message:**")
-        out.append("\n".join(f"- {link(f.get('file_uuid'), f.get('file_name'))}" for f in m["files"]))
+        out.append(F.FILES_HEADING)
+        out.append("\n".join(f"- {link(f.get('file_uuid'), f.get('file_name'))} · {F.file_line(f)}" for f in m["files"]))
     for a in m.get("attachments") or []:
-        out.append(f"**Pasted text** `{a.get('file_name') or a.get('id')}` ({a.get('file_type')}, {a.get('file_size')} bytes)")
-        out.append(fence(a.get("extracted_content") or ""))
+        out += [F.pasted_heading(a), F.fence(a.get("extracted_content") or "")]
+    out += [F.export_only_note(em) for em in eo.get(m["uuid"], [])]
+    return "\n\n".join(out) + "\n"
+
+
+def render_event(e):
+    out = [F.event_anchor(e["uuid"]), F.event_heading(e), F.event_meta(e), F.recall_line(e)]
+    content = e.get("content")
+    if isinstance(content, str):
+        out += [F.block_heading({"type": "text"}), content]
+    for b in content if isinstance(content, list) else []:
+        out += render_block(b, {}, None, None) if isinstance(b, dict) else [F.json_block(b)]
+    if e["file_attachments"]:
+        out.append(F.FILES_HEADING)
+        out.append("\n".join(f"- {link(a.get('file_uuid'), a.get('file_name'))} · {F.fields(a, ('file_uuid', 'file_name'))}"
+                             for a in e["file_attachments"]))
+    out.append(F.EVENT_REST_NOTE)
     return "\n\n".join(out) + "\n"
 
 
@@ -282,6 +227,12 @@ for leaf in sorted((m for m in msgs if not children.get(m["uuid"]) and m["uuid"]
             where[m["uuid"]] = "branches.md"
         branches.append(seg)
 
+# Each message event goes after the last active-branch message created at or before it.
+notes_after = {}
+for e in events:
+    prior = [m for m in active if when(m["created_at"]) <= when(e["created_at"])]
+    notes_after.setdefault(prior[-1]["uuid"] if prior else None, []).append(e)
+
 
 def mlink(m, here):
     f = where[m["uuid"]]
@@ -293,23 +244,39 @@ def fork_notes(m, here):
     kids = children.get(m["uuid"]) or []
     if len(kids) < 2:
         return []
-    items = [f"{mlink(k, here)} ({'User' if k['sender'] == 'human' else 'Claude'}, {ts(k['created_at'])}"
+    items = [f"{mlink(k, here)} ({F.who(k)}, {k['created_at']}"
              + (", on the active branch" if where[k["uuid"]] == "transcript.md" else "") + ")" for k in kids]
     return [f"> This message has {len(kids)} versions of the next message: " + ", ".join(items) + "."]
 
 
-roots = [m for m in msgs if m["parent_message_uuid"] not in by]
+def event_notes(key):
+    return [F.event_note(e, session_records.recalled(e)) for e in notes_after.get(key, [])]
+
+
+n_recalled = sum(1 for e in events if session_records.recalled(e))
 head = [f"# {convo.get('name')}", "",
-        f"Conversation `{convo['uuid']}`, https://claude.ai/chat/{convo['uuid']}  ",
-        f"Model `{convo.get('model')}`, created {ts(convo.get('created_at'))} UTC, updated {ts(convo.get('updated_at'))} UTC  ",
-        f"Settings: `{json.dumps(convo.get('settings'))}`", ""]
+        f"Conversation `{convo['uuid']}`, https://claude.ai/chat/{convo['uuid']}", "",
+        F.sources_line(export is not None, THINK is not None, len(manifest), os.path.exists(ev_path)), "",
+        F.LEFT_OUT_NOTE, "",
+        "The fields of the conversation in `conversation.json`, other than `chat_messages`:", "",
+        F.json_block({k: v for k, v in convo.items() if k != "chat_messages"}), ""]
+if export:
+    head += ["The fields of the conversation in `conversation.export.json`, other than `chat_messages`:", "",
+             F.json_block({k: v for k, v in export.items() if k != "chat_messages"}), ""]
 with open(os.path.join(conv_dir, "transcript.md"), "w") as f:
     f.write("\n".join(head))
     f.write(f"\nThe active branch: {len(active)} of {len(msgs)} messages, from the first message to the current leaf. "
-            f"The other {len(msgs) - len(active)} messages, from earlier edits and retries, are in [branches.md](branches.md).\n\n")
+            f"The other {len(msgs) - len(active)} messages, from earlier edits and retries, are in [branches.md](branches.md).")
+    if events:
+        f.write(f" So are {len(events)} messages that reached the Code session from claude.ai and are missing from "
+                f"claude.ai's tree; {n_recalled} of them were recalled.")
+    f.write("\n\n")
+    if notes_after.get(None):
+        f.write("\n\n".join(event_notes(None)) + "\n\n")
     for m in active:
         f.write(render_message(m))
-        f.write("\n".join(fork_notes(m, "transcript.md")) + "\n\n")
+        notes = fork_notes(m, "transcript.md") + event_notes(m["uuid"])
+        f.write(("\n" + "\n\n".join(notes) + "\n" if notes else "") + "\n")
 with open(os.path.join(conv_dir, "branches.md"), "w") as f:
     f.write(f"# {convo.get('name')}: messages outside the active branch\n\n"
             f"{len(branches)} branches, {sum(len(s) for s in branches)} messages, in the order their last message was written. "
@@ -320,7 +287,22 @@ with open(os.path.join(conv_dir, "branches.md"), "w") as f:
         f.write(f"# Branch {k}\n\nStarts {start}; {len(seg)} messages.\n\n")
         for m in seg:
             f.write(render_message(m))
-            f.write("\n".join(fork_notes(m, "branches.md")) + "\n\n")
+            notes = fork_notes(m, "branches.md")
+            f.write(("\n" + "\n\n".join(notes) + "\n" if notes else "") + "\n")
+    if eo.get(None):
+        f.write(f"{F.EXPORT_ONLY_HEADING}\n\n")
+        for em in eo[None]:
+            parts = [F.export_only_note(em)]
+            for b in em.get("content") or []:
+                parts += render_block(b, {}, None, None)
+            f.write("\n\n".join(parts) + "\n\n")
+    if events:
+        f.write(f"{F.EVENTS_HEADING}\n\n{len(events)} messages reached the Code session from claude.ai and are missing "
+                f"from claude.ai's tree. {n_recalled} of them were recalled: the session answered a cancel_async_message "
+                "request for each with cancelled: true. Each is written from its user event in session-events.jsonl.\n\n")
+        for e in events:
+            f.write(render_event(e) + "\n")
 assert set(where) == set(by), "some messages were not rendered"
+print("inputs:", F.sources_line(export is not None, THINK is not None, len(manifest), os.path.exists(ev_path)))
 print("active", len(active), "branches", len(branches), "in branches", sum(len(s) for s in branches),
-      "roots", len(roots), "messages", len(msgs))
+      "messages", len(msgs), "message events missing from the tree", len(events), "recalled", n_recalled)
