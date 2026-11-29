@@ -28,6 +28,11 @@ sudo python3 sudo_listener.py                       # foreground, log in this te
 sudo setsid python3 sudo_listener.py >>/tmp/rootlistener.log 2>&1 &   # detached + logfile
 ```
 
+The foreground form depends on its terminal: sudo runs the listener in a pty and copies its log to
+that terminal. Suspending it and running `bg` and `disown` keeps it alive when the terminal is
+closed, but it then dies at its next log line, which is the first request it receives, and that
+request gets an incomplete reply. To close the terminal, start the listener with the detached form.
+
 On first run it generates a pre-shared key at `~/.rootrun_psk` (the invoking user's home, via
 `$SUDO_USER`), `chmod 0600`, chowned to that user so the unprivileged client can read it. It is
 **not** a systemd service; it does not survive reboot. To auto-start, wrap it in a unit:
